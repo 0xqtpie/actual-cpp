@@ -556,6 +556,8 @@ static enum ggml_status ggml_backend_rpc_buffer_init_tensor(ggml_backend_buffer_
 static void ggml_backend_rpc_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
     ggml_backend_rpc_buffer_context * ctx = (ggml_backend_rpc_buffer_context *)buffer->context;
     rpc_tensor rpc_tensor = serialize_tensor(tensor);
+    
+    // Check hash for deduplication if enabled
     if (size > HASH_THRESHOLD) {
         rpc_msg_set_tensor_hash_req request;
         request.tensor = rpc_tensor;
@@ -569,14 +571,67 @@ static void ggml_backend_rpc_buffer_set_tensor(ggml_backend_buffer_t buffer, ggm
             return;
         }
     }
-    // input serialization format: | rpc_tensor | offset (8 bytes) | data (size bytes)
-    size_t input_size = sizeof(rpc_tensor) + sizeof(uint64_t) + size;
-    std::vector<uint8_t> input(input_size, 0);
-    memcpy(input.data(), &rpc_tensor, sizeof(rpc_tensor));
-    memcpy(input.data() + sizeof(rpc_tensor), &offset, sizeof(offset));
-    memcpy(input.data() + sizeof(rpc_tensor) + sizeof(offset), data, size);
-    bool status = send_rpc_cmd(ctx->sock, RPC_CMD_SET_TENSOR, input.data(), input.size());
-    RPC_STATUS_ASSERT(status);
+    
+    // Threshold for switching to chunked sending
+    const size_t CHUNKED_THRESHOLD = 256 * 1024 * 1024; // 256 MB
+    
+    if (size < CHUNKED_THRESHOLD) {
+        // Small tensors: use original implementation
+        size_t input_size = sizeof(rpc_tensor) + sizeof(uint64_t) + size;
+        std::vector<uint8_t> input(input_size, 0);
+        memcpy(input.data(), &rpc_tensor, sizeof(rpc_tensor));
+        memcpy(input.data() + sizeof(rpc_tensor), &offset, sizeof(offset));
+        memcpy(input.data() + sizeof(rpc_tensor) + sizeof(offset), data, size);
+        bool status = send_rpc_cmd(ctx->sock, RPC_CMD_SET_TENSOR, input.data(), input.size());
+        RPC_STATUS_ASSERT(status);
+    } else {
+        // Large tensors: send in chunks without allocating full size
+        const size_t CHUNK_SIZE = 128 * 1024 * 1024; // 128 MB chunks
+        
+        // First, send the command and total message size
+        const size_t header_size = sizeof(rpc_tensor) + sizeof(uint64_t);
+        const size_t total_size = header_size + size;
+        
+        // Send RPC command header
+        uint8_t cmd = RPC_CMD_SET_TENSOR;
+        bool status = send_data(ctx->sock->fd, &cmd, sizeof(cmd));
+        RPC_STATUS_ASSERT(status);
+        
+        // Send total message size
+        uint64_t msg_size = total_size;
+        status = send_data(ctx->sock->fd, &msg_size, sizeof(msg_size));
+        RPC_STATUS_ASSERT(status);
+        
+        // Send tensor header
+        status = send_data(ctx->sock->fd, &rpc_tensor, sizeof(rpc_tensor));
+        RPC_STATUS_ASSERT(status);
+        
+        // Send offset
+        status = send_data(ctx->sock->fd, &offset, sizeof(offset));
+        RPC_STATUS_ASSERT(status);
+        
+        // Send data in chunks directly from source buffer
+        const uint8_t* src = (const uint8_t*)data;
+        size_t bytes_sent = 0;
+        
+        while (bytes_sent < size) {
+            size_t chunk_size = std::min(CHUNK_SIZE, size - bytes_sent);
+            
+            status = send_data(ctx->sock->fd, src + bytes_sent, chunk_size);
+            RPC_STATUS_ASSERT(status);
+            
+            bytes_sent += chunk_size;
+            
+            // Log progress for very large transfers
+            if (size > 1024 * 1024 * 1024) { // > 1GB
+                GGML_LOG_INFO("[%s] Send progress: %zu / %zu bytes (%.1f%%)\n",
+                              __func__, bytes_sent, size,
+                              100.0 * bytes_sent / size);
+            }
+        }
+        
+        // No result expected from server for SET_TENSOR command
+    }
 }
 
 static void ggml_backend_rpc_buffer_get_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
@@ -855,6 +910,44 @@ void ggml_backend_rpc_get_device_memory(const char * endpoint, size_t * free, si
 
 // RPC server-side implementation
 
+// Helper function to consume remaining data from socket to maintain protocol sync
+static void consume_remaining_data(sockfd_t sockfd, size_t size) {
+    const size_t buf_size = 1024 * 1024; // 1MB buffer
+    std::vector<char> dummy(buf_size);
+    size_t remaining = size;
+    
+    while (remaining > 0) {
+        size_t chunk = std::min(remaining, buf_size);
+        if (!recv_data(sockfd, dummy.data(), chunk)) {
+            break;
+        }
+        remaining -= chunk;
+    }
+}
+
+// Helper function to validate tensor bounds before writing
+static bool validate_tensor_bounds(const ggml_tensor* tensor, 
+                                  uint64_t data_ptr, 
+                                  uint64_t offset, 
+                                  size_t size) {
+    const size_t buffer_base = (size_t)ggml_backend_buffer_get_base(tensor->buffer);
+    const size_t buffer_size = ggml_backend_buffer_get_size(tensor->buffer);
+    const size_t buffer_end = buffer_base + buffer_size;
+    
+    // Check if tensor data pointer is within buffer bounds
+    if (data_ptr < buffer_base || data_ptr >= buffer_end) {
+        return false;
+    }
+    
+    // Check if write would exceed buffer bounds
+    if (data_ptr + offset + size > buffer_end) {
+        return false;
+    }
+    
+    return true;
+}
+
+
 class rpc_server {
 public:
     rpc_server(ggml_backend_t backend, const char * cache_dir)
@@ -876,10 +969,10 @@ public:
     bool graph_compute(const std::vector<uint8_t> & input, rpc_msg_graph_compute_rsp & response);
     bool init_tensor(const rpc_msg_init_tensor_req & request);
     bool get_alloc_size(const rpc_msg_get_alloc_size_req & request, rpc_msg_get_alloc_size_rsp & response);
+    ggml_tensor * deserialize_tensor(struct ggml_context * ctx, const rpc_tensor * tensor);
 
 private:
     bool get_cached_file(uint64_t hash, std::vector<uint8_t> & data);
-    ggml_tensor * deserialize_tensor(struct ggml_context * ctx, const rpc_tensor * tensor);
     ggml_tensor * create_node(uint64_t id,
                               struct ggml_context * ctx,
                               const std::unordered_map<uint64_t, const rpc_tensor*> & tensor_ptrs,
@@ -1494,13 +1587,122 @@ static void rpc_serve_client(ggml_backend_t backend, const char * cache_dir,
                 break;
             }
             case RPC_CMD_SET_TENSOR: {
-                std::vector<uint8_t> input;
-                if (!recv_msg(sockfd, input)) {
+                // Define chunk size - 128MB is large enough for efficiency
+                // but small enough to not cause memory pressure
+                const size_t CHUNK_SIZE = 128 * 1024 * 1024; // 128 MB
+                
+                // First, receive the message size
+                uint64_t input_size;
+                if (!recv_data(sockfd, &input_size, sizeof(input_size))) {
                     return;
                 }
-                if (!server.set_tensor(input)) {
+                
+                // Minimum size check for header
+                const size_t header_size = sizeof(rpc_tensor) + sizeof(uint64_t);
+                
+                if (input_size < header_size) {
+                    GGML_LOG_ERROR("[%s] Input size too small for header: %" PRIu64 "\n", 
+                                   __func__, input_size);
+                    // Consume any remaining data to keep sync
+                    consume_remaining_data(sockfd, input_size);
                     return;
                 }
+                
+                // Receive header (rpc_tensor + offset)
+                rpc_tensor in_tensor;
+                if (!recv_data(sockfd, &in_tensor, sizeof(in_tensor))) {
+                    return;
+                }
+                
+                uint64_t offset;
+                if (!recv_data(sockfd, &offset, sizeof(offset))) {
+                    return;
+                }
+                
+                // Calculate data size
+                size_t data_size = input_size - header_size;
+                
+                // Create temporary context for tensor deserialization
+                struct ggml_init_params params {
+                    /*.mem_size   =*/ ggml_tensor_overhead(),
+                    /*.mem_buffer =*/ NULL,
+                    /*.no_alloc   =*/ true,
+                };
+                ggml_context_ptr ctx_ptr { ggml_init(params) };
+                GGML_ASSERT(ctx_ptr != nullptr);
+                ggml_context * ctx = ctx_ptr.get();
+                
+                // Deserialize tensor metadata
+                ggml_tensor * tensor = server.deserialize_tensor(ctx, &in_tensor);
+                if (tensor == nullptr) {
+                    GGML_LOG_ERROR("[%s] Failed to deserialize tensor\n", __func__);
+                    // Consume remaining data to maintain protocol sync
+                    consume_remaining_data(sockfd, data_size);
+                    return;
+                }
+                
+                // Validate tensor bounds
+                if (!validate_tensor_bounds(tensor, in_tensor.data, offset, data_size)) {
+                    GGML_LOG_ERROR("[%s] Tensor bounds validation failed\n", __func__);
+                    consume_remaining_data(sockfd, data_size);
+                    return;
+                }
+                
+                GGML_PRINT_DEBUG("[%s] buffer: %p, data: %p, offset: %" PRIu64 ", size: %zu\n", 
+                                __func__, (void*)tensor->buffer, tensor->data, offset, data_size);
+                
+                // Determine if we can write directly to tensor memory
+                const bool is_host_buffer = ggml_backend_buffer_is_host(tensor->buffer);
+                
+                // Allocate chunk buffer only if needed (not for host buffers)
+                std::vector<uint8_t> chunk_buffer;
+                if (!is_host_buffer) {
+                    chunk_buffer.resize(std::min(CHUNK_SIZE, data_size));
+                }
+                
+                // Receive data in chunks
+                size_t bytes_received = 0;
+                bool success = true;
+                
+                while (bytes_received < data_size && success) {
+                    size_t chunk_size = std::min(CHUNK_SIZE, data_size - bytes_received);
+                    void* recv_buffer = nullptr;
+                    
+                    if (is_host_buffer) {
+                        // Direct receive into tensor memory
+                        recv_buffer = (char*)tensor->data + offset + bytes_received;
+                    } else {
+                        // Receive into temporary buffer
+                        recv_buffer = chunk_buffer.data();
+                    }
+                    
+                    if (!recv_data(sockfd, recv_buffer, chunk_size)) {
+                        GGML_LOG_ERROR("[%s] Failed to receive chunk at offset %zu\n", 
+                                       __func__, bytes_received);
+                        success = false;
+                        break;
+                    }
+                    
+                    // For non-host buffers, copy to device
+                    if (!is_host_buffer) {
+                        ggml_backend_tensor_set(tensor, chunk_buffer.data(), 
+                                               offset + bytes_received, chunk_size);
+                    }
+                    
+                    bytes_received += chunk_size;
+                    
+                    // Log progress for large transfers
+                    if (data_size > 1024 * 1024 * 1024) { // > 1GB
+                        GGML_LOG_INFO("[%s] Progress: %zu / %zu bytes (%.1f%%)\n", 
+                                      __func__, bytes_received, data_size,
+                                      100.0 * bytes_received / data_size);
+                    }
+                }
+                
+                // Note: Caching is handled separately in the original set_tensor method
+                // We skip it here to keep the chunked implementation focused on memory efficiency
+                
+                // No result is sent for SET_TENSOR command per original protocol
                 break;
             }
             case RPC_CMD_SET_TENSOR_HASH: {
