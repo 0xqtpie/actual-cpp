@@ -1036,6 +1036,7 @@ public:
 
 private:
     bool get_cached_file(uint64_t hash, std::vector<uint8_t> & data);
+    bool save_tensor_to_cache(ggml_tensor* tensor, uint64_t offset, size_t size, uint64_t hash);
     ggml_tensor * create_node(uint64_t id,
                               struct ggml_context * ctx,
                               const std::unordered_map<uint64_t, const rpc_tensor*> & tensor_ptrs,
@@ -1280,6 +1281,43 @@ bool rpc_server::get_cached_file(uint64_t hash, std::vector<uint8_t> & data) {
     ifs.seekg(0, std::ios::beg);
     data.resize(size);
     ifs.read((char *)data.data(), size);
+    return true;
+}
+
+bool rpc_server::save_tensor_to_cache(ggml_tensor* tensor, uint64_t offset, size_t size, uint64_t hash) {
+    if (!cache_dir) {
+        return false;
+    }
+
+    char hash_str[17];
+    snprintf(hash_str, sizeof(hash_str), "%016" PRIx64, hash);
+    fs::path cache_file = fs::path(cache_dir) / hash_str;
+
+    // Check if already cached (avoid redundant write)
+    if (fs::exists(cache_file)) {
+        LOG_DBG("[%s] tensor already cached: %s\n", __func__, cache_file.c_str());
+        return true;
+    }
+
+    // Read tensor data from backend
+    std::vector<uint8_t> temp_buffer(size);
+    ggml_backend_tensor_get(tensor, temp_buffer.data(), offset, size);
+
+    // Write to cache file
+    std::ofstream ofs(cache_file, std::ios::binary);
+    if (!ofs) {
+        GGML_LOG_ERROR("[%s] failed to create cache file: %s\n", __func__, cache_file.c_str());
+        return false;
+    }
+
+    ofs.write((const char*)temp_buffer.data(), size);
+    if (!ofs) {
+        GGML_LOG_ERROR("[%s] failed to write cache file: %s\n", __func__, cache_file.c_str());
+        return false;
+    }
+
+    GGML_LOG_INFO("[%s] cached tensor to '%s' (size: %.2f MB, hash: 0x%016" PRIx64 ")\n",
+                  __func__, cache_file.c_str(), size / (1024.0 * 1024.0), hash);
     return true;
 }
 
@@ -1771,7 +1809,16 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
                 if (!is_host_buffer) {
                     chunk_buffer.resize(std::min(CHUNK_SIZE, data_size));
                 }
-                
+
+                // Initialize streaming hash for caching
+                uint64_t streaming_hash = 0;
+                const uint64_t fnv_prime = 0x100000001b3ULL;
+                const bool should_cache = (cache_dir != nullptr && data_size > HASH_THRESHOLD);
+
+                if (should_cache) {
+                    streaming_hash = 0xcbf29ce484222325ULL; // FNV-1a init value
+                }
+
                 // Receive data in chunks
                 size_t bytes_received = 0;
                 bool success = true;
@@ -1797,10 +1844,22 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
                     
                     // For non-host buffers, copy to device
                     if (!is_host_buffer) {
-                        ggml_backend_tensor_set(tensor, chunk_buffer.data(), 
+                        ggml_backend_tensor_set(tensor, chunk_buffer.data(),
                                                offset + bytes_received, chunk_size);
                     }
-                    
+
+                    // Update streaming hash with chunk data
+                    if (should_cache) {
+                        const uint8_t* chunk_data = is_host_buffer ?
+                            (uint8_t*)((char*)tensor->data + offset + bytes_received) :
+                            chunk_buffer.data();
+
+                        for (size_t i = 0; i < chunk_size; i++) {
+                            streaming_hash ^= chunk_data[i];
+                            streaming_hash *= fnv_prime;
+                        }
+                    }
+
                     bytes_received += chunk_size;
                     
                     // Log progress for large transfers
@@ -1810,10 +1869,14 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
                                       100.0 * bytes_received / data_size);
                     }
                 }
-                
-                // Note: Caching is handled separately in the original set_tensor method
-                // We skip it here to keep the chunked implementation focused on memory efficiency
-                
+
+                // Save to cache if enabled and transfer was successful
+                if (should_cache && success) {
+                    if (!server.save_tensor_to_cache(tensor, offset, data_size, streaming_hash)) {
+                        GGML_LOG_WARN("[%s] Failed to save tensor to cache, continuing anyway\n", __func__);
+                    }
+                }
+
                 // No result is sent for SET_TENSOR command per original protocol
                 break;
             }
