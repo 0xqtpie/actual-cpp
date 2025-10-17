@@ -114,6 +114,37 @@ static_assert(RPC_CMD_HELLO == 14, "RPC_CMD_HELLO must be always 14");
 // Try RPC_CMD_SET_TENSOR_HASH first when data size is larger than this threshold
 const size_t HASH_THRESHOLD = 10 * 1024 * 1024;
 
+// Helper function to get size_t value from environment variable
+static size_t getenv_size_t(const char *key, size_t default_value) {
+    const char *value = std::getenv(key);
+    if (value) {
+        char *endptr = nullptr;
+        unsigned long long parsed = strtoull(value, &endptr, 10);
+        if (endptr && *endptr == '\0') {
+            return static_cast<size_t>(parsed);
+        }
+        GGML_LOG_WARN("[RPC] Invalid value for %s: '%s', using default %" PRIu64 "\n",
+                      key, value, static_cast<uint64_t>(default_value));
+    }
+    return default_value;
+}
+
+// Configurable thresholds (can be overridden via environment variables)
+static size_t get_hash_threshold() {
+    static size_t threshold = getenv_size_t("GGML_RPC_HASH_THRESHOLD", HASH_THRESHOLD);
+    return threshold;
+}
+
+static size_t get_chunked_threshold() {
+    static size_t threshold = getenv_size_t("GGML_RPC_CHUNKED_THRESHOLD", 256ull * 1024 * 1024);
+    return threshold;
+}
+
+static size_t get_chunk_size() {
+    static size_t chunk_size = getenv_size_t("GGML_RPC_CHUNK_SIZE", 128ull * 1024 * 1024);
+    return chunk_size;
+}
+
 struct rpc_msg_hello_rsp {
     uint8_t major;
     uint8_t minor;
@@ -598,9 +629,10 @@ static enum ggml_status ggml_backend_rpc_buffer_init_tensor(ggml_backend_buffer_
 static void ggml_backend_rpc_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
     ggml_backend_rpc_buffer_context * ctx = (ggml_backend_rpc_buffer_context *)buffer->context;
     rpc_tensor rpc_tensor = serialize_tensor(tensor);
-    
+
     // Check hash for deduplication if enabled
-    if (size > HASH_THRESHOLD) {
+    const size_t hash_threshold = get_hash_threshold();
+    if (size > hash_threshold) {
         rpc_msg_set_tensor_hash_req request;
         request.tensor = rpc_tensor;
         request.offset = offset;
@@ -615,9 +647,9 @@ static void ggml_backend_rpc_buffer_set_tensor(ggml_backend_buffer_t buffer, ggm
     }
     
     // Threshold for switching to chunked sending
-    const size_t CHUNKED_THRESHOLD = 256 * 1024 * 1024; // 256 MB
-    
-    if (size < CHUNKED_THRESHOLD) {
+    const size_t chunked_threshold = get_chunked_threshold();
+
+    if (size < chunked_threshold) {
         // Small tensors: use original implementation
         size_t input_size = sizeof(rpc_tensor) + sizeof(uint64_t) + size;
         std::vector<uint8_t> input(input_size, 0);
@@ -628,7 +660,7 @@ static void ggml_backend_rpc_buffer_set_tensor(ggml_backend_buffer_t buffer, ggm
         RPC_STATUS_ASSERT(status);
     } else {
         // Large tensors: send in chunks without allocating full size
-        const size_t CHUNK_SIZE = 128 * 1024 * 1024; // 128 MB chunks
+        const size_t chunk_size = get_chunk_size();
         
         // First, send the command and total message size
         const size_t header_size = sizeof(rpc_tensor) + sizeof(uint64_t);
@@ -655,14 +687,14 @@ static void ggml_backend_rpc_buffer_set_tensor(ggml_backend_buffer_t buffer, ggm
         // Send data in chunks directly from source buffer
         const uint8_t* src = (const uint8_t*)data;
         size_t bytes_sent = 0;
-        
+
         while (bytes_sent < size) {
-            size_t chunk_size = std::min(CHUNK_SIZE, size - bytes_sent);
-            
-            status = send_data(ctx->sock->fd, src + bytes_sent, chunk_size);
+            size_t current_chunk = std::min(chunk_size, size - bytes_sent);
+
+            status = send_data(ctx->sock->fd, src + bytes_sent, current_chunk);
             RPC_STATUS_ASSERT(status);
-            
-            bytes_sent += chunk_size;
+
+            bytes_sent += current_chunk;
             
             // Log progress for very large transfers
             if (size > 1024 * 1024 * 1024) { // > 1GB
@@ -1198,8 +1230,18 @@ ggml_tensor * rpc_server::deserialize_tensor(struct ggml_context * ctx, const rp
         uint64_t tensor_size = (uint64_t) ggml_nbytes(result);
         uint64_t buffer_start = (uint64_t) ggml_backend_buffer_get_base(result->buffer);
         uint64_t buffer_size = (uint64_t) ggml_backend_buffer_get_size(result->buffer);
-        GGML_ASSERT(tensor->data + tensor_size >= tensor->data); // check for overflow
-        GGML_ASSERT(tensor->data >= buffer_start && tensor->data + tensor_size <= buffer_start + buffer_size);
+
+        // Check for overflow and bounds violations from untrusted input
+        if (tensor->data + tensor_size < tensor->data) {
+            GGML_LOG_ERROR("[%s] tensor data overflow detected (data=0x%" PRIx64 ", size=%" PRIu64 ")\n",
+                          __func__, tensor->data, tensor_size);
+            return nullptr;
+        }
+        if (tensor->data < buffer_start || tensor->data + tensor_size > buffer_start + buffer_size) {
+            GGML_LOG_ERROR("[%s] tensor outside buffer bounds (data=0x%" PRIx64 ", size=%" PRIu64 ", buffer=[0x%" PRIx64 ", 0x%" PRIx64 "))\n",
+                          __func__, tensor->data, tensor_size, buffer_start, buffer_start + buffer_size);
+            return nullptr;
+        }
     }
 
     result->op = (ggml_op) tensor->op;
@@ -1251,7 +1293,8 @@ bool rpc_server::set_tensor(const std::vector<uint8_t> & input) {
     }
 
     const void * data = input.data() + sizeof(rpc_tensor) + sizeof(offset);
-    if (cache_dir && size > HASH_THRESHOLD) {
+    const size_t hash_threshold = get_hash_threshold();
+    if (cache_dir && size > hash_threshold) {
         uint64_t hash = fnv_hash((const uint8_t*)data, size);
         char hash_str[17];
         snprintf(hash_str, sizeof(hash_str), "%016" PRIx64, hash);
@@ -1276,11 +1319,33 @@ bool rpc_server::get_cached_file(uint64_t hash, std::vector<uint8_t> & data) {
         return false;
     }
     std::ifstream ifs(cache_file, std::ios::binary);
+    if (!ifs) {
+        GGML_LOG_WARN("[%s] failed to open cache file: %s\n", __func__, cache_file.c_str());
+        return false;
+    }
     ifs.seekg(0, std::ios::end);
     size_t size = ifs.tellg();
     ifs.seekg(0, std::ios::beg);
     data.resize(size);
     ifs.read((char *)data.data(), size);
+    if (!ifs) {
+        GGML_LOG_WARN("[%s] failed to read cache file: %s\n", __func__, cache_file.c_str());
+        return false;
+    }
+
+    // Verify FNV-1a hash to detect corruption
+    const uint64_t fnv_prime = 0x100000001b3ULL;
+    uint64_t h = 0xcbf29ce484222325ULL;
+    for (auto b : data) {
+        h ^= b;
+        h *= fnv_prime;
+    }
+    if (h != hash) {
+        GGML_LOG_WARN("[%s] cache hash mismatch for '%s' (expected %016" PRIx64 ", got %016" PRIx64 ") - file may be corrupted\n",
+                      __func__, cache_file.c_str(), hash, h);
+        return false;
+    }
+
     return true;
 }
 
@@ -1303,16 +1368,31 @@ bool rpc_server::save_tensor_to_cache(ggml_tensor* tensor, uint64_t offset, size
     std::vector<uint8_t> temp_buffer(size);
     ggml_backend_tensor_get(tensor, temp_buffer.data(), offset, size);
 
-    // Write to cache file
-    std::ofstream ofs(cache_file, std::ios::binary);
+    // Write to temp file first for atomic publish
+    fs::path tmp_file = cache_file;
+    tmp_file += ".tmp";
+
+    std::ofstream ofs(tmp_file, std::ios::binary);
     if (!ofs) {
-        GGML_LOG_ERROR("[%s] failed to create cache file: %s\n", __func__, cache_file.c_str());
+        GGML_LOG_ERROR("[%s] failed to create temp cache file: %s\n", __func__, tmp_file.c_str());
         return false;
     }
 
     ofs.write((const char*)temp_buffer.data(), size);
     if (!ofs) {
-        GGML_LOG_ERROR("[%s] failed to write cache file: %s\n", __func__, cache_file.c_str());
+        GGML_LOG_ERROR("[%s] failed to write temp cache file: %s\n", __func__, tmp_file.c_str());
+        return false;
+    }
+
+    ofs.close();
+
+    // Atomic rename to publish the cache file
+    std::error_code ec;
+    fs::rename(tmp_file, cache_file, ec);
+    if (ec) {
+        GGML_LOG_ERROR("[%s] failed to rename cache tmp: %s\n", __func__, ec.message().c_str());
+        // Clean up temp file on failure
+        fs::remove(tmp_file, ec);
         return false;
     }
 
@@ -1737,9 +1817,8 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
                 break;
             }
             case RPC_CMD_SET_TENSOR: {
-                // Define chunk size - 128MB is large enough for efficiency
-                // but small enough to not cause memory pressure
-                const size_t CHUNK_SIZE = 128 * 1024 * 1024; // 128 MB
+                // Get configurable chunk size
+                const size_t CHUNK_SIZE = get_chunk_size();
                 
                 // First, receive the message size
                 uint64_t input_size;
@@ -1784,8 +1863,8 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
                 
                 // Deserialize tensor metadata
                 ggml_tensor * tensor = server.deserialize_tensor(ctx, &in_tensor);
-                if (tensor == nullptr) {
-                    GGML_LOG_ERROR("[%s] Failed to deserialize tensor\n", __func__);
+                if (tensor == nullptr || tensor->buffer == nullptr) {
+                    GGML_LOG_ERROR("[%s] Failed to deserialize tensor or buffer not found\n", __func__);
                     // Consume remaining data to maintain protocol sync
                     consume_remaining_data(sockfd, data_size);
                     return;
@@ -1813,20 +1892,41 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
                 // Initialize streaming hash for caching
                 uint64_t streaming_hash = 0;
                 const uint64_t fnv_prime = 0x100000001b3ULL;
-                const bool should_cache = (cache_dir != nullptr && data_size > HASH_THRESHOLD);
+                const size_t hash_threshold = get_hash_threshold();
+                const bool should_cache = (cache_dir != nullptr && data_size > hash_threshold);
+
+                // Prepare cache file for streaming write (avoids GPU readback)
+                std::ofstream cache_stream;
+                fs::path cache_tmp_file;
+                fs::path cache_final_file;
 
                 if (should_cache) {
                     streaming_hash = 0xcbf29ce484222325ULL; // FNV-1a init value
+
+                    // Pre-compute hash for filename (will be verified at the end)
+                    char hash_str[17];
+                    snprintf(hash_str, sizeof(hash_str), "%016" PRIx64, streaming_hash);
+                    cache_final_file = fs::path(cache_dir) / hash_str;
+                    cache_tmp_file = cache_final_file;
+                    cache_tmp_file += ".tmp";
+
+                    // Only open cache file if it doesn't already exist
+                    if (!fs::exists(cache_final_file)) {
+                        cache_stream.open(cache_tmp_file, std::ios::binary);
+                        if (!cache_stream) {
+                            GGML_LOG_WARN("[%s] Failed to open temp cache file, caching disabled for this transfer\n", __func__);
+                        }
+                    }
                 }
 
                 // Receive data in chunks
                 size_t bytes_received = 0;
                 bool success = true;
-                
+
                 while (bytes_received < data_size && success) {
                     size_t chunk_size = std::min(CHUNK_SIZE, data_size - bytes_received);
                     void* recv_buffer = nullptr;
-                    
+
                     if (is_host_buffer) {
                         // Direct receive into tensor memory
                         recv_buffer = (char*)tensor->data + offset + bytes_received;
@@ -1834,26 +1934,38 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
                         // Receive into temporary buffer
                         recv_buffer = chunk_buffer.data();
                     }
-                    
+
                     if (!recv_data(sockfd, recv_buffer, chunk_size)) {
-                        GGML_LOG_ERROR("[%s] Failed to receive chunk at offset %zu\n", 
+                        GGML_LOG_ERROR("[%s] Failed to receive chunk at offset %zu\n",
                                        __func__, bytes_received);
                         success = false;
                         break;
                     }
-                    
+
                     // For non-host buffers, copy to device
                     if (!is_host_buffer) {
                         ggml_backend_tensor_set(tensor, chunk_buffer.data(),
                                                offset + bytes_received, chunk_size);
                     }
 
-                    // Update streaming hash with chunk data
+                    // Stream to cache file and update hash simultaneously
                     if (should_cache) {
                         const uint8_t* chunk_data = is_host_buffer ?
                             (uint8_t*)((char*)tensor->data + offset + bytes_received) :
                             chunk_buffer.data();
 
+                        // Write chunk to cache file
+                        if (cache_stream.is_open()) {
+                            cache_stream.write((const char*)chunk_data, chunk_size);
+                            if (!cache_stream) {
+                                GGML_LOG_WARN("[%s] Failed to write chunk to cache, disabling cache for this transfer\n", __func__);
+                                cache_stream.close();
+                                std::error_code ec;
+                                fs::remove(cache_tmp_file, ec);
+                            }
+                        }
+
+                        // Update streaming hash
                         for (size_t i = 0; i < chunk_size; i++) {
                             streaming_hash ^= chunk_data[i];
                             streaming_hash *= fnv_prime;
@@ -1861,19 +1973,33 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
                     }
 
                     bytes_received += chunk_size;
-                    
+
                     // Log progress for large transfers
                     if (data_size > 1024 * 1024 * 1024) { // > 1GB
-                        GGML_LOG_INFO("[%s] Progress: %zu / %zu bytes (%.1f%%)\n", 
+                        GGML_LOG_INFO("[%s] Progress: %zu / %zu bytes (%.1f%%)\n",
                                       __func__, bytes_received, data_size,
                                       100.0 * bytes_received / data_size);
                     }
                 }
 
-                // Save to cache if enabled and transfer was successful
-                if (should_cache && success) {
-                    if (!server.save_tensor_to_cache(tensor, offset, data_size, streaming_hash)) {
-                        GGML_LOG_WARN("[%s] Failed to save tensor to cache, continuing anyway\n", __func__);
+                // Finalize cache file if streaming write succeeded
+                if (should_cache && success && cache_stream.is_open()) {
+                    cache_stream.close();
+
+                    // Update filename with correct hash
+                    char final_hash_str[17];
+                    snprintf(final_hash_str, sizeof(final_hash_str), "%016" PRIx64, streaming_hash);
+                    cache_final_file = fs::path(cache_dir) / final_hash_str;
+
+                    // Atomic rename to publish the cache file
+                    std::error_code ec;
+                    fs::rename(cache_tmp_file, cache_final_file, ec);
+                    if (ec) {
+                        GGML_LOG_WARN("[%s] Failed to rename cache file: %s\n", __func__, ec.message().c_str());
+                        fs::remove(cache_tmp_file, ec);
+                    } else {
+                        GGML_LOG_INFO("[%s] Cached tensor to '%s' (size: %.2f MB, hash: 0x%016" PRIx64 ")\n",
+                                      __func__, cache_final_file.c_str(), data_size / (1024.0 * 1024.0), streaming_hash);
                     }
                 }
 
