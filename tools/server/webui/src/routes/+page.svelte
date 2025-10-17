@@ -13,7 +13,7 @@
 </script>
 
 <svelte:head>
-	<title>llama.cpp - AI Chat Interface</title>
+	<title>ACI - AI Chat Interface</title>
 </svelte:head>
 
 <ChatScreen showCenteredEmpty={true} />
