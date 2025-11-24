@@ -341,7 +341,7 @@ jobs:
 
 
   server-windows:
-    runs-on: windows-2022
+    runs-on: [self-hosted, Windows, X64]
 
     steps:
       - name: Clone
