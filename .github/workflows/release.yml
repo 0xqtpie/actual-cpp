@@ -74,59 +74,60 @@ jobs:
           path: llama-${{ steps.tag.outputs.name }}-bin-macos-arm64.zip
           name: llama-bin-macos-arm64.zip
 
-  macOS-x64:
-    runs-on: [self-hosted, macOS, ARM64]
-
-    steps:
-      - name: Clone
-        id: checkout
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: ccache
-        uses: ggml-org/ccache-action@v1.2.16
-        with:
-          key: macOS-latest-cmake-x64
-          evict-old-files: 1d
-
-      - name: Dependencies
-        id: depends
-        continue-on-error: true
-        run: |
-          brew update
-          brew install curl
-
-      - name: Build
-        id: cmake_build
-        run: |
-          sysctl -a
-          # Metal is disabled due to intermittent failures with Github runners not having a GPU:
-          # https://github.com/ggml-org/llama.cpp/actions/runs/8635935781/job/23674807267#step:5:2313
-          cmake -B build \
-            -DCMAKE_INSTALL_RPATH='@loader_path' \
-            -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
-            -DLLAMA_FATAL_WARNINGS=ON \
-            -DGGML_METAL=OFF \
-            -DGGML_RPC=ON \
-            -DCMAKE_OSX_DEPLOYMENT_TARGET=13.3
-          cmake --build build --config Release -j $(sysctl -n hw.logicalcpu)
-
-      - name: Determine tag name
-        id: tag
-        uses: ./.github/actions/get-tag-name
-
-      - name: Pack artifacts
-        id: pack_artifacts
-        run: |
-          cp LICENSE ./build/bin/
-          zip -r llama-${{ steps.tag.outputs.name }}-bin-macos-x64.zip ./build/bin/*
-
-      - name: Upload artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          path: llama-${{ steps.tag.outputs.name }}-bin-macos-x64.zip
-          name: llama-bin-macos-x64.zip
+# Disabled: Intel macOS not a priority platform
+#  macOS-x64:
+#    runs-on: [self-hosted, macOS, ARM64]
+#
+#    steps:
+#      - name: Clone
+#        id: checkout
+#        uses: actions/checkout@v4
+#        with:
+#          fetch-depth: 0
+#
+#      - name: ccache
+#        uses: ggml-org/ccache-action@v1.2.16
+#        with:
+#          key: macOS-latest-cmake-x64
+#          evict-old-files: 1d
+#
+#      - name: Dependencies
+#        id: depends
+#        continue-on-error: true
+#        run: |
+#          brew update
+#          brew install curl
+#
+#      - name: Build
+#        id: cmake_build
+#        run: |
+#          sysctl -a
+#          # Metal is disabled due to intermittent failures with Github runners not having a GPU:
+#          # https://github.com/ggml-org/llama.cpp/actions/runs/8635935781/job/23674807267#step:5:2313
+#          cmake -B build \
+#            -DCMAKE_INSTALL_RPATH='@loader_path' \
+#            -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+#            -DLLAMA_FATAL_WARNINGS=ON \
+#            -DGGML_METAL=OFF \
+#            -DGGML_RPC=ON \
+#            -DCMAKE_OSX_DEPLOYMENT_TARGET=13.3
+#          cmake --build build --config Release -j $(sysctl -n hw.logicalcpu)
+#
+#      - name: Determine tag name
+#        id: tag
+#        uses: ./.github/actions/get-tag-name
+#
+#      - name: Pack artifacts
+#        id: pack_artifacts
+#        run: |
+#          cp LICENSE ./build/bin/
+#          zip -r llama-${{ steps.tag.outputs.name }}-bin-macos-x64.zip ./build/bin/*
+#
+#      - name: Upload artifacts
+#        uses: actions/upload-artifact@v4
+#        with:
+#          path: llama-${{ steps.tag.outputs.name }}-bin-macos-x64.zip
+#          name: llama-bin-macos-x64.zip
 
   ubuntu-22-cpu:
     strategy:
@@ -640,58 +641,59 @@ jobs:
           path: llama-bin-win-hip-${{ matrix.name }}-x64.zip
           name: llama-bin-win-hip-${{ matrix.name }}-x64.zip
 
-  ios-xcode-build:
-    runs-on: [self-hosted, macOS, ARM64]
-
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: Setup Xcode
-        run: |
-          sudo xcode-select -s /Applications/Xcode_16.4.app
-
-      - name: Build
-        id: cmake_build
-        run: |
-          sysctl -a
-          cmake -B build -G Xcode \
-            -DGGML_METAL_USE_BF16=ON \
-            -DGGML_METAL_EMBED_LIBRARY=ON \
-            -DLLAMA_CURL=OFF \
-            -DLLAMA_BUILD_EXAMPLES=OFF \
-            -DLLAMA_BUILD_TOOLS=OFF \
-            -DLLAMA_BUILD_TESTS=OFF \
-            -DLLAMA_BUILD_SERVER=OFF \
-            -DCMAKE_SYSTEM_NAME=iOS \
-            -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 \
-            -DCMAKE_XCODE_ATTRIBUTE_DEVELOPMENT_TEAM=ggml
-          cmake --build build --config Release -j $(sysctl -n hw.logicalcpu) -- CODE_SIGNING_ALLOWED=NO
-
-      - name: xcodebuild for swift package
-        id: xcodebuild
-        run: |
-          ./build-xcframework.sh
-
-      - name: Build Xcode project
-        run: xcodebuild -project examples/llama.swiftui/llama.swiftui.xcodeproj -scheme llama.swiftui -sdk iphoneos CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= -destination 'generic/platform=iOS' FRAMEWORK_FOLDER_PATH=./build-ios build
-
-      - name: Determine tag name
-        id: tag
-        uses: ./.github/actions/get-tag-name
-
-      - name: Pack artifacts
-        id: pack_artifacts
-        run: |
-          zip --symlinks -r llama-${{ steps.tag.outputs.name }}-xcframework.zip build-apple/llama.xcframework
-
-      - name: Upload artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          path: llama-${{ steps.tag.outputs.name }}-xcframework.zip
-          name: llama-${{ steps.tag.outputs.name }}-xcframework
+# Disabled: iOS not a priority platform
+#  ios-xcode-build:
+#    runs-on: [self-hosted, macOS, ARM64]
+#
+#    steps:
+#      - name: Checkout code
+#        uses: actions/checkout@v4
+#        with:
+#          fetch-depth: 0
+#
+#      - name: Setup Xcode
+#        run: |
+#          sudo xcode-select -s /Applications/Xcode_16.4.app
+#
+#      - name: Build
+#        id: cmake_build
+#        run: |
+#          sysctl -a
+#          cmake -B build -G Xcode \
+#            -DGGML_METAL_USE_BF16=ON \
+#            -DGGML_METAL_EMBED_LIBRARY=ON \
+#            -DLLAMA_CURL=OFF \
+#            -DLLAMA_BUILD_EXAMPLES=OFF \
+#            -DLLAMA_BUILD_TOOLS=OFF \
+#            -DLLAMA_BUILD_TESTS=OFF \
+#            -DLLAMA_BUILD_SERVER=OFF \
+#            -DCMAKE_SYSTEM_NAME=iOS \
+#            -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 \
+#            -DCMAKE_XCODE_ATTRIBUTE_DEVELOPMENT_TEAM=ggml
+#          cmake --build build --config Release -j $(sysctl -n hw.logicalcpu) -- CODE_SIGNING_ALLOWED=NO
+#
+#      - name: xcodebuild for swift package
+#        id: xcodebuild
+#        run: |
+#          ./build-xcframework.sh
+#
+#      - name: Build Xcode project
+#        run: xcodebuild -project examples/llama.swiftui/llama.swiftui.xcodeproj -scheme llama.swiftui -sdk iphoneos CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= -destination 'generic/platform=iOS' FRAMEWORK_FOLDER_PATH=./build-ios build
+#
+#      - name: Determine tag name
+#        id: tag
+#        uses: ./.github/actions/get-tag-name
+#
+#      - name: Pack artifacts
+#        id: pack_artifacts
+#        run: |
+#          zip --symlinks -r llama-${{ steps.tag.outputs.name }}-xcframework.zip build-apple/llama.xcframework
+#
+#      - name: Upload artifacts
+#        uses: actions/upload-artifact@v4
+#        with:
+#          path: llama-${{ steps.tag.outputs.name }}-xcframework.zip
+#          name: llama-${{ steps.tag.outputs.name }}-xcframework
 
   openEuler-cann:
     strategy:
@@ -757,8 +759,8 @@ jobs:
       - ubuntu-22-cpu
       - ubuntu-22-vulkan
       - macOS-arm64
-      - macOS-x64
-      - ios-xcode-build
+      # - macOS-x64  # Disabled: Intel macOS not a priority
+      # - ios-xcode-build  # Disabled: iOS not a priority
       - openEuler-cann
 
     steps:
