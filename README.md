@@ -609,6 +609,12 @@ echo "source ~/.llama-completion.bash" >> ~/.bashrc
 
 ---
 
+## Acknowledgments
+
+This project is a fork of [llama.cpp](https://github.com/ggml-org/llama.cpp), an LLM inference framework created by the ggml authors. We're grateful for their foundational work.
+
+---
+
 <div align="center">
 <sub>Upstream XCFrameworks available at <a href="https://github.com/ggml-org/llama.cpp/releases">llama.cpp releases</a></sub>
 </div>
