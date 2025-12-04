@@ -5343,6 +5343,68 @@ struct ggml_tensor * ggml_flash_attn_back(
     return result;
 }
 
+// ggml_flash_attn_paged
+
+struct ggml_tensor * ggml_flash_attn_paged(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * k_pool,
+        struct ggml_tensor  * v_pool,
+        struct ggml_tensor  * block_table,
+        struct ggml_tensor  * seq_lens,
+        float                 scale) {
+    // Shape extraction
+    const int64_t head_dim   = q->ne[0];
+    const int64_t n_heads    = q->ne[1];
+    const int64_t n_tokens   = q->ne[2];
+    const int64_t n_kv_heads = k_pool->ne[1];
+    const int64_t block_size = k_pool->ne[2];
+    const int64_t n_seqs     = seq_lens->ne[0];
+
+    GGML_ASSERT(q->ne[3] == 1);  // no batching in q
+
+    // Contiguity (kernel uses pointer arithmetic)
+    GGML_ASSERT(ggml_is_contiguous(q));
+    GGML_ASSERT(ggml_is_contiguous(k_pool));
+    GGML_ASSERT(ggml_is_contiguous(v_pool));
+
+    // Validation
+    GGML_ASSERT(k_pool->ne[0] == head_dim && v_pool->ne[0] == head_dim);
+    GGML_ASSERT(v_pool->ne[1] == n_kv_heads);
+    GGML_ASSERT(k_pool->ne[2] == block_size && v_pool->ne[2] == block_size);
+    GGML_ASSERT(k_pool->ne[3] == v_pool->ne[3]);  // same n_blocks
+    GGML_ASSERT(block_table->type == GGML_TYPE_I32 && seq_lens->type == GGML_TYPE_I32);
+    GGML_ASSERT(block_table->ne[1] == n_seqs);
+    GGML_ASSERT(ggml_is_contiguous(block_table) && ggml_is_contiguous(seq_lens));
+    GGML_ASSERT(n_heads % n_kv_heads == 0);  // GQA
+
+    // Output: same shape as q
+    int64_t ne[4] = { head_dim, n_heads, n_tokens, 1 };
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
+
+    // op_params: [scale(f32), block_size(i32), n_seqs(i32), prec(i32)]
+    ggml_set_op_params_f32(result, 0, scale);
+    ggml_set_op_params_i32(result, 1, (int32_t)block_size);
+    ggml_set_op_params_i32(result, 2, (int32_t)n_seqs);
+    ggml_set_op_params_i32(result, 3, (int32_t)GGML_PREC_DEFAULT);
+
+    result->op     = GGML_OP_FLASH_ATTN_PAGED;
+    result->src[0] = q;
+    result->src[1] = k_pool;
+    result->src[2] = v_pool;
+    result->src[3] = block_table;
+    result->src[4] = seq_lens;
+
+    return result;
+}
+
+void ggml_flash_attn_paged_set_prec(
+        struct ggml_tensor * a,
+        enum ggml_prec       prec) {
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_PAGED);
+    ggml_set_op_params_i32(a, 3, (int32_t)prec);
+}
+
 // ggml_ssm_conv
 
 struct ggml_tensor * ggml_ssm_conv(

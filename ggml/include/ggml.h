@@ -2323,6 +2323,36 @@ extern "C" {
            struct ggml_tensor  * d,
            bool                  masked);
 
+    // Paged flash attention for non-contiguous KV cache (continuous batching)
+    //
+    // Shapes use GGML column-major order: ne[0] is innermost/contiguous dimension.
+    // e.g. [head_dim, n_heads, n_tokens] means ne[0]=head_dim, ne[1]=n_heads, ne[2]=n_tokens
+    //
+    // q:           [head_dim, n_heads, n_tokens, 1]
+    // k_pool:      [head_dim, n_kv_heads, block_size, n_blocks]
+    // v_pool:      [head_dim, n_kv_heads, block_size, n_blocks]
+    // block_table: [max_blocks_per_seq, n_seqs] int32, -1 = unused
+    // seq_lens:    [n_seqs] int32
+    // output:      [head_dim, n_heads, n_tokens, 1]
+    //
+    // op_params layout (16 bytes):
+    //   [0] float   scale
+    //   [1] int32   block_size (validated against k_pool->ne[2])
+    //   [2] int32   n_seqs (validated against seq_lens->ne[0])
+    //   [3] int32   prec (GGML_PREC_DEFAULT, F16, F32)
+    GGML_API struct ggml_tensor * ggml_flash_attn_paged(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k_pool,
+            struct ggml_tensor  * v_pool,
+            struct ggml_tensor  * block_table,
+            struct ggml_tensor  * seq_lens,
+            float                 scale);
+
+    GGML_API void ggml_flash_attn_paged_set_prec(
+            struct ggml_tensor * a,
+            enum ggml_prec       prec);
+
     GGML_API struct ggml_tensor * ggml_ssm_conv(
             struct ggml_context * ctx,
             struct ggml_tensor  * sx,
