@@ -203,6 +203,12 @@ endif()
 llama_build_and_test(test-gguf.cpp)
 llama_build_and_test(test-backend-ops.cpp)
 
+# Paged attention test (will ABORT until CPU kernel is implemented)
+llama_build(test-flash-attn-paged.cpp)
+target_link_libraries(test-flash-attn-paged PRIVATE ggml)
+# Uncomment when kernel is ready:
+# llama_test(test-flash-attn-paged)
+
 llama_build_and_test(test-model-load-cancel.cpp  LABEL "model")
 llama_build_and_test(test-autorelease.cpp        LABEL "model")
 
