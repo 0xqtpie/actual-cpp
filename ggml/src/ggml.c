@@ -5405,6 +5405,12 @@ void ggml_flash_attn_paged_set_prec(
     ggml_set_op_params_i32(a, 3, (int32_t)prec);
 }
 
+enum ggml_prec ggml_flash_attn_paged_get_prec(
+        const struct ggml_tensor * a) {
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_PAGED);
+    return (enum ggml_prec) ggml_get_op_params_i32(a, 3);
+}
+
 // ggml_ssm_conv
 
 struct ggml_tensor * ggml_ssm_conv(
