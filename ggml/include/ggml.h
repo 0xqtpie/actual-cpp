@@ -2324,6 +2324,10 @@ extern "C" {
            bool                  masked);
 
     // Paged flash attention for non-contiguous KV cache (continuous batching)
+    //
+    // Shapes use GGML column-major order: ne[0] is innermost/contiguous dimension.
+    // e.g. [head_dim, n_heads, n_tokens] means ne[0]=head_dim, ne[1]=n_heads, ne[2]=n_tokens
+    //
     // q:           [head_dim, n_heads, n_tokens, 1]
     // k_pool:      [head_dim, n_kv_heads, block_size, n_blocks]
     // v_pool:      [head_dim, n_kv_heads, block_size, n_blocks]
