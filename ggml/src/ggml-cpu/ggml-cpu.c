@@ -2315,6 +2315,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_TOP_K:
         case GGML_OP_FLASH_ATTN_EXT:
         case GGML_OP_FLASH_ATTN_BACK:
+        case GGML_OP_FLASH_ATTN_PAGED:
         case GGML_OP_SSM_CONV:
         case GGML_OP_SSM_SCAN:
         case GGML_OP_RWKV_WKV6:
@@ -2846,6 +2847,16 @@ struct ggml_cplan ggml_graph_plan(
                         const int64_t ne20 = node->src[2]->ne[0]; // DV
 
                         cur = sizeof(float)*(1*ne10 + 2*ne20)*n_tasks; // 1x head size K + 2x head size V (per thread)
+                    } break;
+                case GGML_OP_FLASH_ATTN_PAGED:
+                    {
+                        // Paged attention needs scratch for scores array
+                        // Score buffer: max_seq_len floats per thread
+                        const int64_t max_blocks_per_seq = node->src[3]->ne[0]; // block_table dim 0
+                        const int64_t block_size = node->src[1]->ne[2];         // k_pool dim 2
+                        const int64_t max_seq_len = max_blocks_per_seq * block_size;
+
+                        cur = sizeof(float) * max_seq_len * n_tasks;
                     } break;
                 case GGML_OP_FLASH_ATTN_BACK:
                     {
