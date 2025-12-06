@@ -1948,9 +1948,8 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             } break;
         case GGML_OP_FLASH_ATTN_PAGED:
             {
-                // Paged attention should be handled by GPU backends
-                GGML_ABORT("GGML_OP_FLASH_ATTN_PAGED not supported in CPU backend");
-            }
+                ggml_compute_forward_flash_attn_paged(params, tensor);
+            } break;
         case GGML_OP_SSM_CONV:
             {
                 ggml_compute_forward_ssm_conv(params, tensor);

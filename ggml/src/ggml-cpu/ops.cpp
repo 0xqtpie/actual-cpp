@@ -8320,6 +8320,162 @@ void ggml_compute_forward_flash_attn_ext(
     }
 }
 
+// ggml_compute_forward_flash_attn_paged
+//
+// Paged attention kernel for non-contiguous KV cache.
+// Tensor layouts:
+//   q:           [head_dim, n_heads, n_tokens, 1]
+//   k_pool:      [head_dim, n_kv_heads, block_size, n_blocks]
+//   v_pool:      [head_dim, n_kv_heads, block_size, n_blocks]
+//   block_table: [max_blocks_per_seq, n_seqs]  (int32)
+//   seq_lens:    [n_seqs]                      (int32)
+//   output:      [head_dim, n_heads, n_tokens, 1]
+
+void ggml_compute_forward_flash_attn_paged(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+
+    const ggml_tensor * q           = dst->src[0];
+    const ggml_tensor * k_pool      = dst->src[1];
+    const ggml_tensor * v_pool      = dst->src[2];
+    const ggml_tensor * block_table = dst->src[3];
+    const ggml_tensor * seq_lens    = dst->src[4];
+
+    // Precision dispatch — only F32 accumulator supported for now
+    const int32_t prec = ((int32_t *)dst->op_params)[3];
+    if (prec != GGML_PREC_DEFAULT && prec != GGML_PREC_F32) {
+        GGML_ABORT("flash_attn_paged: only GGML_PREC_DEFAULT/F32 supported");
+    }
+
+    // Extract op_params
+    float scale;
+    memcpy(&scale, (float *)dst->op_params, sizeof(float));
+    const int64_t block_size = ((int32_t *)dst->op_params)[1];
+
+    // Extract shapes
+    const int64_t head_dim           = q->ne[0];
+    const int64_t n_heads            = q->ne[1];
+    const int64_t n_tokens           = q->ne[2];
+    const int64_t n_kv_heads         = k_pool->ne[1];
+    const int64_t n_blocks           = k_pool->ne[3];
+    const int64_t max_blocks_per_seq = block_table->ne[0];
+
+    // Validate block_size matches tensor shape (defense against manual graph construction)
+    GGML_ASSERT(block_size == k_pool->ne[2] && "block_size op_param doesn't match k_pool shape");
+
+    const int64_t gqa_ratio = n_heads / n_kv_heads;
+
+    // Pointers
+    const float   * q_data   = (const float *)   q->data;
+    const float   * k_data   = (const float *)   k_pool->data;
+    const float   * v_data   = (const float *)   v_pool->data;
+    const int32_t * bt_data  = (const int32_t *) block_table->data;
+    const int32_t * sl_data  = (const int32_t *) seq_lens->data;
+    float         * out_data = (float *)         dst->data;
+
+    // Work buffer for scores
+    const int64_t max_seq_len = max_blocks_per_seq * block_size;
+    float * scores = (float *)params->wdata + params->ith * max_seq_len;
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    // For v1: assume single sequence (n_seqs=1, all tokens belong to seq 0)
+    // TODO: add token-to-seq mapping for multi-sequence batching
+    const int64_t seq_idx = 0;
+    const int64_t seq_len = sl_data[seq_idx];
+
+    // Validate seq_len fits in work buffer (hoisted since seq_idx is constant in v1)
+    GGML_ASSERT(seq_len <= max_seq_len && "seq_len exceeds max representable by block_table");
+
+    // Parallelize over tokens
+    for (int64_t t = ith; t < n_tokens; t += nth) {
+        for (int64_t h = 0; h < n_heads; h++) {
+            const int64_t kv_h = h / gqa_ratio;
+
+            // Q vector: [head_dim, n_heads, n_tokens]
+            const float * q_vec = q_data + t * (n_heads * head_dim) + h * head_dim;
+
+            // Output vector
+            float * out_vec = out_data + t * (n_heads * head_dim) + h * head_dim;
+
+            // Handle empty sequence edge case (avoid inf in softmax)
+            if (seq_len == 0) {
+                memset(out_vec, 0, head_dim * sizeof(float));
+                continue;
+            }
+
+            // Phase 1: QK^T scores
+            float max_score = -INFINITY;
+            for (int64_t p = 0; p < seq_len; p++) {
+                const int64_t block_idx    = p / block_size;
+                const int64_t block_offset = p % block_size;
+                const int32_t phys_block   = bt_data[seq_idx * max_blocks_per_seq + block_idx];
+
+                // Bounds check: invalid or out-of-range block
+                if (phys_block < 0 || phys_block >= n_blocks) {
+                    scores[p] = -INFINITY;
+                    continue;
+                }
+
+                // K vector: [head_dim, n_kv_heads, block_size, n_blocks]
+                // Cast phys_block to int64_t to ensure 64-bit multiplication
+                const float * k_vec = k_data
+                    + static_cast<int64_t>(phys_block) * (head_dim * n_kv_heads * block_size)
+                    + block_offset * (head_dim * n_kv_heads)
+                    + kv_h * head_dim;
+
+                float score = 0.0f;
+                for (int64_t d = 0; d < head_dim; d++) {
+                    score += q_vec[d] * k_vec[d];
+                }
+                score *= scale;
+                scores[p] = score;
+                if (score > max_score) max_score = score;
+            }
+
+            // Handle all-invalid-blocks edge case (corrupted block table)
+            // expf(-INFINITY - (-INFINITY)) = expf(NaN) = NaN, so bail early
+            if (max_score == -INFINITY) {
+                memset(out_vec, 0, head_dim * sizeof(float));
+                continue;
+            }
+
+            // Phase 2: Softmax
+            float sum_exp = 0.0f;
+            for (int64_t p = 0; p < seq_len; p++) {
+                scores[p] = expf(scores[p] - max_score);
+                sum_exp += scores[p];
+            }
+            const float inv_sum = 1.0f / sum_exp;
+            for (int64_t p = 0; p < seq_len; p++) {
+                scores[p] *= inv_sum;
+            }
+
+            // Phase 3: Weighted sum of V
+            memset(out_vec, 0, head_dim * sizeof(float));
+            for (int64_t p = 0; p < seq_len; p++) {
+                const int64_t block_idx    = p / block_size;
+                const int64_t block_offset = p % block_size;
+                const int32_t phys_block   = bt_data[seq_idx * max_blocks_per_seq + block_idx];
+
+                // Same bounds check as phase 1
+                if (phys_block < 0 || phys_block >= n_blocks) continue;
+
+                const float * v_vec = v_data
+                    + static_cast<int64_t>(phys_block) * (head_dim * n_kv_heads * block_size)
+                    + block_offset * (head_dim * n_kv_heads)
+                    + kv_h * head_dim;
+
+                const float w = scores[p];
+                for (int64_t d = 0; d < head_dim; d++) {
+                    out_vec[d] += w * v_vec[d];
+                }
+            }
+        }
+    }
+}
+
 // ggml_compute_forward_flash_attn_back
 
 static void ggml_compute_forward_flash_attn_back_f32(

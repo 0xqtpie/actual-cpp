@@ -5363,6 +5363,11 @@ struct ggml_tensor * ggml_flash_attn_paged(
 
     GGML_ASSERT(q->ne[3] == 1);  // no batching in q
 
+    // Type validation (kernel assumes F32 — no conversion paths yet)
+    GGML_ASSERT(q->type == GGML_TYPE_F32);
+    GGML_ASSERT(k_pool->type == GGML_TYPE_F32);
+    GGML_ASSERT(v_pool->type == GGML_TYPE_F32);
+
     // Contiguity (kernel uses pointer arithmetic)
     GGML_ASSERT(ggml_is_contiguous(q));
     GGML_ASSERT(ggml_is_contiguous(k_pool));
