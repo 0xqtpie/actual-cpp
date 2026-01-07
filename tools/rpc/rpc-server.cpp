@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <thread>
 #include <regex>
+#include <cstring>
 
 namespace fs = std::filesystem;
 
