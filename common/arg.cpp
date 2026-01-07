@@ -2078,6 +2078,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 GGML_UNUSED(params);
             }
         ).set_env("LLAMA_ARG_RPC"));
+        add_opt(common_arg(
+            {"--rpc-topology"}, "{hub,ring}",
+            "RPC topology mode (default: hub)\n"
+            "- hub: hub-and-spoke topology (current behavior)\n"
+            "- ring: pipeline ring topology",
+            [](common_params & params, const std::string & value) {
+                /**/ if (value == "hub")  { params.rpc_topology = RPC_TOPOLOGY_HUB;  }
+                else if (value == "ring") { params.rpc_topology = RPC_TOPOLOGY_RING; }
+                else { throw std::invalid_argument("invalid value"); }
+            }
+        ).set_env("LLAMA_ARG_RPC_TOPOLOGY"));
     }
     add_opt(common_arg(
         {"--mlock"},

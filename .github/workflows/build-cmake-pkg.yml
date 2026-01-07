@@ -1,7 +1,7 @@
 name: Build relocatable cmake package
-on:
-  workflow_dispatch:
-  workflow_call:
+
+# DISABLED: Not using cmake package builds
+on: []
 
 jobs:
   linux:

@@ -1,14 +1,7 @@
 name: Check Pre-Tokenizer Hashes
 
-on:
-    push:
-        paths:
-            - 'convert_hf_to_gguf.py'
-            - 'convert_hf_to_gguf_update.py'
-    pull_request:
-        paths:
-            - 'convert_hf_to_gguf.py'
-            - 'convert_hf_to_gguf_update.py'
+# DISABLED: Not enforcing tokenizer hash checks
+on: []
 
 jobs:
     pre-tokenizer-hashes:

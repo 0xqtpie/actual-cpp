@@ -11,6 +11,66 @@ extern "C" {
 #define RPC_PROTO_PATCH_VERSION    0
 #define GGML_RPC_MAX_SERVERS       16
 
+// Ring topology configuration
+#define GGML_RPC_MAX_RING_NODES    32
+#define GGML_RPC_RING_TIMEOUT_MS   30000
+
+// RPC topology mode
+enum rpc_topology_mode {
+    RPC_TOPOLOGY_HUB  = 0,  // Hub-and-spoke (default)
+    RPC_TOPOLOGY_RING = 1,  // Pipeline ring
+};
+
+// Ring node configuration (sent during ring initialization)
+struct rpc_ring_config {
+    uint32_t n_world;           // total nodes in ring
+    uint32_t rank;              // this node's rank (0 = server/master)
+    uint32_t n_layers;          // total model layers
+    uint32_t layer_start;       // first layer this node processes
+    uint32_t layer_end;         // last layer (exclusive)
+    uint32_t n_layer_window[GGML_RPC_MAX_RING_NODES];  // layers per node
+    char     next_peer[256];    // next node endpoint (ip:port)
+    char     prev_peer[256];    // previous node endpoint (for info)
+    uint8_t  is_last;           // true if last worker (connects back to server)
+};
+
+// New RPC commands for ring topology
+enum rpc_ring_cmd {
+    RPC_CMD_RING_INIT    = 20,  // Server -> Worker: initialize ring mode
+    RPC_CMD_RING_FORWARD = 21,  // Worker -> Worker: forward activations
+    RPC_CMD_RING_SYNC    = 22,  // Barrier synchronization
+    RPC_CMD_RING_COMPUTE = 23,  // Ring compute: compute graph with activation pipeline
+};
+
+// Ring forward message - for passing activations between nodes
+#pragma pack(push, 1)
+struct rpc_msg_ring_forward_header {
+    uint64_t tensor_size;     // Size of tensor data in bytes
+    int64_t  ne[4];           // Tensor dimensions
+    uint32_t layer_idx;       // Which layer produced this
+    uint32_t sequence_id;     // For ordering/debugging
+    uint8_t  tensor_type;     // ggml_type of tensor data
+    uint8_t  flags;           // Reserved flags (0 = normal, 1 = final output)
+};
+
+struct rpc_msg_ring_sync_req {
+    uint32_t sync_id;         // Monotonic counter for sync points
+    uint32_t flags;           // Reserved
+};
+
+struct rpc_msg_ring_sync_rsp {
+    uint32_t sync_id;         // Echo back
+    uint8_t  ready;           // 1 = all nodes reached this point
+};
+
+// Ring compute request - triggers activation pipeline
+struct rpc_msg_ring_compute_req {
+    uint32_t device;          // Device to compute on
+    uint32_t sequence_id;     // For ordering/tracking
+    uint8_t  flags;           // 0 = normal, 1 = first node with input, 2 = last node expecting output
+};
+#pragma pack(pop)
+
 // backend API
 GGML_BACKEND_API ggml_backend_t ggml_backend_rpc_init(const char * endpoint, uint32_t device);
 GGML_BACKEND_API bool ggml_backend_is_rpc(ggml_backend_t backend);
@@ -21,6 +81,15 @@ GGML_BACKEND_API void ggml_backend_rpc_get_device_memory(const char * endpoint, 
 
 GGML_BACKEND_API void ggml_backend_rpc_start_server(const char * endpoint, const char * cache_dir,
                                                     size_t n_threads, size_t n_devices, ggml_backend_dev_t * devices);
+
+GGML_BACKEND_API void ggml_backend_rpc_start_ring_server(
+    const char * endpoint,
+    const char * cache_dir,
+    size_t n_threads,
+    size_t n_devices,
+    ggml_backend_dev_t * devices,
+    const struct rpc_ring_config * ring_config
+);
 
 GGML_BACKEND_API ggml_backend_reg_t ggml_backend_rpc_reg(void);
 GGML_BACKEND_API ggml_backend_reg_t ggml_backend_rpc_add_server(const char * endpoint);

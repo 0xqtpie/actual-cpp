@@ -10,12 +10,8 @@
 
 name: Upload Python Package
 
-on:
-  workflow_dispatch:
-  push:
-    # Pattern matched against refs/tags
-    tags:
-      - 'gguf-v*'           # Push events to every version tag
+# DISABLED: Not publishing gguf package
+on: []
 
 
 jobs:

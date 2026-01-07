@@ -137,6 +137,12 @@ struct rpc_server_params {
     bool                     use_cache   = false;
     int                      n_threads   = std::max(1U, std::thread::hardware_concurrency()/2);
     std::vector<std::string> devices;
+
+    // Ring topology parameters
+    bool                     ring_mode   = false;
+    uint32_t                 ring_rank   = 0;
+    uint32_t                 ring_n_world = 0;
+    std::string              ring_next_peer;
 };
 
 static void print_usage(int /*argc*/, char ** argv, rpc_server_params params) {
@@ -148,6 +154,10 @@ static void print_usage(int /*argc*/, char ** argv, rpc_server_params params) {
     fprintf(stderr, "  -H, --host HOST                  host to bind to (default: %s)\n", params.host.c_str());
     fprintf(stderr, "  -p, --port PORT                  port to bind to (default: %d)\n", params.port);
     fprintf(stderr, "  -c, --cache                      enable local file cache\n");
+    fprintf(stderr, "  --ring                           enable ring mode (worker receives config from server)\n");
+    fprintf(stderr, "  --ring-rank N                    this node's rank in ring (0 = master)\n");
+    fprintf(stderr, "  --ring-world N                   total nodes in ring\n");
+    fprintf(stderr, "  --ring-next HOST:PORT            next node endpoint in ring\n");
     fprintf(stderr, "\n");
 }
 
@@ -195,6 +205,17 @@ static bool rpc_server_params_parse(int argc, char ** argv, rpc_server_params & 
             }
         } else if (arg == "-c" || arg == "--cache") {
             params.use_cache = true;
+        } else if (arg == "--ring") {
+            params.ring_mode = true;
+        } else if (arg == "--ring-rank") {
+            if (++i >= argc) return false;
+            params.ring_rank = std::stoi(argv[i]);
+        } else if (arg == "--ring-world") {
+            if (++i >= argc) return false;
+            params.ring_n_world = std::stoi(argv[i]);
+        } else if (arg == "--ring-next") {
+            if (++i >= argc) return false;
+            params.ring_next_peer = argv[i];
         } else if (arg == "-h" || arg == "--help") {
             print_usage(argc, argv, params);
             exit(0);
@@ -297,6 +318,32 @@ int main(int argc, char * argv[]) {
         return 1;
     }
 
-    start_server_fn(endpoint.c_str(), cache_dir, params.n_threads, devices.size(), devices.data());
+    if (params.ring_mode) {
+        printf("[Ring] Ring mode enabled\n");
+        printf("[Ring] Rank: %u, World: %u\n", params.ring_rank, params.ring_n_world);
+        printf("[Ring] Next peer: %s\n", params.ring_next_peer.c_str());
+
+        // Try to get the ring server function
+        auto start_ring_server_fn = (decltype(ggml_backend_rpc_start_ring_server)*)
+            ggml_backend_reg_get_proc_address(reg, "ggml_backend_rpc_start_ring_server");
+
+        if (start_ring_server_fn) {
+            rpc_ring_config config = {};
+            config.rank = params.ring_rank;
+            config.n_world = params.ring_n_world;
+            strncpy(config.next_peer, params.ring_next_peer.c_str(), sizeof(config.next_peer) - 1);
+            config.is_last = (params.ring_rank == params.ring_n_world - 1);
+
+            start_ring_server_fn(endpoint.c_str(), cache_dir, params.n_threads,
+                                devices.size(), devices.data(), &config);
+        } else {
+            fprintf(stderr, "[Ring] Ring server function not available yet, falling back to hub mode\n");
+            start_server_fn(endpoint.c_str(), cache_dir, params.n_threads,
+                           devices.size(), devices.data());
+        }
+    } else {
+        start_server_fn(endpoint.c_str(), cache_dir, params.n_threads,
+                       devices.size(), devices.data());
+    }
     return 0;
 }

@@ -278,6 +278,12 @@ struct common_params_diffusion {
     bool    add_gumbel_noise = false; // add gumbel noise to the logits if temp > 0.0
 };
 
+// RPC topology modes for distributed inference
+enum rpc_topology_mode {
+    RPC_TOPOLOGY_HUB  = 0,  // Default hub-and-spoke (current behavior)
+    RPC_TOPOLOGY_RING = 1,  // Pipeline ring topology
+};
+
 // reasoning API response format (not to be confused as chat template's reasoning format)
 enum common_reasoning_format {
     COMMON_REASONING_FORMAT_NONE,
@@ -479,6 +485,8 @@ struct common_params {
     int reasoning_budget = -1;
     bool prefill_assistant = true; // if true, any trailing assistant message will be prefilled into the response
     int sleep_idle_seconds = -1;   // if >0, server will sleep after this many seconds of idle time
+
+    enum rpc_topology_mode rpc_topology = RPC_TOPOLOGY_HUB;  // RPC topology mode
 
     std::vector<std::string> api_keys;
 

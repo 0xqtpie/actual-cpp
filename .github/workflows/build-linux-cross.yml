@@ -1,7 +1,7 @@
 name: Build on Linux using cross-compiler
-on:
-  workflow_dispatch:
-  workflow_call:
+
+# DISABLED: Not using cross-compilation builds
+on: []
 
 jobs:
   # ubuntu-24-riscv64-cpu-cross:

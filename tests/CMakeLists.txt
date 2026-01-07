@@ -224,6 +224,13 @@ llama_build(test-flash-attn-paged.cpp)
 target_link_libraries(test-flash-attn-paged PRIVATE ggml)
 llama_test(test-flash-attn-paged)
 
+# RPC ring topology test - validates layer assignment and struct layouts
+if (GGML_RPC)
+    add_executable(test-rpc-ring test-rpc-ring.cpp)
+    target_link_libraries(test-rpc-ring PRIVATE ggml)
+    add_test(NAME test-rpc-ring COMMAND test-rpc-ring)
+endif()
+
 llama_build_and_test(test-model-load-cancel.cpp LABEL "model")
 llama_build_and_test(test-autorelease.cpp       LABEL "model")
 llama_build_and_test(test-backend-sampler.cpp   LABEL "model")

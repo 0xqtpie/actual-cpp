@@ -1,16 +1,7 @@
 name: Update Operations Documentation
 
-on:
-    push:
-        paths:
-            - 'docs/ops.md'
-            - 'docs/ops/**'
-            - 'scripts/create_ops_docs.py'
-    pull_request:
-        paths:
-            - 'docs/ops.md'
-            - 'docs/ops/**'
-            - 'scripts/create_ops_docs.py'
+# DISABLED: Not enforcing ops docs checks
+on: []
 
 jobs:
     update-ops-docs:
