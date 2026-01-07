@@ -3,6 +3,7 @@
 #endif
 
 #include "ggml.h"
+#include "ggml-backend.h"
 #include "gguf.h"
 
 #include "common.h"
@@ -1107,6 +1108,29 @@ common_init_result::common_init_result(common_params & params) :
     }
 
     pimpl->model.reset(model);
+
+    // Initialize RPC ring topology if requested
+    if (params.rpc_topology == RPC_TOPOLOGY_RING && !params.rpc_servers.empty()) {
+        uint32_t n_layers = llama_model_n_layer(model);
+        ggml_backend_reg_t rpc_reg = ggml_backend_reg_by_name("RPC");
+        if (rpc_reg) {
+            typedef bool (*ggml_backend_rpc_init_ring_t)(const char *, uint32_t);
+            auto init_ring_fn = (ggml_backend_rpc_init_ring_t)ggml_backend_reg_get_proc_address(rpc_reg, "ggml_backend_rpc_init_ring");
+            if (init_ring_fn) {
+                if (!init_ring_fn(params.rpc_servers.c_str(), n_layers)) {
+                    LOG_ERR("%s: failed to initialize RPC ring topology\n", __func__);
+                    return;
+                }
+                LOG_INF("%s: RPC ring topology initialized with %u layers\n", __func__, n_layers);
+            } else {
+                LOG_ERR("%s: RPC ring init function not found\n", __func__);
+                return;
+            }
+        } else {
+            LOG_ERR("%s: RPC backend not found for ring topology\n", __func__);
+            return;
+        }
+    }
 
     const llama_vocab * vocab = llama_model_get_vocab(model);
 

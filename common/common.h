@@ -487,6 +487,7 @@ struct common_params {
     int sleep_idle_seconds = -1;   // if >0, server will sleep after this many seconds of idle time
 
     enum rpc_topology_mode rpc_topology = RPC_TOPOLOGY_HUB;  // RPC topology mode
+    std::string rpc_servers;  // comma-separated list of RPC servers (for ring init)
 
     std::vector<std::string> api_keys;
 

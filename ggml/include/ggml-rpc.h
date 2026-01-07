@@ -94,6 +94,17 @@ GGML_BACKEND_API void ggml_backend_rpc_start_ring_server(
 GGML_BACKEND_API ggml_backend_reg_t ggml_backend_rpc_reg(void);
 GGML_BACKEND_API ggml_backend_reg_t ggml_backend_rpc_add_server(const char * endpoint);
 
+// Ring topology client-side API
+
+// Initialize ring topology across multiple RPC endpoints
+// endpoints: comma-separated list of endpoints (e.g., "host1:50052,host2:50052")
+// n_layers: total layers in model (for layer distribution)
+// Returns true on success
+GGML_BACKEND_API bool ggml_backend_rpc_init_ring(const char * endpoints, uint32_t n_layers);
+
+// Check if ring mode is active
+GGML_BACKEND_API bool ggml_backend_rpc_is_ring_mode(void);
+
 #ifdef  __cplusplus
 }
 #endif

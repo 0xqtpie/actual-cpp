@@ -30,8 +30,17 @@
 #include <fstream>
 #include <filesystem>
 #include <algorithm>
+#include <atomic>
 
 static const char * RPC_DEBUG = std::getenv("GGML_RPC_DEBUG");
+
+// Global ring state for client-side coordination
+static struct {
+    bool enabled = false;
+    std::vector<std::string> endpoints;
+    uint32_t n_layers = 0;
+    std::atomic<uint32_t> sequence_counter{0};
+} g_ring_state;
 
 #define LOG_DBG(...) \
     do { if (RPC_DEBUG) GGML_LOG_DEBUG(__VA_ARGS__); } while (0)
@@ -524,6 +533,38 @@ static bool send_rpc_cmd(const std::shared_ptr<socket_t> & sock, enum rpc_cmd cm
     return true;
 }
 
+// Ring RPC command variants - ring commands use different enum but same protocol
+static bool send_ring_cmd(const std::shared_ptr<socket_t> & sock, enum rpc_ring_cmd cmd, const void * input, size_t input_size) {
+    uint8_t cmd_byte = cmd;
+    if (!send_data(sock->fd, &cmd_byte, sizeof(cmd_byte))) {
+        return false;
+    }
+    if (!send_data(sock->fd, &input_size, sizeof(input_size))) {
+        return false;
+    }
+    if (!send_data(sock->fd, input, input_size)) {
+        return false;
+    }
+    return true;
+}
+
+static bool send_ring_cmd(const std::shared_ptr<socket_t> & sock, enum rpc_ring_cmd cmd, const void * input, size_t input_size, void * output, size_t output_size) {
+    if (!send_ring_cmd(sock, cmd, input, input_size)) {
+        return false;
+    }
+    uint64_t out_size;
+    if (!recv_data(sock->fd, &out_size, sizeof(out_size))) {
+        return false;
+    }
+    if (out_size != output_size) {
+        return false;
+    }
+    if (!recv_data(sock->fd, output, output_size)) {
+        return false;
+    }
+    return true;
+}
+
 // RPC client-side implementation
 
 static bool check_server_version(const std::shared_ptr<socket_t> & sock) {
@@ -956,6 +997,61 @@ static enum ggml_status ggml_backend_rpc_graph_compute(ggml_backend_t backend, g
     ggml_backend_rpc_context * rpc_ctx = (ggml_backend_rpc_context *)backend->context;
 
     GGML_ASSERT(cgraph->n_nodes > 0);
+
+    // Ring mode: use RPC_CMD_RING_COMPUTE instead of RPC_CMD_GRAPH_COMPUTE
+    if (g_ring_state.enabled) {
+        // Get next sequence ID
+        uint32_t sequence_id = g_ring_state.sequence_counter.fetch_add(1);
+
+        // Serialize graph data
+        std::vector<uint8_t> graph_data;
+        serialize_graph(rpc_ctx->device, cgraph, graph_data);
+
+        // Build ring compute request
+        // Format: sequence_id (4 bytes) + graph_data
+        std::vector<uint8_t> input;
+        input.resize(sizeof(uint32_t) + graph_data.size());
+        memcpy(input.data(), &sequence_id, sizeof(sequence_id));
+        memcpy(input.data() + sizeof(sequence_id), graph_data.data(), graph_data.size());
+
+        // Send to first worker in the ring
+        if (g_ring_state.endpoints.empty()) {
+            GGML_LOG_ERROR("[RPC Ring] No endpoints configured\n");
+            return GGML_STATUS_FAILED;
+        }
+
+        auto sock = get_socket(g_ring_state.endpoints[0]);
+        if (sock == nullptr) {
+            GGML_LOG_ERROR("[RPC Ring] Failed to connect to first worker: %s\n",
+                          g_ring_state.endpoints[0].c_str());
+            return GGML_STATUS_FAILED;
+        }
+
+        LOG_DBG("[RPC Ring] Sending ring compute request seq=%u to %s\n",
+                sequence_id, g_ring_state.endpoints[0].c_str());
+
+        // Send ring compute command
+        bool status = send_ring_cmd(sock, RPC_CMD_RING_COMPUTE, input.data(), input.size());
+        RPC_STATUS_ASSERT(status);
+
+        // Wait for acknowledgment from the ring (last worker sends ack back)
+        // The ack indicates the ring has completed processing
+        uint8_t ack = 0;
+        if (!recv_data(sock->fd, &ack, sizeof(ack))) {
+            GGML_LOG_ERROR("[RPC Ring] Failed to receive ring completion ack\n");
+            return GGML_STATUS_FAILED;
+        }
+
+        if (ack != 1) {
+            GGML_LOG_ERROR("[RPC Ring] Ring compute failed (ack=%d)\n", ack);
+            return GGML_STATUS_FAILED;
+        }
+
+        LOG_DBG("[RPC Ring] Ring compute completed seq=%u\n", sequence_id);
+        return GGML_STATUS_SUCCESS;
+    }
+
+    // Hub mode: use existing logic
     bool reuse = rpc_ctx->gc.is_cached(cgraph);
     if (reuse) {
         rpc_msg_graph_recompute_req request;
@@ -1065,6 +1161,146 @@ void ggml_backend_rpc_get_device_memory(const char * endpoint, uint32_t device, 
         return;
     }
     get_device_memory(sock, device, free, total);
+}
+
+// Ring topology client-side implementation
+
+// Helper to split comma-separated endpoints
+static std::vector<std::string> split_endpoints(const std::string & str) {
+    std::vector<std::string> result;
+    std::string current;
+    for (char c : str) {
+        if (c == ',') {
+            if (!current.empty()) {
+                result.push_back(current);
+                current.clear();
+            }
+        } else if (c != ' ') {  // skip whitespace
+            current += c;
+        }
+    }
+    if (!current.empty()) {
+        result.push_back(current);
+    }
+    return result;
+}
+
+bool ggml_backend_rpc_init_ring(const char * endpoints, uint32_t n_layers) {
+    if (endpoints == nullptr || n_layers == 0) {
+        GGML_LOG_ERROR("[RPC Ring] Invalid parameters: endpoints=%s, n_layers=%u\n",
+                      endpoints ? endpoints : "(null)", n_layers);
+        return false;
+    }
+
+    auto endpoint_list = split_endpoints(endpoints);
+    if (endpoint_list.empty()) {
+        GGML_LOG_ERROR("[RPC Ring] No endpoints specified\n");
+        return false;
+    }
+
+    if (endpoint_list.size() > GGML_RPC_MAX_RING_NODES - 1) {
+        GGML_LOG_ERROR("[RPC Ring] Too many endpoints: %zu (max %d)\n", endpoint_list.size(), GGML_RPC_MAX_RING_NODES - 1);
+        return false;
+    }
+
+    // n_world includes the server (rank 0) plus all workers
+    uint32_t n_world = (uint32_t)endpoint_list.size() + 1;
+
+    // Compute layer windows for all ranks (including server at rank 0)
+    uint32_t layer_starts[GGML_RPC_MAX_RING_NODES];
+    uint32_t layer_ends[GGML_RPC_MAX_RING_NODES];
+
+    // Simple equal distribution with remainder going to first nodes
+    uint32_t layers_per_node = n_layers / n_world;
+    uint32_t remainder = n_layers % n_world;
+
+    uint32_t current = 0;
+    for (uint32_t rank = 0; rank < n_world; rank++) {
+        layer_starts[rank] = current;
+        uint32_t this_count = layers_per_node + (rank < remainder ? 1 : 0);
+        current += this_count;
+        layer_ends[rank] = current;
+    }
+
+    LOG_DBG("[RPC Ring] Initializing ring with %zu workers, %u layers, %u world size\n",
+            endpoint_list.size(), n_layers, n_world);
+
+    // Send RPC_CMD_RING_INIT to each worker (workers have rank 1..n_workers)
+    for (size_t i = 0; i < endpoint_list.size(); i++) {
+        uint32_t rank = (uint32_t)(i + 1);  // Worker rank starts at 1 (server is rank 0)
+
+        auto sock = get_socket(endpoint_list[i]);
+        if (sock == nullptr) {
+            GGML_LOG_ERROR("[RPC Ring] Failed to connect to endpoint: %s\n", endpoint_list[i].c_str());
+            return false;
+        }
+
+        // Build ring configuration for this worker
+        rpc_ring_config config;
+        memset(&config, 0, sizeof(config));
+        config.n_world = n_world;
+        config.rank = rank;
+        config.n_layers = n_layers;
+        config.layer_start = layer_starts[rank];
+        config.layer_end = layer_ends[rank];
+
+        // Copy all layer windows
+        for (uint32_t r = 0; r < n_world; r++) {
+            config.n_layer_window[r] = layer_ends[r] - layer_starts[r];
+        }
+
+        // Set next peer:
+        // - For all workers except last: next worker
+        // - For last worker: first worker (completing the ring back to rank 1, not server)
+        // Note: Server (rank 0) receives results back from last worker via return channel
+        if (i == endpoint_list.size() - 1) {
+            // Last worker - next peer is first worker to complete ring among workers
+            // But for returning results to server, we use special flag
+            config.is_last = 1;
+            strncpy(config.next_peer, endpoint_list[0].c_str(), sizeof(config.next_peer) - 1);
+        } else {
+            config.is_last = 0;
+            strncpy(config.next_peer, endpoint_list[i + 1].c_str(), sizeof(config.next_peer) - 1);
+        }
+
+        // Set previous peer for info
+        if (i == 0) {
+            // First worker - previous is server (but server doesn't have RPC endpoint for this)
+            strncpy(config.prev_peer, "server", sizeof(config.prev_peer) - 1);
+        } else {
+            strncpy(config.prev_peer, endpoint_list[i - 1].c_str(), sizeof(config.prev_peer) - 1);
+        }
+
+        LOG_DBG("[RPC Ring] Sending init to %s: rank=%u, layers=[%u,%u), next=%s, is_last=%d\n",
+                endpoint_list[i].c_str(), rank, config.layer_start, config.layer_end,
+                config.next_peer, config.is_last);
+
+        // Send ring init command and wait for acknowledgment
+        uint8_t ack = 0;
+        bool status = send_ring_cmd(sock, RPC_CMD_RING_INIT, &config, sizeof(config), &ack, sizeof(ack));
+        if (!status || ack != 1) {
+            GGML_LOG_ERROR("[RPC Ring] Failed to initialize ring on endpoint: %s (status=%d, ack=%d)\n",
+                          endpoint_list[i].c_str(), status, ack);
+            return false;
+        }
+
+        LOG_DBG("[RPC Ring] Successfully initialized worker %zu at %s\n", i, endpoint_list[i].c_str());
+    }
+
+    // Store ring state globally
+    g_ring_state.enabled = true;
+    g_ring_state.endpoints = endpoint_list;
+    g_ring_state.n_layers = n_layers;
+    g_ring_state.sequence_counter = 0;
+
+    GGML_LOG_INFO("[RPC Ring] Ring topology initialized: %zu workers, %u layers\n",
+                  endpoint_list.size(), n_layers);
+
+    return true;
+}
+
+bool ggml_backend_rpc_is_ring_mode(void) {
+    return g_ring_state.enabled;
 }
 
 // RPC server-side implementation
@@ -3178,6 +3414,12 @@ static void * ggml_backend_rpc_get_proc_address(ggml_backend_reg_t reg, const ch
     }
     if (std::strcmp(name, "ggml_backend_rpc_start_server") == 0) {
         return (void *)ggml_backend_rpc_start_server;
+    }
+    if (std::strcmp(name, "ggml_backend_rpc_init_ring") == 0) {
+        return (void *)ggml_backend_rpc_init_ring;
+    }
+    if (std::strcmp(name, "ggml_backend_rpc_is_ring_mode") == 0) {
+        return (void *)ggml_backend_rpc_is_ring_mode;
     }
     return NULL;
 
