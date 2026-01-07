@@ -279,10 +279,14 @@ struct common_params_diffusion {
 };
 
 // RPC topology modes for distributed inference
+// (may also be defined in ggml-rpc.h - use guard to avoid redefinition)
+#ifndef RPC_TOPOLOGY_MODE_DEFINED
+#define RPC_TOPOLOGY_MODE_DEFINED
 enum rpc_topology_mode {
     RPC_TOPOLOGY_HUB  = 0,  // Default hub-and-spoke (current behavior)
     RPC_TOPOLOGY_RING = 1,  // Pipeline ring topology
 };
+#endif
 
 // reasoning API response format (not to be confused as chat template's reasoning format)
 enum common_reasoning_format {
@@ -488,6 +492,9 @@ struct common_params {
 
     enum rpc_topology_mode rpc_topology = RPC_TOPOLOGY_HUB;  // RPC topology mode
     std::string rpc_servers;  // comma-separated list of RPC servers (for ring init)
+
+    int rpc_serve_port = 0;       // if > 0, run as RPC server on this port instead of HTTP server
+    bool rpc_serve_cache = false; // enable local cache for RPC server mode
 
     std::vector<std::string> api_keys;
 

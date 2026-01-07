@@ -2657,6 +2657,21 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_PORT"));
     add_opt(common_arg(
+        {"--rpc-serve"}, "PORT",
+        "Run as RPC worker server on PORT instead of HTTP server.\n"
+        "This makes aci-server act like aci-rpc.",
+        [](common_params & params, int value) {
+            params.rpc_serve_port = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--rpc-serve-cache", "-rsc"},
+        "Enable local cache for RPC serve mode",
+        [](common_params & params) {
+            params.rpc_serve_cache = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--path"}, "PATH",
         string_format("path to serve static files from (default: %s)", params.public_path.c_str()),
         [](common_params & params, const std::string & value) {

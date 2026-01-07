@@ -16,10 +16,14 @@ extern "C" {
 #define GGML_RPC_RING_TIMEOUT_MS   30000
 
 // RPC topology mode
+// (may also be defined in common.h - use guard to avoid redefinition)
+#ifndef RPC_TOPOLOGY_MODE_DEFINED
+#define RPC_TOPOLOGY_MODE_DEFINED
 enum rpc_topology_mode {
     RPC_TOPOLOGY_HUB  = 0,  // Hub-and-spoke (default)
     RPC_TOPOLOGY_RING = 1,  // Pipeline ring
 };
+#endif
 
 // Ring node configuration (sent during ring initialization)
 struct rpc_ring_config {
