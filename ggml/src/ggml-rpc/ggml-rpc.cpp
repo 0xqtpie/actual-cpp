@@ -120,6 +120,12 @@ enum rpc_cmd {
 };
 
 static_assert(RPC_CMD_HELLO == 14, "RPC_CMD_HELLO must be always 14");
+static_assert(RPC_CMD_COUNT == 17, "RPC_CMD_COUNT must be 17 (standard commands 0-16)");
+// Ring command enum assertions - ensure header and implementation agree
+static_assert(RPC_CMD_RING_INIT == 20, "RPC_CMD_RING_INIT must be 20");
+static_assert(RPC_CMD_RING_FORWARD == 21, "RPC_CMD_RING_FORWARD must be 21");
+static_assert(RPC_CMD_RING_SYNC == 22, "RPC_CMD_RING_SYNC must be 22");
+static_assert(RPC_CMD_RING_COMPUTE == 23, "RPC_CMD_RING_COMPUTE must be 23");
 
 // Try RPC_CMD_SET_TENSOR_HASH first when data size is larger than this threshold
 const size_t HASH_THRESHOLD = 10 * 1024 * 1024;
@@ -1373,6 +1379,7 @@ public:
     // Ring topology methods
     bool enable_ring_mode(const rpc_ring_config & config);
     bool init_ring_connections();
+    bool ensure_ring_connections();  // Lazy init: returns true if connections are ready
     bool ring_forward(const void * data, size_t size);
     bool ring_receive(void * data, size_t size);
 
@@ -1409,6 +1416,7 @@ private:
 
     // Ring topology state
     bool ring_mode_enabled = false;
+    bool ring_connections_initialized = false;  // Whether inter-worker ring connections are established
     rpc_ring_config ring_config;
     std::shared_ptr<socket_t> ring_send_socket;   // To next peer
     std::shared_ptr<socket_t> ring_recv_socket;   // From previous peer
@@ -2369,7 +2377,20 @@ bool rpc_server::init_ring_connections() {
     }
 
     printf("[Ring] Ring connections established for rank %u\n", ring_config.rank);
+    ring_connections_initialized = true;
     return true;
+}
+
+bool rpc_server::ensure_ring_connections() {
+    if (!ring_mode_enabled) {
+        return false;  // Ring mode not enabled
+    }
+    if (ring_connections_initialized) {
+        return true;  // Already initialized
+    }
+    // Lazy initialization
+    printf("[Ring] Lazy-initializing ring connections...\n");
+    return init_ring_connections();
 }
 
 bool rpc_server::ring_forward(const void * data, size_t size) {
@@ -2591,12 +2612,19 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
             break;
         }
         // Check for valid command range (standard commands or ring commands)
+        // Note: Ring commands are 20-23 (RPC_CMD_RING_INIT through RPC_CMD_RING_COMPUTE)
         bool is_valid_cmd = (cmd < RPC_CMD_COUNT) ||
-                           (cmd >= RPC_CMD_RING_INIT && cmd <= RPC_CMD_RING_SYNC);
+                           (cmd >= RPC_CMD_RING_INIT && cmd <= RPC_CMD_RING_COMPUTE);
         if (!is_valid_cmd) {
             // fail fast if the command is invalid
-            GGML_LOG_ERROR("Unknown command: %d\n", cmd);
+            GGML_LOG_ERROR("[RPC] Invalid command (validation): %d (valid range: 0-%d or %d-%d)\n",
+                          cmd, RPC_CMD_COUNT-1, RPC_CMD_RING_INIT, RPC_CMD_RING_COMPUTE);
             break;
+        }
+        // Debug: log ring commands for troubleshooting
+        if (cmd >= RPC_CMD_RING_INIT) {
+            GGML_LOG_INFO("[RPC] Received ring command: %d (RING_INIT=%d, RING_COMPUTE=%d)\n",
+                         cmd, RPC_CMD_RING_INIT, RPC_CMD_RING_COMPUTE);
         }
         switch (cmd) {
             case RPC_CMD_HELLO: {
@@ -3034,6 +3062,13 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
                     return;
                 }
 
+                // Lazy initialization of ring connections on first RING_COMPUTE
+                // This ensures all workers have received their config before connections are established
+                if (!server.ensure_ring_connections()) {
+                    GGML_LOG_ERROR("[Ring] Failed to ensure ring connections are ready\n");
+                    return;
+                }
+
                 // Parse sequence_id from the first bytes of input
                 if (input.size() < sizeof(uint32_t)) {
                     GGML_LOG_ERROR("[Ring] RING_COMPUTE: input too small for sequence_id\n");
@@ -3061,7 +3096,8 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
                 break;
             }
             default: {
-                GGML_LOG_ERROR("Unknown command: %d\n", cmd);
+                // This should never happen if validation is correct
+                GGML_LOG_ERROR("[RPC] Unhandled command in switch: %d (passed validation but no case matched)\n", cmd);
                 return;
             }
         }
