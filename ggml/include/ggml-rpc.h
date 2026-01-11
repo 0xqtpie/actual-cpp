@@ -27,15 +27,17 @@ enum rpc_topology_mode {
 
 // Ring node configuration (sent during ring initialization)
 struct rpc_ring_config {
-    uint32_t n_world;           // total nodes in ring
-    uint32_t rank;              // this node's rank (0 = server/master)
+    uint32_t n_world;           // total nodes in ring (including master as rank 0)
+    uint32_t rank;              // this node's rank (0 = server/master, 1..N = workers)
     uint32_t n_layers;          // total model layers
     uint32_t layer_start;       // first layer this node processes
     uint32_t layer_end;         // last layer (exclusive)
+    uint32_t base_port;         // base RPC port for calculating ring ports (port + 1000 + rank)
     uint32_t n_layer_window[GGML_RPC_MAX_RING_NODES];  // layers per node
-    char     next_peer[256];    // next node endpoint (ip:port)
+    char     next_peer[256];    // next node endpoint (ip:port) - ring endpoint for last worker
     char     prev_peer[256];    // previous node endpoint (for info)
-    uint8_t  is_last;           // true if last worker (connects back to server)
+    uint8_t  is_first;          // true if first worker (rank 1, receives from master)
+    uint8_t  is_last;           // true if last worker (connects back to master)
 };
 
 // New RPC commands for ring topology
