@@ -18,6 +18,7 @@
 #  endif
 #  include <windows.h>
 #  include <winsock2.h>
+#  include <ws2tcpip.h>
 #else
 #  include <arpa/inet.h>
 #  include <sys/socket.h>
@@ -46,8 +47,20 @@ static constexpr size_t MAX_CHUNK_SIZE = 1024ull * 1024ull * 1024ull; // 1 GiB
 #ifdef _WIN32
 typedef SOCKET sockfd_t;
 using ssize_t = __int64;
+static void ggml_rpc_usleep(unsigned int usec) {
+    Sleep(usec / 1000);  // Windows Sleep takes milliseconds
+}
+static void close_socket(sockfd_t fd) {
+    closesocket(fd);
+}
 #else
 typedef int sockfd_t;
+static void ggml_rpc_usleep(unsigned int usec) {
+    usleep(usec);
+}
+static void close_socket(sockfd_t fd) {
+    close(fd);
+}
 #endif
 
 // Portable MSG_NOSIGNAL - prevents SIGPIPE when writing to closed sockets
@@ -1465,7 +1478,7 @@ bool ggml_backend_rpc_init_ring(const char * endpoints, uint32_t n_layers) {
 
     if (!set_reuse_addr(listen_fd)) {
         GGML_LOG_ERROR("[RPC Ring] Failed to set SO_REUSEADDR on master ring socket\n");
-        close(listen_fd);
+        close_socket(listen_fd);
         return false;
     }
 
@@ -1477,13 +1490,13 @@ bool ggml_backend_rpc_init_ring(const char * endpoints, uint32_t n_layers) {
     if (bind(listen_fd, (struct sockaddr *)&listen_addr, sizeof(listen_addr)) < 0) {
         GGML_LOG_ERROR("[RPC Ring] Failed to bind master ring socket on port %d: %s\n",
                       g_ring_state.ring_listen_port, strerror(errno));
-        close(listen_fd);
+        close_socket(listen_fd);
         return false;
     }
 
     if (listen(listen_fd, 1) < 0) {
         GGML_LOG_ERROR("[RPC Ring] Failed to listen on master ring socket\n");
-        close(listen_fd);
+        close_socket(listen_fd);
         return false;
     }
 
@@ -1496,7 +1509,7 @@ bool ggml_backend_rpc_init_ring(const char * endpoints, uint32_t n_layers) {
     auto first_sock = get_socket(endpoint_list[0]);
     if (first_sock == nullptr) {
         GGML_LOG_ERROR("[RPC Ring] Failed to connect to first endpoint: %s\n", endpoint_list[0].c_str());
-        close(listen_fd);
+        close_socket(listen_fd);
         return false;
     }
 
@@ -1504,7 +1517,7 @@ bool ggml_backend_rpc_init_ring(const char * endpoints, uint32_t n_layers) {
     socklen_t addr_len = sizeof(local_addr);
     if (getsockname(first_sock->fd, (struct sockaddr *)&local_addr, &addr_len) < 0) {
         GGML_LOG_ERROR("[RPC Ring] Failed to get local address\n");
-        close(listen_fd);
+        close_socket(listen_fd);
         return false;
     }
 
@@ -1525,7 +1538,7 @@ bool ggml_backend_rpc_init_ring(const char * endpoints, uint32_t n_layers) {
         GGML_LOG_INFO("[RPC Ring] PHASE 3: got socket for worker %zu: %p\n", i, (void*)sock.get());
         if (sock == nullptr) {
             GGML_LOG_ERROR("[RPC Ring] Failed to connect to endpoint: %s\n", endpoint_list[i].c_str());
-            close(listen_fd);
+            close_socket(listen_fd);
             return false;
         }
 
@@ -1574,7 +1587,7 @@ bool ggml_backend_rpc_init_ring(const char * endpoints, uint32_t n_layers) {
         if (!status || ack != 1) {
             GGML_LOG_ERROR("[RPC Ring] Failed to initialize ring on endpoint: %s (status=%d, ack=%d)\n",
                           endpoint_list[i].c_str(), status, ack);
-            close(listen_fd);
+            close_socket(listen_fd);
             return false;
         }
 
@@ -1606,13 +1619,13 @@ bool ggml_backend_rpc_init_ring(const char * endpoints, uint32_t n_layers) {
         }
         if (retry < max_retries - 1) {
             LOG_DBG("[RPC Ring] Master retry %d/%d connecting to W1...\n", retry + 1, max_retries);
-            usleep(retry_delay_ms * 1000);
+            ggml_rpc_usleep(retry_delay_ms * 1000);
         }
     }
 
     if (g_ring_state.ring_send_sock == nullptr) {
         GGML_LOG_ERROR("[RPC Ring] Master failed to connect to W1 after %d retries\n", max_retries);
-        close(listen_fd);
+        close_socket(listen_fd);
         return false;
     }
 
@@ -1622,7 +1635,7 @@ bool ggml_backend_rpc_init_ring(const char * endpoints, uint32_t n_layers) {
         auto sock = get_socket(endpoint_list[i]);
         if (sock == nullptr) {
             GGML_LOG_ERROR("[RPC Ring] Failed to connect to endpoint for RING_SYNC: %s\n", endpoint_list[i].c_str());
-            close(listen_fd);
+            close_socket(listen_fd);
             return false;
         }
 
@@ -1633,7 +1646,7 @@ bool ggml_backend_rpc_init_ring(const char * endpoints, uint32_t n_layers) {
         if (!status || rsp.ready != 1) {
             GGML_LOG_ERROR("[RPC Ring] Failed to establish ring connections on worker %zu (status=%d, ready=%d)\n",
                           i, status, rsp.ready);
-            close(listen_fd);
+            close_socket(listen_fd);
             return false;
         }
         LOG_DBG("[RPC Ring] Worker %zu ring connections established\n", i);
@@ -1644,7 +1657,7 @@ bool ggml_backend_rpc_init_ring(const char * endpoints, uint32_t n_layers) {
     g_ring_state.ring_recv_sock = socket_accept(g_ring_state.ring_listen_fd);
     if (g_ring_state.ring_recv_sock == nullptr) {
         GGML_LOG_ERROR("[RPC Ring] Master failed to accept connection from last worker\n");
-        close(listen_fd);
+        close_socket(listen_fd);
         return false;
     }
 
@@ -2696,7 +2709,7 @@ rpc_server::~rpc_server() {
 #ifdef _WIN32
         closesocket(ring_recv_listen_fd);
 #else
-        close(ring_recv_listen_fd);
+        close_socket(ring_recv_listen_fd);
 #endif
     }
 }
@@ -2742,7 +2755,7 @@ bool rpc_server::init_ring_listen_socket() {
 #ifdef _WIN32
         closesocket(listen_fd);
 #else
-        close(listen_fd);
+        close_socket(listen_fd);
 #endif
         return false;
     }
@@ -2757,7 +2770,7 @@ bool rpc_server::init_ring_listen_socket() {
 #ifdef _WIN32
         closesocket(listen_fd);
 #else
-        close(listen_fd);
+        close_socket(listen_fd);
 #endif
         return false;
     }
@@ -2767,7 +2780,7 @@ bool rpc_server::init_ring_listen_socket() {
 #ifdef _WIN32
         closesocket(listen_fd);
 #else
-        close(listen_fd);
+        close_socket(listen_fd);
 #endif
         return false;
     }
@@ -2847,7 +2860,7 @@ bool rpc_server::init_ring_connections() {
 #ifdef _WIN32
             Sleep(retry_delay_ms);
 #else
-            usleep(retry_delay_ms * 1000);
+            ggml_rpc_usleep(retry_delay_ms * 1000);
 #endif
         }
     }
