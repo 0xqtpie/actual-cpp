@@ -86,8 +86,8 @@ struct socket_t {
 // Master participates in ring as rank 0:
 //   Master(0) → W1(1) → W2(2) → ... → WN(N) → Master(0)
 static struct {
-    bool enabled = false;                      // Ring topology is configured
-    bool compute_in_progress = false;          // Ring graph compute is currently executing
+    std::atomic<bool> enabled{false};              // Ring topology is configured
+    std::atomic<bool> compute_in_progress{false};  // Ring graph compute is currently executing
     std::vector<std::string> endpoints;
     uint32_t n_layers = 0;
     uint32_t n_world = 0;  // Total nodes including master (master + n_workers)
@@ -98,7 +98,7 @@ static struct {
     std::shared_ptr<socket_t> ring_send_sock;  // Send to first worker (W1)
     std::shared_ptr<socket_t> ring_recv_sock;  // Receive from last worker (WN)
     int ring_listen_port = 0;                  // Port master listens on (base + 1000 + 0)
-    bool ring_connections_ready = false;       // Whether ring connections are established
+    std::atomic<bool> ring_connections_ready{false};  // Whether ring connections are established
 } g_ring_state;
 
 // macro for nicer error messages on server crash
@@ -439,7 +439,24 @@ static std::shared_ptr<socket_t> socket_connect(const char * host, int port) {
     return sock_ptr;
 }
 
-static std::shared_ptr<socket_t> socket_accept(sockfd_t srv_sockfd) {
+static std::shared_ptr<socket_t> socket_accept(sockfd_t srv_sockfd, int timeout_sec = -1) {
+    if (timeout_sec >= 0) {
+        fd_set read_fds;
+        FD_ZERO(&read_fds);
+        FD_SET(srv_sockfd, &read_fds);
+        struct timeval tv;
+        tv.tv_sec = timeout_sec;
+        tv.tv_usec = 0;
+        int ret = select((int)srv_sockfd + 1, &read_fds, NULL, NULL, &tv);
+        if (ret <= 0) {
+            if (ret == 0) {
+                GGML_LOG_ERROR("socket_accept: timeout after %d seconds\n", timeout_sec);
+            } else {
+                GGML_LOG_ERROR("socket_accept: select failed\n");
+            }
+            return nullptr;
+        }
+    }
     auto client_socket_fd = accept(srv_sockfd, NULL, NULL);
     auto client_socket = make_socket(client_socket_fd);
     if (client_socket == nullptr) {
@@ -1068,7 +1085,7 @@ static enum ggml_status ggml_backend_rpc_graph_compute(ggml_backend_t backend, g
     GGML_ASSERT(cgraph->n_nodes > 0);
 
     GGML_LOG_INFO("[RPC graph_compute] device=%u, n_nodes=%d, ring_enabled=%d, ring_ready=%d\n",
-                  rpc_ctx->device, cgraph->n_nodes, g_ring_state.enabled, g_ring_state.ring_connections_ready);
+                  rpc_ctx->device, cgraph->n_nodes, g_ring_state.enabled.load(), g_ring_state.ring_connections_ready.load());
 
     // Ring mode: master participates in ring
     // Flow: Master → W1 → W2 → ... → WN → Master
@@ -1654,9 +1671,9 @@ bool ggml_backend_rpc_init_ring(const char * endpoints, uint32_t n_layers) {
 
     // Master accepts connection from last worker (should already be connected from WN's connect-to-next)
     GGML_LOG_INFO("[RPC Ring] Master waiting for last worker to connect...\n");
-    g_ring_state.ring_recv_sock = socket_accept(g_ring_state.ring_listen_fd);
+    g_ring_state.ring_recv_sock = socket_accept(g_ring_state.ring_listen_fd, 60);
     if (g_ring_state.ring_recv_sock == nullptr) {
-        GGML_LOG_ERROR("[RPC Ring] Master failed to accept connection from last worker\n");
+        GGML_LOG_ERROR("[RPC Ring] Master failed to accept connection from last worker (timeout or error)\n");
         close_socket(listen_fd);
         return false;
     }
@@ -2817,9 +2834,9 @@ bool rpc_server::init_ring_connections() {
 
     // Step 1: Accept connection from previous peer (they've already connected)
     printf("[Ring] Accepting connection from previous peer...\n");
-    ring_recv_socket = socket_accept(ring_recv_listen_fd);
+    ring_recv_socket = socket_accept(ring_recv_listen_fd, 60);
     if (ring_recv_socket == nullptr) {
-        GGML_LOG_ERROR("[Ring] Failed to accept connection from previous peer\n");
+        GGML_LOG_ERROR("[Ring] Failed to accept connection from previous peer (timeout or error)\n");
         return false;
     }
     printf("[Ring] Accepted connection from previous peer\n");
