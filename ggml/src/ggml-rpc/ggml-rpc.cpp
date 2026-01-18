@@ -191,6 +191,17 @@ static size_t get_chunk_size() {
     return chunk_size;
 }
 
+// Ring connect retry configuration (GGML_RPC_RING_CONNECT_TIMEOUT_SEC, default 30s)
+static int get_ring_connect_retries() {
+    static int retries = (int)getenv_size_t("GGML_RPC_RING_CONNECT_RETRIES", 30);
+    return retries;
+}
+
+static int get_ring_connect_delay_ms() {
+    static int delay = (int)getenv_size_t("GGML_RPC_RING_CONNECT_DELAY_MS", 1000);
+    return delay;
+}
+
 struct rpc_msg_hello_rsp {
     uint8_t major;
     uint8_t minor;
@@ -411,6 +422,19 @@ static void print_socket_info(sockfd_t sockfd, const char* label) {
 static bool set_reuse_addr(sockfd_t sockfd) {
     int flag = 1;
     int ret = setsockopt(sockfd, SOL_SOCKET, SO_REUSEADDR, (char *)&flag, sizeof(int));
+    return ret == 0;
+}
+
+static bool set_recv_timeout(sockfd_t sockfd, int timeout_sec) {
+#ifdef _WIN32
+    DWORD timeout_ms = timeout_sec * 1000;
+    int ret = setsockopt(sockfd, SOL_SOCKET, SO_RCVTIMEO, (const char*)&timeout_ms, sizeof(timeout_ms));
+#else
+    struct timeval tv;
+    tv.tv_sec = timeout_sec;
+    tv.tv_usec = 0;
+    int ret = setsockopt(sockfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+#endif
     return ret == 0;
 }
 
@@ -646,6 +670,45 @@ static bool send_ring_cmd(const std::shared_ptr<socket_t> & sock, enum rpc_ring_
 
 // RPC client-side implementation
 
+// Check if socket is still connected (not closed by peer)
+// Uses select with zero timeout to check for errors without blocking
+static bool socket_is_alive(sockfd_t sockfd) {
+    fd_set read_fds, error_fds;
+    FD_ZERO(&read_fds);
+    FD_ZERO(&error_fds);
+    FD_SET(sockfd, &read_fds);
+    FD_SET(sockfd, &error_fds);
+    struct timeval tv = {0, 0};  // zero timeout = non-blocking check
+    int ret = select((int)sockfd + 1, &read_fds, NULL, &error_fds, &tv);
+    if (ret < 0) {
+        return false;  // select error
+    }
+    if (FD_ISSET(sockfd, &error_fds)) {
+        return false;  // socket has error
+    }
+    if (FD_ISSET(sockfd, &read_fds)) {
+        // Socket is readable - check if it's a close notification (recv returns 0)
+        char buf;
+        ssize_t n = recv(sockfd, &buf, 1, MSG_PEEK);
+        if (n == 0) {
+            return false;  // peer closed connection
+        }
+        if (n < 0) {
+#ifdef _WIN32
+            int err = WSAGetLastError();
+            if (err != WSAEWOULDBLOCK) {
+                return false;
+            }
+#else
+            if (errno != EAGAIN && errno != EWOULDBLOCK) {
+                return false;
+            }
+#endif
+        }
+    }
+    return true;
+}
+
 static bool check_server_version(const std::shared_ptr<socket_t> & sock) {
     rpc_msg_hello_rsp response;
     bool status = send_rpc_cmd(sock, RPC_CMD_HELLO, nullptr, 0, &response, sizeof(response));
@@ -669,7 +732,13 @@ static std::shared_ptr<socket_t> get_socket(const std::string & endpoint) {
     auto it = sockets.find(endpoint);
     if (it != sockets.end()) {
         if (auto sock = it->second.lock()) {
-            return sock;
+            // Verify socket is still alive (not closed by server)
+            if (socket_is_alive(sock->fd)) {
+                return sock;
+            }
+            // Socket was closed, remove from cache and reconnect
+            LOG_DBG("[%s] cached socket for %s is dead, reconnecting\n", __func__, endpoint.c_str());
+            sockets.erase(it);
         }
     }
     std::string host;
@@ -1625,8 +1694,8 @@ bool ggml_backend_rpc_init_ring(const char * endpoints, uint32_t n_layers) {
     int w1_ring_port = base_port + 1000 + 1;
     GGML_LOG_INFO("[RPC Ring] Master connecting to W1 ring port %s:%d\n", first_host.c_str(), w1_ring_port);
 
-    const int max_retries = 30;
-    const int retry_delay_ms = 1000;
+    const int max_retries = get_ring_connect_retries();
+    const int retry_delay_ms = get_ring_connect_delay_ms();
 
     for (int retry = 0; retry < max_retries; retry++) {
         g_ring_state.ring_send_sock = socket_connect(first_host.c_str(), w1_ring_port);
@@ -1676,6 +1745,10 @@ bool ggml_backend_rpc_init_ring(const char * endpoints, uint32_t n_layers) {
         GGML_LOG_ERROR("[RPC Ring] Master failed to accept connection from last worker (timeout or error)\n");
         close_socket(listen_fd);
         return false;
+    }
+    // Set receive timeout on ring socket to prevent blocking forever if worker dies
+    if (!set_recv_timeout(g_ring_state.ring_recv_sock->fd, 60)) {
+        GGML_LOG_WARN("[RPC Ring] Failed to set recv timeout on master ring socket\n");
     }
 
     GGML_LOG_INFO("[RPC Ring] Master ring connections established (send_fd=%d, recv_fd=%d)\n",
@@ -2379,6 +2452,12 @@ bool rpc_server::graph_compute(const std::vector<uint8_t> & input) {
     const rpc_tensor * tensors = (const rpc_tensor *)src;
     LOG_DBG("[%s] device: %u, n_nodes: %u, n_tensors: %u\n", __func__, device, n_nodes, n_tensors);
 
+    // Overflow check for buffer size calculation
+    const size_t max_tensors = SIZE_MAX / ggml_tensor_overhead() - 1;
+    if ((size_t)n_nodes + (size_t)n_tensors > max_tensors) {
+        GGML_LOG_ERROR("[%s] buffer size overflow: n_nodes=%u, n_tensors=%u\n", __func__, n_nodes, n_tensors);
+        return false;
+    }
     size_t buf_size = ggml_tensor_overhead()*(n_nodes + n_tensors) + ggml_graph_overhead_custom(n_nodes, false);
 
     struct ggml_init_params params = {
@@ -2473,6 +2552,13 @@ bool rpc_server::graph_compute_ring(const std::vector<uint8_t> & input, uint32_t
     }
     const rpc_tensor * tensors = (const rpc_tensor *)src;
     printf("[Ring] device: %u, n_nodes: %u, n_tensors: %u\n", device, n_nodes, n_tensors);
+
+    // Overflow check for buffer size calculation
+    const size_t max_tensors = SIZE_MAX / ggml_tensor_overhead() - 1;
+    if ((size_t)n_nodes + (size_t)n_tensors > max_tensors) {
+        GGML_LOG_ERROR("[Ring] buffer size overflow: n_nodes=%u, n_tensors=%u\n", n_nodes, n_tensors);
+        return false;
+    }
 
     // Create context and graph
     size_t buf_size = ggml_tensor_overhead()*(n_nodes + n_tensors) + ggml_graph_overhead_custom(n_nodes, false);
@@ -2839,6 +2925,10 @@ bool rpc_server::init_ring_connections() {
         GGML_LOG_ERROR("[Ring] Failed to accept connection from previous peer (timeout or error)\n");
         return false;
     }
+    // Set receive timeout to prevent blocking forever if previous peer dies
+    if (!set_recv_timeout(ring_recv_socket->fd, 60)) {
+        GGML_LOG_WARN("[Ring] Failed to set recv timeout on worker ring socket\n");
+    }
     printf("[Ring] Accepted connection from previous peer\n");
 
     // Step 2: Connect to next peer
@@ -2863,8 +2953,8 @@ bool rpc_server::init_ring_connections() {
 
     printf("[Ring] Connecting to next peer %s:%d\n", next_host.c_str(), next_ring_port);
 
-    const int max_retries = 30;
-    const int retry_delay_ms = 1000;
+    const int max_retries = get_ring_connect_retries();
+    const int retry_delay_ms = get_ring_connect_delay_ms();
 
     for (int retry = 0; retry < max_retries; retry++) {
         ring_send_socket = socket_connect(next_host.c_str(), next_ring_port);
@@ -3432,6 +3522,21 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
                                       __func__, bytes_received, data_size,
                                       100.0 * bytes_received / data_size);
                     }
+                }
+
+                // Handle failed transfer - consume remaining data to maintain protocol sync
+                if (!success) {
+                    size_t remaining = data_size - bytes_received;
+                    GGML_LOG_ERROR("[%s] Transfer failed after %zu of %zu bytes, consuming remaining %zu bytes\n",
+                                   __func__, bytes_received, data_size, remaining);
+                    consume_remaining_data(sockfd, remaining);
+                    // Clean up partial cache file
+                    if (cache_stream.is_open()) {
+                        cache_stream.close();
+                        std::error_code ec;
+                        fs::remove(cache_tmp_file, ec);
+                    }
+                    return;
                 }
 
                 // Finalize cache file if streaming write succeeded

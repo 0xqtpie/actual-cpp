@@ -64,8 +64,8 @@ json format_error_response(const std::string & message, const enum error_type ty
 std::string random_string() {
     static const std::string str("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz");
 
-    std::random_device rd;
-    std::mt19937 generator(rd());
+    // Use thread_local to avoid contention and initialization overhead per call
+    thread_local std::mt19937 generator(std::random_device{}());
 
     std::string result(32, ' ');
 
