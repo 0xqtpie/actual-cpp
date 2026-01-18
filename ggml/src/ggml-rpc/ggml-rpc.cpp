@@ -33,6 +33,8 @@
 #include <filesystem>
 #include <algorithm>
 #include <atomic>
+#include <thread>
+#include <chrono>
 
 static const char * RPC_DEBUG = std::getenv("GGML_RPC_DEBUG");
 
@@ -3445,19 +3447,23 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
                 if (should_cache) {
                     streaming_hash = 0xcbf29ce484222325ULL; // FNV-1a init value
 
-                    // Pre-compute hash for filename (will be verified at the end)
-                    char hash_str[17];
-                    snprintf(hash_str, sizeof(hash_str), "%016" PRIx64, streaming_hash);
-                    cache_final_file = fs::path(cache_dir) / hash_str;
-                    cache_tmp_file = cache_final_file;
-                    cache_tmp_file += ".tmp";
+                    // Use unique temp filename (we don't know final hash until streaming completes)
+                    // Format: <pid>_<thread_id>_<timestamp>.tmp
+                    char tmp_name[64];
+#ifdef _WIN32
+                    int pid = (int)GetCurrentProcessId();
+#else
+                    int pid = (int)getpid();
+#endif
+                    snprintf(tmp_name, sizeof(tmp_name), "%d_%lx_%lx.tmp",
+                             pid,
+                             (unsigned long)std::hash<std::thread::id>{}(std::this_thread::get_id()),
+                             (unsigned long)std::chrono::steady_clock::now().time_since_epoch().count());
+                    cache_tmp_file = fs::path(cache_dir) / tmp_name;
 
-                    // Only open cache file if it doesn't already exist
-                    if (!fs::exists(cache_final_file)) {
-                        cache_stream.open(cache_tmp_file, std::ios::binary);
-                        if (!cache_stream) {
-                            GGML_LOG_WARN("[%s] Failed to open temp cache file, caching disabled for this transfer\n", __func__);
-                        }
+                    cache_stream.open(cache_tmp_file, std::ios::binary);
+                    if (!cache_stream) {
+                        GGML_LOG_WARN("[%s] Failed to open temp cache file, caching disabled for this transfer\n", __func__);
                     }
                 }
 
@@ -3543,20 +3549,26 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
                 if (should_cache && success && cache_stream.is_open()) {
                     cache_stream.close();
 
-                    // Update filename with correct hash
+                    // Compute final filename from actual content hash
                     char final_hash_str[17];
                     snprintf(final_hash_str, sizeof(final_hash_str), "%016" PRIx64, streaming_hash);
                     cache_final_file = fs::path(cache_dir) / final_hash_str;
 
-                    // Atomic rename to publish the cache file
                     std::error_code ec;
-                    fs::rename(cache_tmp_file, cache_final_file, ec);
-                    if (ec) {
-                        GGML_LOG_WARN("[%s] Failed to rename cache file: %s\n", __func__, ec.message().c_str());
+                    if (fs::exists(cache_final_file)) {
+                        // Cache already exists (race or duplicate transfer), discard temp
                         fs::remove(cache_tmp_file, ec);
+                        GGML_LOG_DEBUG("[%s] Cache file already exists: %s\n", __func__, cache_final_file.c_str());
                     } else {
-                        GGML_LOG_INFO("[%s] Cached tensor to '%s' (size: %.2f MB, hash: 0x%016" PRIx64 ")\n",
-                                      __func__, cache_final_file.c_str(), data_size / (1024.0 * 1024.0), streaming_hash);
+                        // Atomic rename to publish the cache file
+                        fs::rename(cache_tmp_file, cache_final_file, ec);
+                        if (ec) {
+                            GGML_LOG_WARN("[%s] Failed to rename cache file: %s\n", __func__, ec.message().c_str());
+                            fs::remove(cache_tmp_file, ec);
+                        } else {
+                            GGML_LOG_INFO("[%s] Cached tensor to '%s' (size: %.2f MB, hash: 0x%016" PRIx64 ")\n",
+                                          __func__, cache_final_file.c_str(), data_size / (1024.0 * 1024.0), streaming_hash);
+                        }
                     }
                 }
 
