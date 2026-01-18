@@ -131,6 +131,8 @@ poetry.toml
 /run-vim.sh
 /run-chat.sh
 /.ccache/
+/.continuation.md
+/aci-cpp-*.tar.gz/
 
 # IDE
 /*.code-workspace
