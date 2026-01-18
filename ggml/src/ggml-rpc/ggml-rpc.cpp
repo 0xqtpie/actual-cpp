@@ -1608,7 +1608,7 @@ bool ggml_backend_rpc_init_ring(const char * endpoints, uint32_t n_layers) {
 
     char master_ip[INET_ADDRSTRLEN];
     inet_ntop(AF_INET, &local_addr.sin_addr, master_ip, sizeof(master_ip));
-    char master_ring_endpoint[280];
+    char master_ring_endpoint[256];  // Match rpc_ring_config peer buffer size
     snprintf(master_ring_endpoint, sizeof(master_ring_endpoint), "%s:%d", master_ip, g_ring_state.ring_listen_port);
 
     GGML_LOG_INFO("[RPC Ring] Master ring endpoint: %s\n", master_ring_endpoint);
@@ -1650,16 +1650,16 @@ bool ggml_backend_rpc_init_ring(const char * endpoints, uint32_t n_layers) {
         // - For workers 1..N-1: next worker's RPC endpoint (we'll calculate ring port)
         // - For last worker (N): master's ring endpoint directly
         if (config.is_last) {
-            strncpy(config.next_peer, master_ring_endpoint, sizeof(config.next_peer) - 1);
+            snprintf(config.next_peer, sizeof(config.next_peer), "%s", master_ring_endpoint);
         } else {
-            strncpy(config.next_peer, endpoint_list[i + 1].c_str(), sizeof(config.next_peer) - 1);
+            snprintf(config.next_peer, sizeof(config.next_peer), "%s", endpoint_list[i + 1].c_str());
         }
 
         // Set previous peer (for info/debugging)
         if (config.is_first) {
-            strncpy(config.prev_peer, master_ring_endpoint, sizeof(config.prev_peer) - 1);
+            snprintf(config.prev_peer, sizeof(config.prev_peer), "%s", master_ring_endpoint);
         } else {
-            strncpy(config.prev_peer, endpoint_list[i - 1].c_str(), sizeof(config.prev_peer) - 1);
+            snprintf(config.prev_peer, sizeof(config.prev_peer), "%s", endpoint_list[i - 1].c_str());
         }
 
         LOG_DBG("[RPC Ring] Sending init to %s: rank=%u, layers=[%u,%u), next=%s, prev=%s, is_first=%d, is_last=%d\n",
@@ -3909,8 +3909,8 @@ void ggml_backend_rpc_start_ring_server(
 
     // Compute layer windows if not set (for simple equal distribution)
     if (ring_config->n_layers > 0 && ring_config->layer_start == 0 && ring_config->layer_end == 0) {
-        uint32_t layer_starts[GGML_RPC_MAX_RING_NODES];
-        uint32_t layer_ends[GGML_RPC_MAX_RING_NODES];
+        uint32_t layer_starts[GGML_RPC_MAX_RING_NODES] = {0};
+        uint32_t layer_ends[GGML_RPC_MAX_RING_NODES] = {0};
         rpc_ring_compute_layer_windows(ring_config->n_layers, ring_config->n_world, layer_starts, layer_ends);
 
         // Update our config with computed values
