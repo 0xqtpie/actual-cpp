@@ -417,7 +417,7 @@ static void print_socket_info(sockfd_t sockfd, const char* label) {
         peer_port = ntohs(peer_addr.sin_port);
     }
 
-    printf("[Socket] %s (fd=%d): local=%s:%d, peer=%s:%d\n",
+    LOG_DBG("[Socket] %s (fd=%d): local=%s:%d, peer=%s:%d\n",
            label, sockfd, local_ip, local_port, peer_ip, peer_port);
 }
 
@@ -1155,13 +1155,13 @@ static enum ggml_status ggml_backend_rpc_graph_compute(ggml_backend_t backend, g
 
     GGML_ASSERT(cgraph->n_nodes > 0);
 
-    GGML_LOG_INFO("[RPC graph_compute] device=%u, n_nodes=%d, ring_enabled=%d, ring_ready=%d\n",
+    LOG_DBG("[RPC graph_compute] device=%u, n_nodes=%d, ring_enabled=%d, ring_ready=%d\n",
                   rpc_ctx->device, cgraph->n_nodes, g_ring_state.enabled.load(), g_ring_state.ring_connections_ready.load());
 
     // Ring mode: master participates in ring
     // Flow: Master → W1 → W2 → ... → WN → Master
     if (g_ring_state.enabled) {
-        GGML_LOG_INFO("[RPC graph_compute] Using RING mode for device %u\n", rpc_ctx->device);
+        LOG_DBG("[RPC graph_compute] Using RING mode for device %u\n", rpc_ctx->device);
         if (!g_ring_state.ring_connections_ready) {
             GGML_LOG_ERROR("[RPC Ring] Ring connections not ready\n");
             return GGML_STATUS_FAILED;
@@ -1184,7 +1184,7 @@ static enum ggml_status ggml_backend_rpc_graph_compute(ggml_backend_t backend, g
         memcpy(input.data() + sizeof(sequence_id), graph_data.data(), graph_data.size());
 
         // Step 1: Send RING_COMPUTE to ALL workers via RPC (they need the graph description)
-        GGML_LOG_INFO("[RPC Ring] Step 1: Sending RING_COMPUTE to all %zu workers, seq=%u\n",
+        LOG_DBG("[RPC Ring] Step 1: Sending RING_COMPUTE to all %zu workers, seq=%u\n",
                 g_ring_state.endpoints.size(), sequence_id);
 
         for (size_t i = 0; i < g_ring_state.endpoints.size(); i++) {
@@ -1196,7 +1196,7 @@ static enum ggml_status ggml_backend_rpc_graph_compute(ggml_backend_t backend, g
                 return GGML_STATUS_FAILED;
             }
 
-            GGML_LOG_INFO("[RPC Ring] Step 1: Sending RING_COMPUTE to worker %zu (%s), size=%zu\n",
+            LOG_DBG("[RPC Ring] Step 1: Sending RING_COMPUTE to worker %zu (%s), size=%zu\n",
                           i, g_ring_state.endpoints[i].c_str(), input.size());
             bool status = send_ring_cmd(sock, RPC_CMD_RING_COMPUTE, input.data(), input.size());
             if (!status) {
@@ -1204,13 +1204,13 @@ static enum ggml_status ggml_backend_rpc_graph_compute(ggml_backend_t backend, g
                 g_ring_state.compute_in_progress = false;
                 return GGML_STATUS_FAILED;
             }
-            GGML_LOG_INFO("[RPC Ring] Step 1: RING_COMPUTE sent to worker %zu\n", i);
+            LOG_DBG("[RPC Ring] Step 1: RING_COMPUTE sent to worker %zu\n", i);
         }
 
-        GGML_LOG_INFO("[RPC Ring] Step 1 COMPLETE: RING_COMPUTE sent to all workers\n");
+        LOG_DBG("[RPC Ring] Step 1 COMPLETE: RING_COMPUTE sent to all workers\n");
 
         // Step 2: Send initial activation to W1 via ring socket
-        GGML_LOG_INFO("[RPC Ring] Step 2: Finding LOCAL input tensor for activation...\n");
+        LOG_DBG("[RPC Ring] Step 2: Finding LOCAL input tensor for activation...\n");
         // Find the first input tensor in the graph that's on a LOCAL backend (not RPC)
         // This avoids deadlock where we try to fetch data from RPC while worker is waiting
         ggml_tensor * input_tensor = nullptr;
@@ -1237,15 +1237,15 @@ static enum ggml_status ggml_backend_rpc_graph_compute(ggml_backend_t backend, g
             size_t tensor_size = ggml_nbytes(input_tensor);
             const char* backend_name = input_tensor->buffer ?
                 ggml_backend_buffer_name(input_tensor->buffer) : "null";
-            GGML_LOG_INFO("[RPC Ring] Step 2: Found LOCAL input tensor size=%zu, type=%d, backend=%s, sending to W1\n",
+            LOG_DBG("[RPC Ring] Step 2: Found LOCAL input tensor size=%zu, type=%d, backend=%s, sending to W1\n",
                           tensor_size, input_tensor->type, backend_name);
             std::vector<uint8_t> tensor_data(tensor_size);
-            GGML_LOG_INFO("[RPC Ring] Step 2: Calling ggml_backend_tensor_get...\n");
+            LOG_DBG("[RPC Ring] Step 2: Calling ggml_backend_tensor_get...\n");
             ggml_backend_tensor_get(input_tensor, tensor_data.data(), 0, tensor_size);
-            GGML_LOG_INFO("[RPC Ring] Step 2: ggml_backend_tensor_get completed\n");
+            LOG_DBG("[RPC Ring] Step 2: ggml_backend_tensor_get completed\n");
 
             // Send via ring using the forward protocol
-            GGML_LOG_INFO("[RPC Ring] Step 2: Sending ring forward command to W1 (fd=%d)\n",
+            LOG_DBG("[RPC Ring] Step 2: Sending ring forward command to W1 (fd=%d)\n",
                           g_ring_state.ring_send_sock->fd);
             uint8_t cmd = RPC_CMD_RING_FORWARD;
             if (!send_data(g_ring_state.ring_send_sock->fd, &cmd, 1)) {
@@ -1264,7 +1264,7 @@ static enum ggml_status ggml_backend_rpc_graph_compute(ggml_backend_t backend, g
             header.tensor_type = input_tensor->type;
             header.flags = 1;  // flags=1 means first tensor in sequence
 
-            GGML_LOG_INFO("[RPC Ring] Step 2: Sending header (ne=[%lld,%lld,%lld,%lld], size=%zu)\n",
+            LOG_DBG("[RPC Ring] Step 2: Sending header (ne=[%lld,%lld,%lld,%lld], size=%zu)\n",
                           (long long)header.ne[0], (long long)header.ne[1],
                           (long long)header.ne[2], (long long)header.ne[3], tensor_size);
             if (!send_data(g_ring_state.ring_send_sock->fd, &header, sizeof(header))) {
@@ -1272,13 +1272,13 @@ static enum ggml_status ggml_backend_rpc_graph_compute(ggml_backend_t backend, g
                 return GGML_STATUS_FAILED;
             }
 
-            GGML_LOG_INFO("[RPC Ring] Step 2: Sending tensor data (%zu bytes)\n", tensor_size);
+            LOG_DBG("[RPC Ring] Step 2: Sending tensor data (%zu bytes)\n", tensor_size);
             if (!send_data(g_ring_state.ring_send_sock->fd, tensor_data.data(), tensor_size)) {
                 GGML_LOG_ERROR("[RPC Ring] Failed to send ring forward data\n");
                 return GGML_STATUS_FAILED;
             }
 
-            GGML_LOG_INFO("[RPC Ring] Step 2 COMPLETE: Sent initial activation to W1: %zu bytes\n", tensor_size);
+            LOG_DBG("[RPC Ring] Step 2 COMPLETE: Sent initial activation to W1: %zu bytes\n", tensor_size);
         } else {
             // No local input tensor found - this means all tensors are on RPC backends
             // Send a "no activation" signal (flags=0, size=0) so worker doesn't wait forever
@@ -1301,50 +1301,47 @@ static enum ggml_status ggml_backend_rpc_graph_compute(ggml_backend_t backend, g
                 return GGML_STATUS_FAILED;
             }
 
-            GGML_LOG_INFO("[RPC Ring] Step 2 COMPLETE: Sent empty activation signal\n");
+            LOG_DBG("[RPC Ring] Step 2 COMPLETE: Sent empty activation signal\n");
         }
 
         // Step 3: Receive final output from WN via ring socket
-        GGML_LOG_INFO("[RPC Ring] Step 3: Waiting for output from WN (fd=%d)...\n",
+        LOG_DBG("[RPC Ring] Step 3: Waiting for output from WN (fd=%d)...\n",
                       g_ring_state.ring_recv_sock->fd);
         print_socket_info(g_ring_state.ring_recv_sock->fd, "Master ring_recv before recv");
-        fflush(stdout);
 
         uint8_t recv_cmd;
         if (!recv_data(g_ring_state.ring_recv_sock->fd, &recv_cmd, 1)) {
             GGML_LOG_ERROR("[RPC Ring] Failed to receive ring result command\n");
             return GGML_STATUS_FAILED;
         }
-        GGML_LOG_INFO("[RPC Ring] Step 3: Received cmd byte = %d\n", recv_cmd);
+        LOG_DBG("[RPC Ring] Step 3: Received cmd byte = %d\n", recv_cmd);
 
         if (recv_cmd != RPC_CMD_RING_FORWARD) {
             GGML_LOG_ERROR("[RPC Ring] Unexpected command from ring: %d\n", recv_cmd);
             return GGML_STATUS_FAILED;
         }
 
-        GGML_LOG_INFO("[RPC Ring] Step 3: Receiving header...\n");
+        LOG_DBG("[RPC Ring] Step 3: Receiving header...\n");
         rpc_msg_ring_forward_header recv_header;
         if (!recv_data(g_ring_state.ring_recv_sock->fd, &recv_header, sizeof(recv_header))) {
             GGML_LOG_ERROR("[RPC Ring] Failed to receive ring result header\n");
             return GGML_STATUS_FAILED;
         }
-        GGML_LOG_INFO("[RPC Ring] Step 3: Received header, tensor_size=%zu, seq=%u\n",
+        LOG_DBG("[RPC Ring] Step 3: Received header, tensor_size=%zu, seq=%u\n",
                       (size_t)recv_header.tensor_size, recv_header.sequence_id);
 
         std::vector<uint8_t> result_data(recv_header.tensor_size);
-        GGML_LOG_INFO("[RPC Ring] Step 3: Receiving %zu bytes of tensor data...\n", (size_t)recv_header.tensor_size);
+        LOG_DBG("[RPC Ring] Step 3: Receiving %zu bytes of tensor data...\n", (size_t)recv_header.tensor_size);
         if (!recv_data(g_ring_state.ring_recv_sock->fd, result_data.data(), recv_header.tensor_size)) {
             GGML_LOG_ERROR("[RPC Ring] Failed to receive ring result data\n");
             return GGML_STATUS_FAILED;
         }
 
-        GGML_LOG_INFO("[RPC Ring] Step 3 COMPLETE: Received result from ring: %zu bytes, seq=%u\n",
+        LOG_DBG("[RPC Ring] Step 3 COMPLETE: Received result from ring: %zu bytes, seq=%u\n",
                 (size_t)recv_header.tensor_size, recv_header.sequence_id);
-        fflush(stdout);
 
         // Step 4: Collect RPC acks from all workers (they send ack after forwarding)
-        GGML_LOG_INFO("[RPC Ring] Step 4: Collecting acks from %zu workers...\n", g_ring_state.endpoints.size());
-        fflush(stdout);
+        LOG_DBG("[RPC Ring] Step 4: Collecting acks from %zu workers...\n", g_ring_state.endpoints.size());
         for (size_t i = 0; i < g_ring_state.endpoints.size(); i++) {
             auto sock = get_socket(g_ring_state.endpoints[i]);
             uint8_t ack = 0;
@@ -1353,7 +1350,7 @@ static enum ggml_status ggml_backend_rpc_graph_compute(ggml_backend_t backend, g
                 GGML_LOG_ERROR("[RPC Ring] Failed to receive ack from worker %zu\n", i);
                 return GGML_STATUS_FAILED;
             }
-            GGML_LOG_INFO("[RPC Ring] Step 4: Received ack=%d from worker %zu\n", ack, i);
+            LOG_DBG("[RPC Ring] Step 4: Received ack=%d from worker %zu\n", ack, i);
             if (ack != 1) {
                 GGML_LOG_ERROR("[RPC Ring] Worker %zu reported failure (ack=%d)\n", i, ack);
                 return GGML_STATUS_FAILED;
@@ -2518,7 +2515,7 @@ bool rpc_server::graph_compute_ring(const std::vector<uint8_t> & input, uint32_t
     // Static counter for tracking ring compute sequences
     static uint32_t ring_sequence_counter = 0;
 
-    printf("[Ring] graph_compute_ring: seq_id=%u, rank=%u/%u, input_size=%zu\n",
+    LOG_DBG("[Ring] graph_compute_ring: seq_id=%u, rank=%u/%u, input_size=%zu\n",
            sequence_id, ring_config.rank, ring_config.n_world, input.size());
 
     // Deserialize graph (same format as graph_compute)
@@ -2553,7 +2550,7 @@ bool rpc_server::graph_compute_ring(const std::vector<uint8_t> & input, uint32_t
         return false;
     }
     const rpc_tensor * tensors = (const rpc_tensor *)src;
-    printf("[Ring] device: %u, n_nodes: %u, n_tensors: %u\n", device, n_nodes, n_tensors);
+    LOG_DBG("[Ring] device: %u, n_nodes: %u, n_tensors: %u\n", device, n_nodes, n_tensors);
 
     // Overflow check for buffer size calculation
     const size_t max_tensors = SIZE_MAX / ggml_tensor_overhead() - 1;
@@ -2615,7 +2612,7 @@ bool rpc_server::graph_compute_ring(const std::vector<uint8_t> & input, uint32_t
             cleared_count++;
         }
     }
-    printf("[Ring] Tensor stats: cleared=%d (was_views=%d), has_buffer=%d\n", cleared_count, view_count, has_buffer_count);
+    LOG_DBG("[Ring] Tensor stats: cleared=%d (was_views=%d), has_buffer=%d\n", cleared_count, view_count, has_buffer_count);
 
     // Allocate all tensors in the context to the backend
     // This is required before we can receive activation data or compute
@@ -2624,11 +2621,11 @@ bool rpc_server::graph_compute_ring(const std::vector<uint8_t> & input, uint32_t
         GGML_LOG_ERROR("[Ring] Failed to allocate context tensors (cleared=%d)\n", cleared_count);
         return false;
     }
-    printf("[Ring] Allocated context tensors for %u nodes (buffer=%p)\n", n_nodes, (void*)ring_buffer);
+    LOG_DBG("[Ring] Allocated context tensors for %u nodes (buffer=%p)\n", n_nodes, (void*)ring_buffer);
 
     // If rank > 0, receive activation input from previous peer
     if (ring_mode_enabled && ring_config.rank > 0) {
-        printf("[Ring] Rank %u waiting for activation from previous peer...\n", ring_config.rank);
+        LOG_DBG("[Ring] Rank %u waiting for activation from previous peer...\n", ring_config.rank);
 
         // Find the first input tensor (first source of first node, or first leaf tensor)
         ggml_tensor * input_tensor = nullptr;
@@ -2674,9 +2671,9 @@ bool rpc_server::graph_compute_ring(const std::vector<uint8_t> & input, uint32_t
 
         // Check if this is an empty activation (flags=0, size=0 means "no activation data")
         if (recv_flags == 0 && recv_tensor_size == 0) {
-            printf("[Ring] Received empty activation signal (no data from master), proceeding with local data\n");
+            LOG_DBG("[Ring] Received empty activation signal (no data from master), proceeding with local data\n");
         } else {
-            printf("[Ring] Received activation: size=%zu, layer=%u, seq=%u\n",
+            LOG_DBG("[Ring] Received activation: size=%zu, layer=%u, seq=%u\n",
                    recv_tensor_size, recv_layer_idx, recv_seq_id);
 
             // Copy received data to input tensor
@@ -2687,14 +2684,14 @@ bool rpc_server::graph_compute_ring(const std::vector<uint8_t> & input, uint32_t
     }
 
     // Compute the graph
-    printf("[Ring] Computing graph on device %u...\n", device);
+    LOG_DBG("[Ring] Computing graph on device %u...\n", device);
     ggml_status status = ggml_backend_graph_compute(backends[device], graph);
     if (status != GGML_STATUS_SUCCESS) {
         GGML_LOG_ERROR("[Ring] Graph compute failed with status %d\n", status);
         ggml_backend_buffer_free(ring_buffer);
         return false;
     }
-    printf("[Ring] Graph compute completed\n");
+    LOG_DBG("[Ring] Graph compute completed\n");
 
     // Get output from the last graph node
     ggml_tensor * output_tensor = nullptr;
@@ -2716,7 +2713,7 @@ bool rpc_server::graph_compute_ring(const std::vector<uint8_t> & input, uint32_t
         // Check if output tensor has a valid buffer before trying to read from it
         if (output_tensor->buffer == nullptr) {
             GGML_LOG_ERROR("[Ring] Output tensor has no buffer, cannot forward\n");
-            printf("[Ring] Output tensor '%s' has no buffer (type=%d, ne=[%lld,%lld,%lld,%lld])\n",
+            LOG_DBG("[Ring] Output tensor '%s' has no buffer (type=%d, ne=[%lld,%lld,%lld,%lld])\n",
                    output_tensor->name, output_tensor->type,
                    (long long)output_tensor->ne[0], (long long)output_tensor->ne[1],
                    (long long)output_tensor->ne[2], (long long)output_tensor->ne[3]);
@@ -2726,7 +2723,7 @@ bool rpc_server::graph_compute_ring(const std::vector<uint8_t> & input, uint32_t
             for (int i = graph->n_nodes - 1; i >= 0; i--) {
                 if (graph->nodes[i] != nullptr && graph->nodes[i]->buffer != nullptr) {
                     output_tensor = graph->nodes[i];
-                    printf("[Ring] Found alternative output tensor at node %d\n", i);
+                    LOG_DBG("[Ring] Found alternative output tensor at node %d\n", i);
                     break;
                 }
             }
@@ -2765,7 +2762,7 @@ bool rpc_server::graph_compute_ring(const std::vector<uint8_t> & input, uint32_t
             flags = 2;  // Last node - output goes back to rank 0
         }
 
-        printf("[Ring] Forwarding output: size=%zu, type=%d, flags=%u\n",
+        LOG_DBG("[Ring] Forwarding output: size=%zu, type=%d, flags=%u\n",
                output_size, output_tensor->type, flags);
 
         if (!ring_forward_tensor(output_buffer.data(), output_size, ne,
@@ -2776,7 +2773,7 @@ bool rpc_server::graph_compute_ring(const std::vector<uint8_t> & input, uint32_t
             return false;
         }
 
-        printf("[Ring] Output forwarded to next peer\n");
+        LOG_DBG("[Ring] Output forwarded to next peer\n");
     }
 
     // Store graph for potential recompute
@@ -2784,7 +2781,7 @@ bool rpc_server::graph_compute_ring(const std::vector<uint8_t> & input, uint32_t
     stored_graphs[device].graph = graph;
 
     ring_sequence_counter++;
-    printf("[Ring] graph_compute_ring completed: seq=%u, ring_counter=%u\n",
+    LOG_DBG("[Ring] graph_compute_ring completed: seq=%u, ring_counter=%u\n",
            sequence_id, ring_sequence_counter);
 
     ggml_backend_buffer_free(ring_buffer);
@@ -2892,7 +2889,7 @@ bool rpc_server::init_ring_listen_socket() {
 
     ring_recv_listen_fd = listen_fd;
     ring_listen_initialized = true;
-    printf("[Ring] Listening for ring connections on port %d (rank %u)\n", ring_listen_port, ring_config.rank);
+    LOG_DBG("[Ring] Listening for ring connections on port %d (rank %u)\n", ring_listen_port, ring_config.rank);
 
     return true;
 }
@@ -2907,7 +2904,7 @@ bool rpc_server::init_ring_connections() {
         return true;  // Already done
     }
 
-    printf("[Ring] Initializing ring connections for rank %u/%u (is_first=%d, is_last=%d)\n",
+    LOG_DBG("[Ring] Initializing ring connections for rank %u/%u (is_first=%d, is_last=%d)\n",
            ring_config.rank, ring_config.n_world, ring_config.is_first, ring_config.is_last);
 
     // Ensure the listen socket is set up
@@ -2921,7 +2918,7 @@ bool rpc_server::init_ring_connections() {
     // This order prevents deadlocks.
 
     // Step 1: Accept connection from previous peer (they've already connected)
-    printf("[Ring] Accepting connection from previous peer...\n");
+    LOG_DBG("[Ring] Accepting connection from previous peer...\n");
     ring_recv_socket = socket_accept(ring_recv_listen_fd, 60);
     if (ring_recv_socket == nullptr) {
         GGML_LOG_ERROR("[Ring] Failed to accept connection from previous peer (timeout or error)\n");
@@ -2931,7 +2928,7 @@ bool rpc_server::init_ring_connections() {
     if (!set_recv_timeout(ring_recv_socket->fd, 60)) {
         GGML_LOG_WARN("[Ring] Failed to set recv timeout on worker ring socket\n");
     }
-    printf("[Ring] Accepted connection from previous peer\n");
+    LOG_DBG("[Ring] Accepted connection from previous peer\n");
 
     // Step 2: Connect to next peer
     // Parse next_peer endpoint
@@ -2953,7 +2950,7 @@ bool rpc_server::init_ring_connections() {
         next_ring_port = ring_config.base_port + 1000 + next_rank;
     }
 
-    printf("[Ring] Connecting to next peer %s:%d\n", next_host.c_str(), next_ring_port);
+    LOG_DBG("[Ring] Connecting to next peer %s:%d\n", next_host.c_str(), next_ring_port);
 
     const int max_retries = get_ring_connect_retries();
     const int retry_delay_ms = get_ring_connect_delay_ms();
@@ -2961,11 +2958,11 @@ bool rpc_server::init_ring_connections() {
     for (int retry = 0; retry < max_retries; retry++) {
         ring_send_socket = socket_connect(next_host.c_str(), next_ring_port);
         if (ring_send_socket != nullptr) {
-            printf("[Ring] Connected to next peer after %d retries (send_fd=%d)\n", retry, ring_send_socket->fd);
+            LOG_DBG("[Ring] Connected to next peer after %d retries (send_fd=%d)\n", retry, ring_send_socket->fd);
             break;
         }
         if (retry < max_retries - 1) {
-            printf("[Ring] Retry %d/%d connecting to next peer...\n", retry + 1, max_retries);
+            LOG_DBG("[Ring] Retry %d/%d connecting to next peer...\n", retry + 1, max_retries);
 #ifdef _WIN32
             Sleep(retry_delay_ms);
 #else
@@ -2979,7 +2976,7 @@ bool rpc_server::init_ring_connections() {
         return false;
     }
 
-    printf("[Ring] Ring connections established for rank %u\n", ring_config.rank);
+    LOG_DBG("[Ring] Ring connections established for rank %u\n", ring_config.rank);
     print_socket_info(ring_recv_socket->fd, "Worker ring_recv (from prev)");
     print_socket_info(ring_send_socket->fd, "Worker ring_send (to next)");
     ring_connections_initialized = true;
@@ -2994,7 +2991,7 @@ bool rpc_server::ensure_ring_connections() {
         return true;  // Already initialized
     }
     // Lazy initialization
-    printf("[Ring] Lazy-initializing ring connections...\n");
+    LOG_DBG("[Ring] Lazy-initializing ring connections...\n");
     return init_ring_connections();
 }
 
@@ -3021,19 +3018,18 @@ bool rpc_server::ring_forward_tensor(const void * data, size_t size, const int64
         return false;
     }
 
-    printf("[Ring] ring_forward_tensor: using fd=%d to send %zu bytes\n",
+    LOG_DBG("[Ring] ring_forward_tensor: using fd=%d to send %zu bytes\n",
            ring_send_socket->fd, size);
     print_socket_info(ring_send_socket->fd, "Worker ring_send before send");
-    fflush(stdout);
 
     // Send command byte
     uint8_t cmd = RPC_CMD_RING_FORWARD;
-    printf("[Ring] Sending cmd byte %d...\n", cmd);
+    LOG_DBG("[Ring] Sending cmd byte %d...\n", cmd);
     if (!send_data(ring_send_socket->fd, &cmd, 1)) {
         GGML_LOG_ERROR("[Ring] Failed to send cmd byte\n");
         return false;
     }
-    printf("[Ring] Cmd byte sent successfully\n");
+    LOG_DBG("[Ring] Cmd byte sent successfully\n");
 
     // Send header
     rpc_msg_ring_forward_header header;
@@ -3666,12 +3662,12 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
             }
             case RPC_CMD_RING_INIT: {
                 rpc_ring_config ring_config;
-                printf("[Ring] RING_INIT: expecting %zu bytes for ring_config\n", sizeof(ring_config));
+                LOG_DBG("[Ring] RING_INIT: expecting %zu bytes for ring_config\n", sizeof(ring_config));
                 if (!recv_msg(sockfd, &ring_config, sizeof(ring_config))) {
-                    printf("[Ring] RING_INIT: recv_msg FAILED\n");
+                    GGML_LOG_ERROR("[Ring] RING_INIT: recv_msg FAILED\n");
                     return;
                 }
-                printf("[Ring] RING_INIT: rank=%u, n_world=%u, next_peer=%s\n",
+                LOG_DBG("[Ring] RING_INIT: rank=%u, n_world=%u, next_peer=%s\n",
                        ring_config.rank, ring_config.n_world, ring_config.next_peer);
 
                 server.enable_ring_mode(ring_config);
@@ -3696,7 +3692,7 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
                     return;
                 }
 
-                printf("[Ring] RING_SYNC: id=%u\n", req.sync_id);
+                LOG_DBG("[Ring] RING_SYNC: id=%u\n", req.sync_id);
 
                 rpc_msg_ring_sync_rsp rsp = { req.sync_id, 0 };
 
@@ -3704,7 +3700,7 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
                     // Establish ring connections (accept from prev, connect to next)
                     if (server.init_ring_connections()) {
                         rsp.ready = 1;
-                        printf("[Ring] Ring connections established via RING_SYNC\n");
+                        LOG_DBG("[Ring] Ring connections established via RING_SYNC\n");
                     } else {
                         GGML_LOG_ERROR("[Ring] Failed to establish ring connections via RING_SYNC\n");
                         rsp.ready = 0;
@@ -3741,7 +3737,7 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
                 uint32_t sequence_id;
                 memcpy(&sequence_id, input.data(), sizeof(sequence_id));
 
-                printf("[Ring] RING_COMPUTE: seq_id=%u, payload_size=%zu\n",
+                LOG_DBG("[Ring] RING_COMPUTE: seq_id=%u, payload_size=%zu\n",
                        sequence_id, input.size() - sizeof(uint32_t));
 
                 // Rest of input is the graph_compute payload
