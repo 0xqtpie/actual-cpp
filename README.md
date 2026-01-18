@@ -49,8 +49,32 @@ See [docs/build.md](docs/build.md) for full build instructions.
 | **AMD** | HIP support |
 | **Quantization** | 1.5-bit to 8-bit integer quantization |
 | **Hybrid** | CPU+GPU inference for large models |
+| **Distributed** | Ring topology for multi-node pipeline parallelism |
 
 > The [ggml](https://github.com/ggml-org/ggml) tensor library powers the core compute.
+
+### Distributed Inference (Ring Topology)
+
+aci-cpp adds **ring topology** for distributed inference across multiple nodes. Unlike hub-and-spoke where the master becomes a bottleneck, ring mode forms a pipeline:
+
+```
+Master → Worker1 → Worker2 → ... → WorkerN → Master
+```
+
+Each node only communicates with immediate neighbors, enabling true pipeline parallelism with multiple batches in-flight simultaneously.
+
+```bash
+# Start workers on each machine
+./bin/rpc-server -H 0.0.0.0 -p 50052
+
+# Run with ring topology (master)
+./bin/llama-cli -m model.gguf \
+  --rpc worker1:50052,worker2:50052,worker3:50052 \
+  --rpc-topology ring \
+  -ngl 99
+```
+
+See [docs/RING_TOPOLOGY_IMPLEMENTATION.md](docs/RING_TOPOLOGY_IMPLEMENTATION.md) for details.
 
 <details>
 <summary>Models</summary>
