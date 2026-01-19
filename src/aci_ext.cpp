@@ -9,7 +9,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <limits>
+#include <string>
 #include <vector>
 
 // Conservative upper bound for token bytes (most tokens are <10 bytes,
@@ -261,4 +263,135 @@ int32_t aci_sampler_sample_with_logprobs(
     llama_sampler_accept(smpl, selected_tok);
 
     return static_cast<int32_t>(selected_tok);
+}
+
+/*
+ * Stop Sequence Detection Implementation
+ */
+
+struct aci_stop_seq_ctx {
+    std::vector<std::string> sequences;  // The stop sequences to match
+    std::string buffer;                   // Rolling buffer of recent text
+    size_t max_seq_len;                   // Length of longest stop sequence
+    int32_t matched_idx;                  // Index of matched sequence (-1 if none)
+    int32_t matched_len;                  // Length of matched sequence (0 if none)
+};
+
+aci_stop_seq_ctx * aci_stop_seq_create(
+    const char * const * sequences,
+    int32_t n_sequences
+) {
+    if (n_sequences < 0) {
+        return nullptr;
+    }
+
+    auto * ctx = new (std::nothrow) aci_stop_seq_ctx();
+    if (!ctx) {
+        return nullptr;
+    }
+
+    ctx->max_seq_len = 0;
+    ctx->matched_idx = -1;
+    ctx->matched_len = 0;
+
+    for (int32_t i = 0; i < n_sequences; i++) {
+        if (sequences[i]) {
+            std::string seq(sequences[i]);
+            if (!seq.empty()) {
+                ctx->max_seq_len = std::max(ctx->max_seq_len, seq.size());
+                ctx->sequences.push_back(std::move(seq));
+            }
+        }
+    }
+
+    // Reserve buffer capacity for efficiency
+    if (ctx->max_seq_len > 0) {
+        ctx->buffer.reserve(ctx->max_seq_len * 2);
+    }
+
+    return ctx;
+}
+
+void aci_stop_seq_feed(
+    aci_stop_seq_ctx * ctx,
+    const char * text,
+    int32_t text_len
+) {
+    if (!ctx || !text || text_len <= 0 || ctx->matched_idx >= 0) {
+        return; // Already matched or invalid input
+    }
+
+    // Append new text to buffer
+    ctx->buffer.append(text, static_cast<size_t>(text_len));
+
+    // Check each stop sequence for suffix match
+    // Also check for match followed by trailing whitespace (common with chat templates)
+    for (size_t i = 0; i < ctx->sequences.size(); i++) {
+        const std::string & seq = ctx->sequences[i];
+        if (ctx->buffer.size() >= seq.size()) {
+            // Check if buffer ends with this sequence
+            if (ctx->buffer.compare(
+                    ctx->buffer.size() - seq.size(),
+                    seq.size(),
+                    seq) == 0) {
+                ctx->matched_idx = static_cast<int32_t>(i);
+                ctx->matched_len = static_cast<int32_t>(seq.size());
+                return;
+            }
+
+            // Check if buffer ends with this sequence + trailing whitespace
+            // This handles cases where tokens like '>\n' include trailing newlines
+            size_t trailing_ws = 0;
+            for (size_t j = ctx->buffer.size(); j > 0; --j) {
+                char c = ctx->buffer[j - 1];
+                if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
+                    ++trailing_ws;
+                } else {
+                    break;
+                }
+            }
+            if (trailing_ws > 0 && ctx->buffer.size() - trailing_ws >= seq.size()) {
+                size_t check_pos = ctx->buffer.size() - trailing_ws - seq.size();
+                if (ctx->buffer.compare(check_pos, seq.size(), seq) == 0) {
+                    ctx->matched_idx = static_cast<int32_t>(i);
+                    // Include the trailing whitespace in matched_len so it gets stripped
+                    ctx->matched_len = static_cast<int32_t>(seq.size() + trailing_ws);
+                    return;
+                }
+            }
+        }
+    }
+
+    // Trim buffer to keep only what's needed for matching
+    // Keep at most max_seq_len - 1 bytes (the last token might complete a match)
+    if (ctx->max_seq_len > 0 && ctx->buffer.size() > ctx->max_seq_len) {
+        ctx->buffer.erase(0, ctx->buffer.size() - ctx->max_seq_len);
+    }
+}
+
+int32_t aci_stop_seq_matched(const aci_stop_seq_ctx * ctx) {
+    if (!ctx) {
+        return -1;
+    }
+    return ctx->matched_idx;
+}
+
+int32_t aci_stop_seq_matched_len(const aci_stop_seq_ctx * ctx) {
+    if (!ctx) {
+        return 0;
+    }
+    return ctx->matched_len;
+}
+
+void aci_stop_seq_reset(aci_stop_seq_ctx * ctx) {
+    if (!ctx) {
+        return;
+    }
+    ctx->buffer.clear();
+    ctx->matched_idx = -1;
+    ctx->matched_len = 0;
+}
+
+void aci_stop_seq_free(aci_stop_seq_ctx * ctx) {
+    delete ctx;
 }

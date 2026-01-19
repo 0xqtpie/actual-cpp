@@ -122,6 +122,88 @@ LLAMA_API uint32_t aci_logprobs_bytes_upper_bound(
     int32_t top_n
 );
 
+/*
+ * Stop Sequence Detection API
+ *
+ * This extension provides efficient stop sequence matching for generation loops.
+ * It maintains a rolling buffer of recent text and checks for suffix matches
+ * against user-provided stop sequences.
+ *
+ * Usage:
+ *   1. Create context with aci_stop_seq_create(sequences, n_sequences)
+ *   2. After each token, call aci_stop_seq_feed(ctx, token_text, len)
+ *   3. Check aci_stop_seq_matched(ctx) - returns index of matched sequence or -1
+ *   4. Call aci_stop_seq_free(ctx) when done
+ *
+ * Thread safety: Not thread-safe. Use one context per generation stream.
+ */
+
+/** Opaque stop sequence context */
+typedef struct aci_stop_seq_ctx aci_stop_seq_ctx;
+
+/**
+ * Create a stop sequence detection context.
+ *
+ * @param sequences    Array of null-terminated stop sequence strings
+ * @param n_sequences  Number of stop sequences
+ * @return Opaque context pointer, or NULL on allocation failure
+ */
+LLAMA_API aci_stop_seq_ctx * aci_stop_seq_create(
+    const char * const * sequences,
+    int32_t n_sequences
+);
+
+/**
+ * Feed generated text into the stop sequence detector.
+ *
+ * Call this after each token is generated, passing the token's text.
+ * The detector maintains a rolling buffer and checks for matches.
+ *
+ * @param ctx       Stop sequence context
+ * @param text      Token text (does not need to be null-terminated)
+ * @param text_len  Length of text in bytes
+ */
+LLAMA_API void aci_stop_seq_feed(
+    aci_stop_seq_ctx * ctx,
+    const char * text,
+    int32_t text_len
+);
+
+/**
+ * Check if any stop sequence has been matched.
+ *
+ * @param ctx  Stop sequence context
+ * @return Index of matched stop sequence (0-based), or -1 if no match
+ */
+LLAMA_API int32_t aci_stop_seq_matched(const aci_stop_seq_ctx * ctx);
+
+/**
+ * Get the length of the matched stop sequence.
+ *
+ * Use this to know how many bytes to strip from the output when a stop
+ * sequence is detected.
+ *
+ * @param ctx  Stop sequence context
+ * @return Length of matched stop sequence in bytes, or 0 if no match
+ */
+LLAMA_API int32_t aci_stop_seq_matched_len(const aci_stop_seq_ctx * ctx);
+
+/**
+ * Reset the stop sequence detector state.
+ *
+ * Call this to reuse the context for a new generation without reallocating.
+ *
+ * @param ctx  Stop sequence context
+ */
+LLAMA_API void aci_stop_seq_reset(aci_stop_seq_ctx * ctx);
+
+/**
+ * Free a stop sequence detection context.
+ *
+ * @param ctx  Stop sequence context (safe to pass NULL)
+ */
+LLAMA_API void aci_stop_seq_free(aci_stop_seq_ctx * ctx);
+
 #ifdef __cplusplus
 }
 #endif
