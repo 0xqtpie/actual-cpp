@@ -1,18 +1,65 @@
 /**
- * ACI Extension API Implementation - Post-sampler logprobs capture
+ * ACI Extension API Implementation
  *
  * See aci_ext.h for API documentation.
  */
 
 #include "aci_ext.h"
+#include "ggml.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <limits>
 #include <string>
 #include <vector>
+
+/*
+ * Initialization Implementation
+ */
+
+// Global state for logging callback (set once during aci_init)
+static std::atomic<bool> g_aci_initialized{false};
+static aci_log_callback g_log_callback = nullptr;
+static void * g_log_user_data = nullptr;
+
+// Internal callback that forwards to user callback
+static void aci_internal_log_callback(
+    ggml_log_level level,
+    const char * text,
+    void * /*user_data*/
+) {
+    if (g_log_callback) {
+        g_log_callback(level, text, g_log_user_data);
+    }
+    // If no callback set, silently discard (no stderr output)
+}
+
+void aci_init(aci_log_callback log_callback, void * user_data) {
+    // Only initialize once
+    bool expected = false;
+    if (!g_aci_initialized.compare_exchange_strong(expected, true)) {
+        return;
+    }
+
+    // Store user callback
+    g_log_callback = log_callback;
+    g_log_user_data = user_data;
+
+    // Set up log callbacks BEFORE initializing backend to capture all output.
+    // We set both llama and ggml callbacks to ensure no output goes to stderr.
+    llama_log_set(aci_internal_log_callback, nullptr);
+    ggml_log_set(aci_internal_log_callback, nullptr);
+
+    // Initialize the llama backend
+    llama_backend_init();
+}
+
+/*
+ * Post-sampler Logprobs Implementation
+ */
 
 // Conservative upper bound for token bytes (most tokens are <10 bytes,
 // but some tokenizers can have longer byte fallback sequences)

@@ -1,5 +1,65 @@
 /**
- * ACI Extension API - Post-sampler logprobs capture
+ * ACI Extension API
+ *
+ * Extensions to llama.cpp for the Actual Computer inference runtime.
+ *
+ * Includes:
+ *   - Initialization with proper logging setup
+ *   - Post-sampler logprobs capture for Open Responses spec compliance
+ *   - Stop sequence detection
+ */
+
+#pragma once
+
+#include <stdint.h>
+#include "llama.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/*
+ * Initialization API
+ *
+ * aci_init() must be called before any other llama.cpp or ACI functions.
+ * It sets up logging to prevent stderr output (which would corrupt TUI displays)
+ * and initializes the llama backend.
+ */
+
+/**
+ * Log callback type for ACI logging.
+ *
+ * When provided, all llama.cpp and ggml log messages are forwarded to this
+ * callback instead of being written to stderr. This is essential for TUI
+ * applications where stderr output would corrupt the display.
+ *
+ * @param level     Log level (GGML_LOG_LEVEL_ERROR, WARN, INFO, DEBUG, etc.)
+ * @param text      Log message text (null-terminated, may include newline)
+ * @param user_data User-provided context pointer from aci_init()
+ */
+typedef void (*aci_log_callback)(enum ggml_log_level level, const char * text, void * user_data);
+
+/**
+ * Initialize the ACI runtime.
+ *
+ * This function MUST be called before any other llama.cpp or ACI operations.
+ * It performs the following:
+ *   1. Sets up log callbacks to redirect llama.cpp and ggml output
+ *   2. Initializes the llama backend
+ *
+ * If log_callback is NULL, logs are silently discarded (no stderr output).
+ * For CLI applications without TUI, you may want to provide a callback that
+ * writes to stderr yourself.
+ *
+ * This function is idempotent - subsequent calls are no-ops.
+ *
+ * @param log_callback  Callback for log messages, or NULL to discard logs
+ * @param user_data     User context passed to log_callback
+ */
+LLAMA_API void aci_init(aci_log_callback log_callback, void * user_data);
+
+/*
+ * Post-sampler Logprobs API
  *
  * This extension provides a sampling API that captures the post-sampler
  * probability distribution for Open Responses spec compliance. It wraps
@@ -14,15 +74,6 @@
  *
  * Thread safety: Same as llama_sampler_sample - not thread-safe on same sampler.
  */
-
-#pragma once
-
-#include <stdint.h>
-#include "llama.h"
-
-#ifdef __cplusplus
-extern "C" {
-#endif
 
 /** Maximum number of top logprobs that can be returned (Open Responses spec limit) */
 #define ACI_LOGPROBS_MAX 20
