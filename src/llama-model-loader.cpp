@@ -498,6 +498,7 @@ llama_model_loader::llama_model_loader(
         const std::string & fname,
         std::vector<std::string> & splits,
         bool use_mmap,
+        bool use_direct_io,
         bool check_tensors,
         bool no_alloc,
         const llama_model_kv_override * param_overrides_p,
@@ -530,8 +531,22 @@ llama_model_loader::llama_model_loader(
     get_key(llm_kv(LLM_KV_GENERAL_ARCHITECTURE), arch_name, false);
     llm_kv = LLM_KV(llm_arch_from_string(arch_name));
 
-    files.emplace_back(new llama_file(fname.c_str(), "rb", !use_mmap));
+    files.emplace_back(new llama_file(fname.c_str(), "rb", use_direct_io));
     contexts.emplace_back(ctx);
+
+    if (use_mmap && use_direct_io) {
+        if (files.back()->has_direct_io()) {
+            // Disable mmap, as DirectIO is available
+            use_mmap = false;
+            LLAMA_LOG_WARN("%s: direct I/O is enabled, disabling mmap\n", __func__);
+        } else {
+            // Disable DirectIO and reopen file using std::fopen for mmap
+            use_direct_io = false;
+            files.pop_back();
+            files.emplace_back(new llama_file(fname.c_str(), "rb", false));
+            LLAMA_LOG_WARN("%s: direct I/O is not available, using mmap\n", __func__);
+        }
+    }
 
     // Save tensors data offset of the main file.
     // For subsidiary files, `meta` tensor data offset must not be used,
@@ -598,7 +613,7 @@ llama_model_loader::llama_model_loader(
                 }
             }
 
-            files.emplace_back(new llama_file(fname_split, "rb", !use_mmap));
+            files.emplace_back(new llama_file(fname_split, "rb", use_direct_io));
             contexts.emplace_back(ctx);
 
             // Save tensors data offset info of the shard.
@@ -742,6 +757,7 @@ llama_model_loader::llama_model_loader(
     }
 
     this->use_mmap = use_mmap;
+    this->use_direct_io = use_direct_io;
     this->check_tensors = check_tensors;
     this->no_alloc = no_alloc;
 }
@@ -1014,6 +1030,9 @@ bool llama_model_loader::load_all_data(
     std::mutex mmap_mutex;  // Protects mmaps_used updates
     std::atomic<size_t> threads_completed{0};
 
+    // Per-file mutexes for thread-safe seek+read (since read_raw is not atomic)
+    std::vector<std::mutex> file_mutexes(files.size());
+
     for (auto & [buffer, tensors] : tensors_by_buffer) {
         threads.emplace_back([&, buffer]() {
             std::vector<no_init<uint8_t>> thread_read_buf;
@@ -1055,18 +1074,26 @@ bool llama_model_loader::load_all_data(
                         ggml_backend_tensor_set(info.tensor, data, 0, info.n_size);
                     }
                 } else {
-                    // Non-mmap path - read from file
+                    // Non-mmap path - read from file with per-file locking for thread safety
                     const auto & file = files.at(info.weight->idx);
 
                     if (ggml_backend_buffer_is_host(info.tensor->buffer)) {
-                        file->read_raw_at(info.tensor->data, info.n_size, info.weight->offs);
+                        {
+                            std::lock_guard<std::mutex> lock(file_mutexes[info.weight->idx]);
+                            file->seek(info.weight->offs, SEEK_SET);
+                            file->read_raw(info.tensor->data, info.n_size);
+                        }
                         if (check_tensors && !ggml_validate_row_data(info.tensor->type, info.tensor->data, info.n_size)) {
                             std::lock_guard<std::mutex> lock(error_mutex);
                             thread_errors.push_back(format("tensor '%s' has invalid data", ggml_get_name(info.tensor)));
                         }
                     } else {
                         thread_read_buf.resize(info.n_size);
-                        file->read_raw_at(thread_read_buf.data(), info.n_size, info.weight->offs);
+                        {
+                            std::lock_guard<std::mutex> lock(file_mutexes[info.weight->idx]);
+                            file->seek(info.weight->offs, SEEK_SET);
+                            file->read_raw(thread_read_buf.data(), info.n_size);
+                        }
                         ggml_backend_tensor_set(info.tensor, thread_read_buf.data(), 0, info.n_size);
                         if (check_tensors && !ggml_validate_row_data(info.tensor->type, thread_read_buf.data(), info.n_size)) {
                             std::lock_guard<std::mutex> lock(error_mutex);
