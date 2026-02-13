@@ -139,6 +139,7 @@ Instructions for adding support for new models: [HOWTO-add-model.md](docs/develo
 - [x] [FalconMamba Models](https://huggingface.co/collections/tiiuae/falconmamba-7b-66b9a580324dd1598b0f6d4a)
 - [x] [Jais](https://huggingface.co/inceptionai/jais-13b-chat)
 - [x] [Bielik-11B-v2.3](https://huggingface.co/collections/speakleash/bielik-11b-v23-66ee813238d9b526a072408a)
+- [x] [RWKV-7](https://huggingface.co/collections/shoumenchougou/rwkv7-gxx-gguf)
 - [x] [RWKV-6](https://github.com/BlinkDL/RWKV-LM)
 - [x] [QRWKV-6](https://huggingface.co/recursal/QRWKV6-32B-Instruct-Preview-v0.1)
 - [x] [GigaChat-20B-A3B](https://huggingface.co/ai-sage/GigaChat-20B-A3B-instruct)
@@ -207,6 +208,7 @@ Instructions for adding support for new models: [HOWTO-add-model.md](docs/develo
 *(to have a project listed here, it should clearly state that it depends on `llama.cpp`)*
 
 - [AI Sublime Text plugin](https://github.com/yaroslavyaroslav/OpenAI-sublime-text) (MIT)
+- [BonzAI App](https://apps.apple.com/us/app/bonzai-your-local-ai-agent/id6752847988) (proprietary)
 - [cztomsik/ava](https://github.com/cztomsik/ava) (MIT)
 - [Dot](https://github.com/alexpinel/Dot) (GPL)
 - [eva](https://github.com/ylsdamxssjxxdd/eva) (MIT)
@@ -218,6 +220,7 @@ Instructions for adding support for new models: [HOWTO-add-model.md](docs/develo
 - [llama.vim](https://github.com/ggml-org/llama.vim) (MIT)
 - [LARS](https://github.com/abgulati/LARS) (AGPL)
 - [Llama Assistant](https://github.com/vietanhdev/llama-assistant) (GPL)
+- [LlamaLib](https://github.com/undreamai/LlamaLib) (Apache-2.0)
 - [LLMFarm](https://github.com/guinmoon/LLMFarm?tab=readme-ov-file) (MIT)
 - [LLMUnity](https://github.com/undreamai/LLMUnity) (MIT)
 - [LMStudio](https://lmstudio.ai/) (proprietary)
@@ -297,32 +300,11 @@ Instructions for adding support for new models: [HOWTO-add-model.md](docs/develo
 | [RPC](https://github.com/ggml-org/llama.cpp/tree/master/tools/rpc) | Distributed |
 | [CANN](docs/build.md#cann) | Ascend NPU |
 | [OpenCL](docs/backend/OPENCL.md) | Adreno GPU |
-
-</td>
-</tr>
-</table>
-
-<details>
-<summary>All backends</summary>
-
-| Backend | Target | Status |
-|---------|--------|--------|
-| [Metal](docs/build.md#metal-build) | Apple Silicon | ✅ |
-| [CUDA](docs/build.md#cuda) | NVIDIA GPU | ✅ |
-| [HIP](docs/build.md#hip) | AMD GPU | ✅ |
-| [Vulkan](docs/build.md#vulkan) | Cross-platform GPU | ✅ |
-| [SYCL](docs/backend/SYCL.md) | Intel/NVIDIA GPU | ✅ |
-| [BLAS](docs/build.md#blas-build) | CPU | ✅ |
-| [BLIS](docs/backend/BLIS.md) | CPU | ✅ |
-| [RPC](https://github.com/ggml-org/llama.cpp/tree/master/tools/rpc) | Distributed | ✅ |
-| [MUSA](docs/build.md#musa) | Moore Threads GPU | ✅ |
-| [CANN](docs/build.md#cann) | Ascend NPU | ✅ |
-| [OpenCL](docs/backend/OPENCL.md) | Adreno GPU | ✅ |
-| [IBM zDNN](docs/backend/zDNN.md) | IBM Z | ✅ |
-| [WebGPU](docs/build.md#webgpu) | Browser | 🚧 |
-| [Hexagon](docs/backend/hexagon/README.md) | Snapdragon | 🚧 |
-
-</details>
+| [IBM zDNN](docs/backend/zDNN.md) | IBM Z & LinuxONE |
+| [WebGPU [In Progress]](docs/build.md#webgpu) | All |
+| [RPC](https://github.com/ggml-org/llama.cpp/tree/master/tools/rpc) | All |
+| [Hexagon [In Progress]](docs/backend/hexagon/README.md) | Snapdragon |
+| [VirtGPU](docs/backend/VirtGPU.md) | VirtGPU APIR |
 
 ## Obtaining and quantizing models
 
@@ -520,21 +502,6 @@ To learn more about model quantization, [read this documentation](tools/quantize
 
     </details>
 
-## [`llama-run`](tools/run)
-
-#### A comprehensive example for running `llama.cpp` models. Useful for inferencing. Used with RamaLama [^3].
-
-- <details>
-    <summary>Run a model with a specific prompt (by default it's pulled from Ollama registry)</summary>
-
-    ```bash
-    llama-run granite-code
-    ```
-
-    </details>
-
-[^3]: [RamaLama](https://github.com/containers/ramalama)
-
 ## [`llama-simple`](examples/simple)
 
 #### A minimal example for implementing apps with `llama.cpp`. Useful for developers.
@@ -622,14 +589,8 @@ echo "source ~/.llama-completion.bash" >> ~/.bashrc
 
 </details>
 
----
-
-## Acknowledgments
-
-This project is a fork of [llama.cpp](https://github.com/ggml-org/llama.cpp), an LLM inference framework created by the ggml authors. We're grateful for their foundational work.
-
----
-
-<div align="center">
-<sub>Upstream XCFrameworks available at <a href="https://github.com/ggml-org/llama.cpp/releases">llama.cpp releases</a></sub>
-</div>
+- [yhirose/cpp-httplib](https://github.com/yhirose/cpp-httplib) - Single-header HTTP server, used by `llama-server` - MIT license
+- [stb-image](https://github.com/nothings/stb) - Single-header image format decoder, used by multimodal subsystem - Public domain
+- [nlohmann/json](https://github.com/nlohmann/json) - Single-header JSON library, used by various tools/examples - MIT License
+- [miniaudio.h](https://github.com/mackron/miniaudio) - Single-header audio format decoder, used by multimodal subsystem - Public domain
+- [subprocess.h](https://github.com/sheredom/subprocess.h) - Single-header process launching solution for C and C++ - Public domain
