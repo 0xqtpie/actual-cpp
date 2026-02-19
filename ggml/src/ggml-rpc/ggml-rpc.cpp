@@ -549,7 +549,12 @@ static bool recv_data(sockfd_t sockfd, void * data, size_t size) {
             return false;
         }
         if (n == 0) {
-            GGML_LOG_ERROR("recv returned 0 (fd=%d, peer closed?)\n", sockfd);
+            if (bytes_recv == 0) {
+                GGML_LOG_WARN("recv returned 0 (fd=%d, peer closed at message boundary)\n", sockfd);
+            } else {
+                GGML_LOG_ERROR("recv returned 0 (fd=%d, peer closed mid-transfer, bytes_recv=%zu/%zu)\n",
+                               sockfd, bytes_recv, size);
+            }
             return false;
         }
         bytes_recv += (size_t)n;
