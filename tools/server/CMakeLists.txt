@@ -26,7 +26,7 @@ target_link_libraries(${TARGET} PUBLIC common mtmd ${CMAKE_THREAD_LIBS_INIT})
 
 # llama-server executable
 
-set(TARGET aci-server)
+set(TARGET llama-server)
 
 set(TARGET_SRCS
     server.cpp

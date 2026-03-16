@@ -1,14 +1,15 @@
 #include "server-context.h"
 #include "server-http.h"
 #include "server-models.h"
+#include "server-cors-proxy.h"
 
 #include "arg.h"
 #include "common.h"
 #include "llama.h"
 #include "log.h"
-#include "ggml-rpc.h"
 
 #include <atomic>
+#include <clocale>
 #include <exception>
 #include <signal.h>
 #include <thread> // for std::thread::hardware_concurrency
@@ -68,93 +69,14 @@ static server_http_context::handler_t ex_wrapper(server_http_context::handler_t 
 }
 
 int main(int argc, char ** argv) {
+    std::setlocale(LC_NUMERIC, "C");
+
     // own arguments required by this example
     common_params params;
 
     if (!common_params_parse(argc, argv, params, LLAMA_EXAMPLE_SERVER)) {
         return 1;
     }
-
-    // =========================================================================
-    // RPC Serve Mode - Run as lightweight RPC worker instead of HTTP server
-    // =========================================================================
-    if (params.rpc_serve_port > 0) {
-        LOG_INF("Starting in RPC serve mode on port %d\n", params.rpc_serve_port);
-
-        ggml_backend_load_all();
-
-        // Get available devices (prefer accelerators, fallback to CPU)
-        std::vector<ggml_backend_dev_t> devices;
-        for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
-            ggml_backend_dev_t dev = ggml_backend_dev_get(i);
-            if (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
-                devices.push_back(dev);
-            }
-        }
-        if (devices.empty()) {
-            ggml_backend_dev_t dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
-            if (dev) {
-                devices.push_back(dev);
-            }
-        }
-
-        if (devices.empty()) {
-            LOG_ERR("No devices found for RPC serve mode\n");
-            return 1;
-        }
-
-        // Print device info
-        LOG_INF("RPC serve devices:\n");
-        for (auto dev : devices) {
-            size_t free, total;
-            ggml_backend_dev_memory(dev, &free, &total);
-            LOG_INF("  %s: %s (%zu MiB, %zu MiB free)\n",
-                    ggml_backend_dev_name(dev), ggml_backend_dev_description(dev),
-                    total / 1024 / 1024, free / 1024 / 1024);
-        }
-
-        // Get RPC backend and start server function
-        ggml_backend_reg_t rpc_reg = ggml_backend_reg_by_name("RPC");
-        if (!rpc_reg) {
-            LOG_ERR("RPC backend not available. Build with -DGGML_RPC=ON\n");
-            return 1;
-        }
-
-        auto start_server_fn = (decltype(ggml_backend_rpc_start_server)*)
-            ggml_backend_reg_get_proc_address(rpc_reg, "ggml_backend_rpc_start_server");
-        if (!start_server_fn) {
-            LOG_ERR("Failed to get RPC start server function\n");
-            return 1;
-        }
-
-        // Build endpoint string (use hostname if specified, default to 0.0.0.0)
-        std::string host = params.hostname.empty() ? "0.0.0.0" : params.hostname;
-        std::string endpoint = host + ":" + std::to_string(params.rpc_serve_port);
-
-        // Get cache directory if enabled
-        const char * cache_dir = nullptr;
-        std::string cache_dir_str;
-        if (params.rpc_serve_cache) {
-            cache_dir_str = fs_get_cache_directory() + "rpc/";
-            fs_create_directory_with_parents(cache_dir_str);
-            cache_dir = cache_dir_str.c_str();
-            LOG_INF("RPC cache directory: %s\n", cache_dir);
-        }
-
-        LOG_INF("\n");
-        LOG_INF("RPC server listening on %s\n", endpoint.c_str());
-        LOG_INF("\n");
-
-        // Start RPC server (this blocks until shutdown)
-        start_server_fn(endpoint.c_str(), cache_dir, params.cpuparams.n_threads,
-                       devices.size(), devices.data());
-
-        return 0;
-    }
-
-    // =========================================================================
-    // Normal HTTP Server Mode
-    // =========================================================================
 
     // validate batch size for embeddings
     // embeddings require all tokens to be processed in a single ubatch
@@ -174,7 +96,7 @@ int main(int argc, char ** argv) {
 
     // for consistency between server router mode and single-model mode, we set the same model name as alias
     if (params.model_alias.empty() && !params.model.name.empty()) {
-        params.model_alias = params.model.name;
+        params.model_alias.insert(params.model.name);
     }
 
     common_init();
@@ -260,6 +182,7 @@ int main(int argc, char ** argv) {
     ctx_http.post("/v1/chat/completions", ex_wrapper(routes.post_chat_completions));
     ctx_http.post("/api/chat",            ex_wrapper(routes.post_chat_completions)); // ollama specific endpoint
     ctx_http.post("/v1/responses",        ex_wrapper(routes.post_responses_oai));
+    ctx_http.post("/responses",           ex_wrapper(routes.post_responses_oai));
     ctx_http.post("/v1/messages",         ex_wrapper(routes.post_anthropic_messages)); // anthropic messages API
     ctx_http.post("/v1/messages/count_tokens", ex_wrapper(routes.post_anthropic_count_tokens)); // anthropic token counting
     ctx_http.post("/infill",              ex_wrapper(routes.post_infill));
@@ -279,6 +202,15 @@ int main(int argc, char ** argv) {
     // Save & load slots
     ctx_http.get ("/slots",               ex_wrapper(routes.get_slots));
     ctx_http.post("/slots/:id_slot",      ex_wrapper(routes.post_slots));
+    // CORS proxy (EXPERIMENTAL, only used by the Web UI for MCP)
+    if (params.webui_mcp_proxy) {
+        SRV_WRN("%s", "-----------------\n");
+        SRV_WRN("%s", "CORS proxy is enabled, do not expose server to untrusted environments\n");
+        SRV_WRN("%s", "This feature is EXPERIMENTAL and may be removed or changed in future versions\n");
+        SRV_WRN("%s", "-----------------\n");
+        ctx_http.get ("/cors-proxy",      ex_wrapper(proxy_handler_get));
+        ctx_http.post("/cors-proxy",      ex_wrapper(proxy_handler_post));
+    }
 
     //
     // Start the server
