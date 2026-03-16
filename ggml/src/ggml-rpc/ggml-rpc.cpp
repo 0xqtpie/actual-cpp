@@ -946,7 +946,7 @@ static void ggml_backend_rpc_buffer_get_tensor(ggml_backend_buffer_t buffer, con
     // During ring compute, skip RPC tensor operations - the ring flow handles data movement
     if (g_ring_state.compute_in_progress) {
         LOG_DBG("[RPC] get_tensor skipped during ring compute: tensor=%s\n",
-               tensor->name ? tensor->name : "?");
+               tensor->name[0] ? tensor->name : "?");
         memset(data, 0, size);  // Zero-fill as a fallback
         return;
     }
