@@ -366,6 +366,14 @@ struct lr_opt {
 
 struct ggml_opt_optimizer_params common_opt_lr_pars(void * userdata);
 
+#ifndef RPC_TOPOLOGY_MODE_DEFINED
+#define RPC_TOPOLOGY_MODE_DEFINED
+enum rpc_topology_mode {
+    RPC_TOPOLOGY_HUB  = 0,  // Default hub-and-spoke (current behavior)
+    RPC_TOPOLOGY_RING = 1,  // Pipeline ring topology
+};
+#endif
+
 struct common_params {
     int32_t n_predict             =    -1; // max. number of new tokens to predict, -1 == no limit
     int32_t n_ctx                 =     0; // context size, 0 == context the model was trained with
@@ -419,6 +427,11 @@ struct common_params {
     struct common_params_diffusion   diffusion;
 
     struct common_params_model model;
+
+    enum rpc_topology_mode rpc_topology = RPC_TOPOLOGY_HUB;  // RPC topology mode
+    std::string rpc_servers;  // comma-separated list of RPC servers (for ring init)
+    int rpc_serve_port = 0;       // if > 0, run as RPC server on this port instead of HTTP server
+    bool rpc_serve_cache = false; // enable local cache for RPC server mode
 
     std::set<std::string> model_alias;     // model aliases                                                 // NOLINT
     std::set<std::string> model_tags;      // model tags (informational, not used for routing)              // NOLINT

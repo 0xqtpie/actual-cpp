@@ -7,6 +7,7 @@
 #include "common.h"
 #include "llama.h"
 #include "log.h"
+#include "ggml-rpc.h"
 
 #include <atomic>
 #include <clocale>
@@ -77,6 +78,87 @@ int main(int argc, char ** argv) {
     if (!common_params_parse(argc, argv, params, LLAMA_EXAMPLE_SERVER)) {
         return 1;
     }
+
+    // =========================================================================
+    // RPC Serve Mode - Run as lightweight RPC worker instead of HTTP server
+    // =========================================================================
+    if (params.rpc_serve_port > 0) {
+        LOG_INF("Starting in RPC serve mode on port %d\n", params.rpc_serve_port);
+
+        ggml_backend_load_all();
+
+        // Get available devices (prefer accelerators, fallback to CPU)
+        std::vector<ggml_backend_dev_t> devices;
+        for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
+            ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+            if (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+                devices.push_back(dev);
+            }
+        }
+        if (devices.empty()) {
+            ggml_backend_dev_t dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+            if (dev) {
+                devices.push_back(dev);
+            }
+        }
+
+        if (devices.empty()) {
+            LOG_ERR("No devices found for RPC serve mode\n");
+            return 1;
+        }
+
+        // Print device info
+        LOG_INF("RPC serve devices:\n");
+        for (auto dev : devices) {
+            size_t free, total;
+            ggml_backend_dev_memory(dev, &free, &total);
+            LOG_INF("  %s: %s (%zu MiB, %zu MiB free)\n",
+                    ggml_backend_dev_name(dev), ggml_backend_dev_description(dev),
+                    total / 1024 / 1024, free / 1024 / 1024);
+        }
+
+        // Get RPC backend and start server function
+        ggml_backend_reg_t rpc_reg = ggml_backend_reg_by_name("RPC");
+        if (!rpc_reg) {
+            LOG_ERR("RPC backend not available. Build with -DGGML_RPC=ON\n");
+            return 1;
+        }
+
+        auto start_server_fn = (decltype(ggml_backend_rpc_start_server)*)
+            ggml_backend_reg_get_proc_address(rpc_reg, "ggml_backend_rpc_start_server");
+        if (!start_server_fn) {
+            LOG_ERR("Failed to get RPC start server function\n");
+            return 1;
+        }
+
+        // Build endpoint string (use hostname if specified, default to 0.0.0.0)
+        std::string host = params.hostname.empty() ? "0.0.0.0" : params.hostname;
+        std::string endpoint = host + ":" + std::to_string(params.rpc_serve_port);
+
+        // Get cache directory if enabled
+        const char * cache_dir = nullptr;
+        std::string cache_dir_str;
+        if (params.rpc_serve_cache) {
+            cache_dir_str = fs_get_cache_directory() + "rpc/";
+            fs_create_directory_with_parents(cache_dir_str);
+            cache_dir = cache_dir_str.c_str();
+            LOG_INF("RPC cache directory: %s\n", cache_dir);
+        }
+
+        LOG_INF("\n");
+        LOG_INF("RPC server listening on %s\n", endpoint.c_str());
+        LOG_INF("\n");
+
+        // Start RPC server (this blocks until shutdown)
+        start_server_fn(endpoint.c_str(), cache_dir, params.cpuparams.n_threads,
+                       devices.size(), devices.data());
+
+        return 0;
+    }
+
+    // =========================================================================
+    // Normal HTTP Server Mode
+    // =========================================================================
 
     // validate batch size for embeddings
     // embeddings require all tokens to be processed in a single ubatch
