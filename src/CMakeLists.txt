@@ -8,8 +8,6 @@ llama_add_compile_flags()
 
 add_library(llama
             ../include/llama.h
-            ../include/aci_ext.h
-            aci_ext.cpp
             llama.cpp
             llama-adapter.cpp
             llama-arch.cpp
@@ -64,6 +62,7 @@ add_library(llama
             models/dream.cpp
             models/ernie4-5-moe.cpp
             models/ernie4-5.cpp
+            models/eurobert.cpp
             models/exaone-moe.cpp
             models/exaone.cpp
             models/exaone4.cpp

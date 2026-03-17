@@ -108,6 +108,7 @@ static void test_ring_config_serialization() {
     assert(max_config.n_world == GGML_RPC_MAX_RING_NODES);
     assert(max_config.rank == GGML_RPC_MAX_RING_NODES - 1);
     assert(max_config.is_last == 1);
+    (void)max_config;
 
     printf("  PASSED\n");
 }

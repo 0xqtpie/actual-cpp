@@ -427,7 +427,8 @@ extern "C" {
         // GGML_TYPE_IQ4_NL_4_8 = 37,
         // GGML_TYPE_IQ4_NL_8_8 = 38,
         GGML_TYPE_MXFP4   = 39, // MXFP4 (1 block)
-        GGML_TYPE_COUNT   = 40,
+        GGML_TYPE_NVFP4   = 40, // NVFP4 (4 blocks, E4M3 scale)
+        GGML_TYPE_COUNT   = 41,
     };
 
     // precision
@@ -463,6 +464,7 @@ extern "C" {
         GGML_FTYPE_MOSTLY_IQ1_M   = 23, // except 1d tensors
         GGML_FTYPE_MOSTLY_BF16    = 24, // except 1d tensors
         GGML_FTYPE_MOSTLY_MXFP4   = 25, // except 1d tensors
+        GGML_FTYPE_MOSTLY_NVFP4   = 26, // except 1d tensors
     };
 
     // available tensor operations:
@@ -546,7 +548,6 @@ extern "C" {
 
         GGML_OP_FLASH_ATTN_EXT,
         GGML_OP_FLASH_ATTN_BACK,
-        GGML_OP_FLASH_ATTN_PAGED,
         GGML_OP_SSM_CONV,
         GGML_OP_SSM_SCAN,
         GGML_OP_WIN_PART,
@@ -557,6 +558,7 @@ extern "C" {
         GGML_OP_GATED_LINEAR_ATTN,
         GGML_OP_RWKV_WKV7,
         GGML_OP_SOLVE_TRI,
+        GGML_OP_GATED_DELTA_NET,
 
         GGML_OP_UNARY,
 
@@ -730,10 +732,6 @@ extern "C" {
     GGML_API int64_t ggml_blck_size(enum ggml_type type);
     GGML_API size_t  ggml_type_size(enum ggml_type type);             // size in bytes for all elements in a block
     GGML_API size_t  ggml_row_size (enum ggml_type type, int64_t ne); // size in bytes for all elements in a row
-
-    GGML_DEPRECATED(
-    GGML_API double ggml_type_sizef(enum ggml_type type), // ggml_type_size()/ggml_blck_size() as float
-    "use ggml_row_size() instead");
 
     GGML_API const char * ggml_type_name(enum ggml_type type);
     GGML_API const char * ggml_op_name  (enum ggml_op   op);
@@ -2354,39 +2352,6 @@ extern "C" {
            struct ggml_tensor  * d,
            bool                  masked);
 
-    // Paged flash attention for non-contiguous KV cache (continuous batching)
-    //
-    // Shapes use GGML column-major order: ne[0] is innermost/contiguous dimension.
-    // e.g. [head_dim, n_heads, n_tokens] means ne[0]=head_dim, ne[1]=n_heads, ne[2]=n_tokens
-    //
-    // q:           [head_dim, n_heads, n_tokens, 1]
-    // k_pool:      [head_dim, n_kv_heads, block_size, n_blocks]
-    // v_pool:      [head_dim, n_kv_heads, block_size, n_blocks]
-    // block_table: [max_blocks_per_seq, n_seqs] int32, -1 = unused
-    // seq_lens:    [n_seqs] int32
-    // output:      [head_dim, n_heads, n_tokens, 1]
-    //
-    // op_params layout (16 bytes):
-    //   [0] float   scale
-    //   [1] int32   block_size (validated against k_pool->ne[2])
-    //   [2] int32   n_seqs (validated against seq_lens->ne[0])
-    //   [3] int32   prec (GGML_PREC_DEFAULT, F16, F32)
-    GGML_API struct ggml_tensor * ggml_flash_attn_paged(
-            struct ggml_context * ctx,
-            struct ggml_tensor  * q,
-            struct ggml_tensor  * k_pool,
-            struct ggml_tensor  * v_pool,
-            struct ggml_tensor  * block_table,
-            struct ggml_tensor  * seq_lens,
-            float                 scale);
-
-    GGML_API void ggml_flash_attn_paged_set_prec(
-            struct ggml_tensor * a,
-            enum ggml_prec       prec);
-
-    GGML_API enum ggml_prec ggml_flash_attn_paged_get_prec(
-            const struct ggml_tensor * a);
-
     GGML_API struct ggml_tensor * ggml_ssm_conv(
             struct ggml_context * ctx,
             struct ggml_tensor  * sx,
@@ -2501,6 +2466,17 @@ extern "C" {
         bool                  lower,
         bool                  uni);
 
+    // TODO: add ggml_gated_delta_net_set_bcast() to be able to configure Q, K broadcast type: tiled vs interleaved [TAG_GGML_GDN_BCAST]
+    // ref: https://github.com/ggml-org/llama.cpp/pull/19468#discussion_r2786394306
+    GGML_API struct ggml_tensor * ggml_gated_delta_net(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * v,
+            struct ggml_tensor  * g,
+            struct ggml_tensor  * beta,
+            struct ggml_tensor  * state);
+
     // custom operators
 
     typedef void (*ggml_custom1_op_t)(struct ggml_tensor * dst , const struct ggml_tensor * a, int ith, int nth, void * userdata);
@@ -2613,7 +2589,7 @@ extern "C" {
         struct ggml_tensor *  grad,
         struct ggml_tensor *  sgd_params); // alpha, weight decay
 
-    // build forward mutiple tensors and select one of them for computing
+    // build forward multiple tensors and select one of them for computing
     // this is useful for creating graphs that have constant topology but compute different things based on the input
     // ref: https://github.com/ggml-org/llama.cpp/pull/18550
     //
