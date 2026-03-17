@@ -1,73 +1,80 @@
-# llama.cpp
+<div align="center">
 
-![llama](https://user-images.githubusercontent.com/1991296/230134379-7181e485-c521-4d23-a0d6-f7b3b61ba524.png)
+# aci-cpp
 
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://opensource.org/licenses/MIT)
-[![Release](https://img.shields.io/github/v/release/ggml-org/llama.cpp)](https://github.com/ggml-org/llama.cpp/releases)
-[![Server](https://github.com/ggml-org/llama.cpp/actions/workflows/server.yml/badge.svg)](https://github.com/ggml-org/llama.cpp/actions/workflows/server.yml)
+**Actual's fork of llama.cpp**
 
-[Manifesto](https://github.com/ggml-org/llama.cpp/discussions/205) / [ggml](https://github.com/ggml-org/ggml) / [ops](https://github.com/ggml-org/llama.cpp/blob/master/docs/ops.md)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![C++](https://img.shields.io/badge/C++-17-00599C?logo=cplusplus)](https://isocpp.org/)
+[![CMake](https://img.shields.io/badge/CMake-3.14+-064F8C?logo=cmake)](https://cmake.org/)
 
-LLM inference in C/C++
+[Build Guide](docs/build.md) · [Upstream](https://github.com/ggml-org/llama.cpp) · [API Changelog](https://github.com/ggml-org/llama.cpp/issues/9289)
 
-## Recent API changes
+</div>
 
-- [Changelog for `libllama` API](https://github.com/ggml-org/llama.cpp/issues/9289)
-- [Changelog for `llama-server` REST API](https://github.com/ggml-org/llama.cpp/issues/9291)
+---
 
-## Hot topics
+> [!NOTE]
+> We sync periodically with upstream llama.cpp while maintaining our own customizations.
 
-- **[guide : using the new WebUI of llama.cpp](https://github.com/ggml-org/llama.cpp/discussions/16938)**
-- [guide : running gpt-oss with llama.cpp](https://github.com/ggml-org/llama.cpp/discussions/15396)
-- [[FEEDBACK] Better packaging for llama.cpp to support downstream consumers 🤗](https://github.com/ggml-org/llama.cpp/discussions/15313)
-- Support for the `gpt-oss` model with native MXFP4 format has been added | [PR](https://github.com/ggml-org/llama.cpp/pull/15091) | [Collaboration with NVIDIA](https://blogs.nvidia.com/blog/rtx-ai-garage-openai-oss) | [Comment](https://github.com/ggml-org/llama.cpp/discussions/15095)
-- Multimodal support arrived in `llama-server`: [#12898](https://github.com/ggml-org/llama.cpp/pull/12898) | [documentation](./docs/multimodal.md)
-- VS Code extension for FIM completions: https://github.com/ggml-org/llama.vscode
-- Vim/Neovim plugin for FIM completions: https://github.com/ggml-org/llama.vim
-- Hugging Face Inference Endpoints now support GGUF out of the box! https://github.com/ggml-org/llama.cpp/discussions/9669
-- Hugging Face GGUF editor: [discussion](https://github.com/ggml-org/llama.cpp/discussions/9268) | [tool](https://huggingface.co/spaces/CISCai/gguf-editor)
+## Quick Start
 
-----
+```bash
+# Build
+mkdir build && cd build
+cmake .. -DGGML_METAL=ON  # or -DGGML_CUDA=ON for NVIDIA
+make -j
 
-## Quick start
+# Run
+./bin/llama-cli -m model.gguf
 
-Getting started with llama.cpp is straightforward. Here are several ways to install it on your machine:
+# Or fetch directly from HuggingFace
+./bin/llama-cli -hf ggml-org/gemma-3-1b-it-GGUF
 
-- Install `llama.cpp` using [brew, nix or winget](docs/install.md)
-- Run with Docker - see our [Docker documentation](docs/docker.md)
-- Download pre-built binaries from the [releases page](https://github.com/ggml-org/llama.cpp/releases)
-- Build from source by cloning this repository - check out [our build guide](docs/build.md)
-
-Once installed, you'll need a model to work with. Head to the [Obtaining and quantizing models](#obtaining-and-quantizing-models) section to learn more.
-
-Example command:
-
-```sh
-# Use a local model file
-llama-cli -m my_model.gguf
-
-# Or download and run a model directly from Hugging Face
-llama-cli -hf ggml-org/gemma-3-1b-it-GGUF
-
-# Launch OpenAI-compatible API server
-llama-server -hf ggml-org/gemma-3-1b-it-GGUF
+# Launch API server
+./bin/llama-server -hf ggml-org/gemma-3-1b-it-GGUF
 ```
 
-## Description
+See [docs/build.md](docs/build.md) for full build instructions.
 
-The main goal of `llama.cpp` is to enable LLM inference with minimal setup and state-of-the-art performance on a wide
-range of hardware - locally and in the cloud.
+---
 
-- Plain C/C++ implementation without any dependencies
-- Apple silicon is a first-class citizen - optimized via ARM NEON, Accelerate and Metal frameworks
-- AVX, AVX2, AVX512 and AMX support for x86 architectures
-- RVV, ZVFH, ZFH, ZICBOP and ZIHINTPAUSE support for RISC-V architectures
-- 1.5-bit, 2-bit, 3-bit, 4-bit, 5-bit, 6-bit, and 8-bit integer quantization for faster inference and reduced memory use
-- Custom CUDA kernels for running LLMs on NVIDIA GPUs (support for AMD GPUs via HIP and Moore Threads GPUs via MUSA)
-- Vulkan and SYCL backend support
-- CPU+GPU hybrid inference to partially accelerate models larger than the total VRAM capacity
+## Features
 
-The `llama.cpp` project is the main playground for developing new features for the [ggml](https://github.com/ggml-org/ggml) library.
+| Feature | Description |
+|---------|-------------|
+| **Apple Silicon** | First-class support via ARM NEON, Accelerate & Metal |
+| **x86** | AVX, AVX2, AVX512, AMX optimizations |
+| **NVIDIA** | Custom CUDA kernels |
+| **AMD** | HIP support |
+| **Quantization** | 1.5-bit to 8-bit integer quantization |
+| **Hybrid** | CPU+GPU inference for large models |
+| **Distributed** | Ring topology for multi-node pipeline parallelism |
+
+> The [ggml](https://github.com/ggml-org/ggml) tensor library powers the core compute.
+
+### Distributed Inference (Ring Topology)
+
+aci-cpp adds **ring topology** for distributed inference across multiple nodes. Unlike hub-and-spoke where the master becomes a bottleneck, ring mode forms a pipeline:
+
+```
+Master → Worker1 → Worker2 → ... → WorkerN → Master
+```
+
+Each node only communicates with immediate neighbors, enabling true pipeline parallelism with multiple batches in-flight simultaneously.
+
+```bash
+# Start workers on each machine
+./bin/rpc-server -H 0.0.0.0 -p 50052
+
+# Run with ring topology (master)
+./bin/llama-cli -m model.gguf \
+  --rpc worker1:50052,worker2:50052,worker3:50052 \
+  --rpc-topology ring \
+  -ngl 99
+```
+
+See [docs/RING_TOPOLOGY_IMPLEMENTATION.md](docs/RING_TOPOLOGY_IMPLEMENTATION.md) for details.
 
 <details>
 <summary>Models</summary>
@@ -246,7 +253,7 @@ Instructions for adding support for new models: [HOWTO-add-model.md](docs/develo
 - [crashr/gppm](https://github.com/crashr/gppm) – launch llama.cpp instances utilizing NVIDIA Tesla P40 or P100 GPUs with reduced idle power consumption
 - [gpustack/gguf-parser](https://github.com/gpustack/gguf-parser-go/tree/main/cmd/gguf-parser) - review/check the GGUF file and estimate the memory usage
 - [Styled Lines](https://marketplace.unity.com/packages/tools/generative-ai/styled-lines-llama-cpp-model-292902) (proprietary licensed, async wrapper of inference part for game development in Unity3d with pre-built Mobile and Web platform wrappers and a model example)
-- [unslothai/unsloth](https://github.com/unslothai/unsloth) – 🦥 exports/saves fine-tuned and trained models to GGUF (Apache-2.0)
+- [unslothai/unsloth](https://github.com/unslothai/unsloth) – exports/saves fine-tuned and trained models to GGUF (Apache-2.0)
 
 </details>
 
@@ -258,9 +265,7 @@ Instructions for adding support for new models: [HOWTO-add-model.md](docs/develo
 - [llama_cpp_canister](https://github.com/onicai/llama_cpp_canister) - llama.cpp as a smart contract on the Internet Computer, using WebAssembly
 - [llama-swap](https://github.com/mostlygeek/llama-swap) - transparent proxy that adds automatic model switching with llama-server
 - [Kalavai](https://github.com/kalavai-net/kalavai-client) - Crowdsource end to end LLM deployment at any scale
-- [llmaz](https://github.com/InftyAI/llmaz) - ☸️ Easy, advanced inference platform for large language models on Kubernetes.
-- [LLMKube](https://github.com/defilantech/llmkube) - Kubernetes operator for llama.cpp with multi-GPU and Apple Silicon Metal
-  support"
+- [llmaz](https://github.com/InftyAI/llmaz) - Easy, advanced inference platform for large language models on Kubernetes.
 </details>
 
 <details>
@@ -271,26 +276,34 @@ Instructions for adding support for new models: [HOWTO-add-model.md](docs/develo
 </details>
 
 
-## Supported backends
+## Backends
 
-| Backend | Target devices |
-| --- | --- |
+<table>
+<tr>
+<td>
+
+| Backend | Target |
+|:--------|:-------|
 | [Metal](docs/build.md#metal-build) | Apple Silicon |
-| [BLAS](docs/build.md#blas-build) | All |
-| [BLIS](docs/backend/BLIS.md) | All |
-| [SYCL](docs/backend/SYCL.md) | Intel and Nvidia GPU |
-| [OpenVINO [In Progress]](docs/backend/OPENVINO.md) | Intel CPUs, GPUs, and NPUs |
-| [MUSA](docs/build.md#musa) | Moore Threads GPU |
-| [CUDA](docs/build.md#cuda) | Nvidia GPU |
+| [CUDA](docs/build.md#cuda) | NVIDIA GPU |
 | [HIP](docs/build.md#hip) | AMD GPU |
+| [Vulkan](docs/build.md#vulkan) | Cross-platform GPU |
 | [ZenDNN](docs/build.md#zendnn) | AMD CPU |
-| [Vulkan](docs/build.md#vulkan) | GPU |
+
+</td>
+<td>
+
+| Backend | Target |
+|:--------|:-------|
+| [SYCL](docs/backend/SYCL.md) | Intel/NVIDIA |
+| [BLAS](docs/build.md#blas-build) | CPU (all) |
+| [RPC](https://github.com/ggml-org/llama.cpp/tree/master/tools/rpc) | Distributed |
 | [CANN](docs/build.md#cann) | Ascend NPU |
 | [OpenCL](docs/backend/OPENCL.md) | Adreno GPU |
 | [IBM zDNN](docs/backend/zDNN.md) | IBM Z & LinuxONE |
 | [WebGPU [In Progress]](docs/build.md#webgpu) | All |
 | [RPC](https://github.com/ggml-org/llama.cpp/tree/master/tools/rpc) | All |
-| [Hexagon [In Progress]](docs/backend/snapdragon/README.md) | Snapdragon |
+| [Hexagon [In Progress]](docs/backend/hexagon/README.md) | Snapdragon |
 | [VirtGPU](docs/backend/VirtGPU.md) | VirtGPU APIR |
 
 ## Obtaining and quantizing models
@@ -505,88 +518,76 @@ To learn more about model quantization, [read this documentation](tools/quantize
     </details>
 
 
+---
+
 ## Contributing
 
-- Contributors can open PRs
-- Collaborators will be invited based on contributions
-- Maintainers can push to branches in the `llama.cpp` repo and merge PRs into the `master` branch
-- Any help with managing issues, PRs and projects is very appreciated!
-- See [good first issues](https://github.com/ggml-org/llama.cpp/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22) for tasks suitable for first contributions
-- Read the [CONTRIBUTING.md](CONTRIBUTING.md) for more information
-- Make sure to read this: [Inference at the edge](https://github.com/ggml-org/llama.cpp/discussions/205)
-- A bit of backstory for those who are interested: [Changelog podcast](https://changelog.com/podcast/532)
+> [!TIP]
+> **General llama.cpp fixes/features** → Contribute upstream, then we'll sync
+> **ACI-specific changes** → PR to this repo
 
-## Other documentation
+See upstream [CONTRIBUTING.md](https://github.com/ggml-org/llama.cpp/blob/master/CONTRIBUTING.md) for code style and conventions.
 
-- [cli](tools/cli/README.md)
-- [completion](tools/completion/README.md)
-- [server](tools/server/README.md)
+---
+
+## Documentation
+
+<table>
+<tr>
+<td width="50%">
+
+### Tools
+- [cli](tools/cli/README.md) - Interactive chat
+- [completion](tools/completion/README.md) - Main CLI
+- [server](tools/server/README.md) - API server
 - [GBNF grammars](grammars/README.md)
 
-#### Development documentation
+</td>
+<td width="50%">
 
-- [How to build](docs/build.md)
-- [Running on Docker](docs/docker.md)
-- [Build on Android](docs/android.md)
-- [Performance troubleshooting](docs/development/token_generation_performance_tips.md)
-- [GGML tips & tricks](https://github.com/ggml-org/llama.cpp/wiki/GGML-Tips-&-Tricks)
+### Development
+- [Build guide](docs/build.md)
+- [Docker](docs/docker.md)
+- [Android](docs/android.md)
+- [Performance tips](docs/development/token_generation_performance_tips.md)
 
-#### Seminal papers and background on the models
+</td>
+</tr>
+</table>
 
-If your issue is with model generation quality, then please at least scan the following links and papers to understand the limitations of LLaMA models. This is especially important when choosing an appropriate model size and appreciating both the significant and subtle differences between LLaMA models and ChatGPT:
-- LLaMA:
-    - [Introducing LLaMA: A foundational, 65-billion-parameter large language model](https://ai.facebook.com/blog/large-language-model-llama-meta-ai/)
-    - [LLaMA: Open and Efficient Foundation Language Models](https://arxiv.org/abs/2302.13971)
-- GPT-3
-    - [Language Models are Few-Shot Learners](https://arxiv.org/abs/2005.14165)
-- GPT-3.5 / InstructGPT / ChatGPT:
-    - [Aligning language models to follow instructions](https://openai.com/research/instruction-following)
-    - [Training language models to follow instructions with human feedback](https://arxiv.org/abs/2203.02155)
+<details>
+<summary><b>Background Reading</b></summary>
 
-## XCFramework
-The XCFramework is a precompiled version of the library for iOS, visionOS, tvOS,
-and macOS. It can be used in Swift projects without the need to compile the
-library from source. For example:
-```swift
-// swift-tools-version: 5.10
-// The swift-tools-version declares the minimum version of Swift required to build this package.
+- **LLaMA**: [Blog](https://ai.facebook.com/blog/large-language-model-llama-meta-ai/) · [Paper](https://arxiv.org/abs/2302.13971)
+- **GPT-3**: [Paper](https://arxiv.org/abs/2005.14165)
+- **InstructGPT**: [Blog](https://openai.com/research/instruction-following) · [Paper](https://arxiv.org/abs/2203.02155)
 
-import PackageDescription
+</details>
 
-let package = Package(
-    name: "MyLlamaPackage",
-    targets: [
-        .executableTarget(
-            name: "MyLlamaPackage",
-            dependencies: [
-                "LlamaFramework"
-            ]),
-        .binaryTarget(
-            name: "LlamaFramework",
-            url: "https://github.com/ggml-org/llama.cpp/releases/download/b5046/llama-b5046-xcframework.zip",
-            checksum: "c19be78b5f00d8d29a25da41042cb7afa094cbf6280a225abe614b03b20029ab"
-        )
-    ]
-)
-```
-The above example is using an intermediate build `b5046` of the library. This can be modified
-to use a different version by changing the URL and checksum.
+<details>
+<summary><b>Dependencies</b></summary>
 
-## Completions
-Command-line completion is available for some environments.
+| Library | Purpose | License |
+|---------|---------|---------|
+| [cpp-httplib](https://github.com/yhirose/cpp-httplib) | HTTP server | MIT |
+| [stb-image](https://github.com/nothings/stb) | Image decoding | Public domain |
+| [nlohmann/json](https://github.com/nlohmann/json) | JSON parsing | MIT |
+| [minja](https://github.com/google/minja) | Jinja templates | MIT |
+| [curl](https://curl.se/) | URL transfers | curl |
+| [miniaudio](https://github.com/mackron/miniaudio) | Audio decoding | Public domain |
 
-#### Bash Completion
+</details>
+
+<details>
+<summary><b>Shell Completions</b></summary>
+
 ```bash
-$ build/bin/llama-cli --completion-bash > ~/.llama-completion.bash
-$ source ~/.llama-completion.bash
-```
-Optionally this can be added to your `.bashrc` or `.bash_profile` to load it
-automatically. For example:
-```console
-$ echo "source ~/.llama-completion.bash" >> ~/.bashrc
+# Generate and source bash completions
+build/bin/llama-cli --completion-bash > ~/.llama-completion.bash
+echo "source ~/.llama-completion.bash" >> ~/.bashrc
 ```
 
-## Dependencies
+</details>
 
 - [yhirose/cpp-httplib](https://github.com/yhirose/cpp-httplib) - Single-header HTTP server, used by `llama-server` - MIT license
 - [stb-image](https://github.com/nothings/stb) - Single-header image format decoder, used by multimodal subsystem - Public domain

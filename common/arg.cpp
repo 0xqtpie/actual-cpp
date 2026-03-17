@@ -2198,9 +2198,20 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             "comma separated list of RPC servers (host:port)",
             [](common_params & params, const std::string & value) {
                 add_rpc_devices(value);
-                GGML_UNUSED(params);
+                params.rpc_servers = value;  // Store for ring init later
             }
         ).set_env("LLAMA_ARG_RPC"));
+        add_opt(common_arg(
+            {"--rpc-topology"}, "{hub,ring}",
+            "RPC topology mode (default: hub)\n"
+            "- hub: hub-and-spoke topology (current behavior)\n"
+            "- ring: pipeline ring topology",
+            [](common_params & params, const std::string & value) {
+                /**/ if (value == "hub")  { params.rpc_topology = RPC_TOPOLOGY_HUB;  }
+                else if (value == "ring") { params.rpc_topology = RPC_TOPOLOGY_RING; }
+                else { throw std::invalid_argument("invalid value"); }
+            }
+        ).set_env("LLAMA_ARG_RPC_TOPOLOGY"));
     }
     add_opt(common_arg(
         {"--mlock"},
@@ -2812,6 +2823,21 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.port = value;
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_PORT"));
+    add_opt(common_arg(
+        {"--rpc-serve"}, "PORT",
+        "Run as RPC worker server on PORT instead of HTTP server.\n"
+        "This makes aci-server act like aci-rpc.",
+        [](common_params & params, int value) {
+            params.rpc_serve_port = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"-rsc", "--rpc-serve-cache"},
+        "Enable local cache for RPC serve mode",
+        [](common_params & params) {
+            params.rpc_serve_cache = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
         {"--path"}, "PATH",
         string_format("path to serve static files from (default: %s)", params.public_path.c_str()),
