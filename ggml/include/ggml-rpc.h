@@ -16,6 +16,7 @@ static_assert(GGML_OP_COUNT == 96, "GGML_OP_COUNT has changed - update RPC_PROTO
 
 #define GGML_RPC_MAX_SERVERS       16
 
+#ifdef ACI_RPC_RING // ring topology constants, structs, and enums
 // Ring topology configuration
 #define GGML_RPC_MAX_RING_NODES    32
 #define GGML_RPC_RING_TIMEOUT_MS   30000
@@ -81,6 +82,7 @@ struct rpc_msg_ring_compute_req {
     uint8_t  flags;           // 0 = normal, 1 = first node with input, 2 = last node expecting output
 };
 #pragma pack(pop)
+#endif // ACI_RPC_RING
 
 // backend API
 GGML_BACKEND_API ggml_backend_t ggml_backend_rpc_init(const char * endpoint, uint32_t device);
@@ -93,6 +95,7 @@ GGML_BACKEND_API void ggml_backend_rpc_get_device_memory(const char * endpoint, 
 GGML_BACKEND_API void ggml_backend_rpc_start_server(const char * endpoint, const char * cache_dir,
                                                     size_t n_threads, size_t n_devices, ggml_backend_dev_t * devices);
 
+#ifdef ACI_RPC_RING // ring server start function
 GGML_BACKEND_API void ggml_backend_rpc_start_ring_server(
     const char * endpoint,
     const char * cache_dir,
@@ -101,10 +104,12 @@ GGML_BACKEND_API void ggml_backend_rpc_start_ring_server(
     ggml_backend_dev_t * devices,
     const struct rpc_ring_config * ring_config
 );
+#endif // ACI_RPC_RING
 
 GGML_BACKEND_API ggml_backend_reg_t ggml_backend_rpc_reg(void);
 GGML_BACKEND_API ggml_backend_reg_t ggml_backend_rpc_add_server(const char * endpoint);
 
+#ifdef ACI_RPC_RING // ring topology client-side API
 // Ring topology client-side API
 
 // Initialize ring topology across multiple RPC endpoints
@@ -115,6 +120,7 @@ GGML_BACKEND_API bool ggml_backend_rpc_init_ring(const char * endpoints, uint32_
 
 // Check if ring mode is active
 GGML_BACKEND_API bool ggml_backend_rpc_is_ring_mode(void);
+#endif // ACI_RPC_RING
 
 #ifdef  __cplusplus
 }

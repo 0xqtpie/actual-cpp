@@ -49,20 +49,24 @@ static constexpr size_t MAX_CHUNK_SIZE = 1024ull * 1024ull * 1024ull; // 1 GiB
 #ifdef _WIN32
 typedef SOCKET sockfd_t;
 using ssize_t = __int64;
+#ifdef ACI_RPC_RING // ring platform helpers
 static void ggml_rpc_usleep(unsigned int usec) {
     Sleep(usec / 1000);  // Windows Sleep takes milliseconds
 }
 static void close_socket(sockfd_t fd) {
     closesocket(fd);
 }
+#endif // ACI_RPC_RING
 #else
 typedef int sockfd_t;
+#ifdef ACI_RPC_RING // ring platform helpers
 static void ggml_rpc_usleep(unsigned int usec) {
     usleep(usec);
 }
 static void close_socket(sockfd_t fd) {
     close(fd);
 }
+#endif // ACI_RPC_RING
 #endif
 
 // Portable MSG_NOSIGNAL - prevents SIGPIPE when writing to closed sockets
@@ -84,6 +88,7 @@ struct socket_t {
     }
 };
 
+#ifdef ACI_RPC_RING // ring global state
 // Global ring state for client-side coordination
 // Master participates in ring as rank 0:
 //   Master(0) → W1(1) → W2(2) → ... → WN(N) → Master(0)
@@ -102,6 +107,7 @@ static struct {
     int ring_listen_port = 0;                  // Port master listens on (base + 1000 + 0)
     std::atomic<bool> ring_connections_ready{false};  // Whether ring connections are established
 } g_ring_state;
+#endif // ACI_RPC_RING
 
 // macro for nicer error messages on server crash
 #define RPC_STATUS_ASSERT(x) if (!(x)) GGML_ABORT("Remote RPC server crashed or returned malformed response")
@@ -153,11 +159,12 @@ enum rpc_cmd {
 
 static_assert(RPC_CMD_HELLO == 14, "RPC_CMD_HELLO must be always 14");
 static_assert(RPC_CMD_COUNT == 17, "RPC_CMD_COUNT must be 17 (standard commands 0-16)");
-// Ring command enum assertions - ensure header and implementation agree
+#ifdef ACI_RPC_RING // ring command enum assertions
 static_assert(RPC_CMD_RING_INIT == 20, "RPC_CMD_RING_INIT must be 20");
 static_assert(RPC_CMD_RING_FORWARD == 21, "RPC_CMD_RING_FORWARD must be 21");
 static_assert(RPC_CMD_RING_SYNC == 22, "RPC_CMD_RING_SYNC must be 22");
 static_assert(RPC_CMD_RING_COMPUTE == 23, "RPC_CMD_RING_COMPUTE must be 23");
+#endif // ACI_RPC_RING
 
 // Try RPC_CMD_SET_TENSOR_HASH first when data size is larger than this threshold
 const size_t HASH_THRESHOLD = 10 * 1024 * 1024;
@@ -193,7 +200,7 @@ static size_t get_chunk_size() {
     return chunk_size;
 }
 
-// Ring connect retry configuration (GGML_RPC_RING_CONNECT_TIMEOUT_SEC, default 30s)
+#ifdef ACI_RPC_RING // ring connect retry configuration
 static int get_ring_connect_retries() {
     static int retries = (int)getenv_size_t("GGML_RPC_RING_CONNECT_RETRIES", 30);
     return retries;
@@ -203,6 +210,7 @@ static int get_ring_connect_delay_ms() {
     static int delay = (int)getenv_size_t("GGML_RPC_RING_CONNECT_DELAY_MS", 1000);
     return delay;
 }
+#endif // ACI_RPC_RING
 
 struct rpc_msg_hello_rsp {
     uint8_t major;
@@ -397,7 +405,7 @@ static bool set_no_delay(sockfd_t sockfd) {
     return ret == 0;
 }
 
-// Debug helper to print socket info
+#ifdef ACI_RPC_RING // ring debugging helper
 static void print_socket_info(sockfd_t sockfd, const char* label) {
     struct sockaddr_in local_addr, peer_addr;
     socklen_t addr_len = sizeof(local_addr);
@@ -420,6 +428,7 @@ static void print_socket_info(sockfd_t sockfd, const char* label) {
     LOG_DBG("[Socket] %s (fd=%d): local=%s:%d, peer=%s:%d\n",
            label, sockfd, local_ip, local_port, peer_ip, peer_port);
 }
+#endif // ACI_RPC_RING
 
 static bool set_reuse_addr(sockfd_t sockfd) {
     int flag = 1;
@@ -427,6 +436,7 @@ static bool set_reuse_addr(sockfd_t sockfd) {
     return ret == 0;
 }
 
+#ifdef ACI_RPC_RING // ring recv timeout helper
 static bool set_recv_timeout(sockfd_t sockfd, int timeout_sec) {
 #ifdef _WIN32
     DWORD timeout_ms = timeout_sec * 1000;
@@ -439,6 +449,7 @@ static bool set_recv_timeout(sockfd_t sockfd, int timeout_sec) {
 #endif
     return ret == 0;
 }
+#endif // ACI_RPC_RING
 
 static std::shared_ptr<socket_t> socket_connect(const char * host, int port) {
     struct sockaddr_in addr;
@@ -465,7 +476,12 @@ static std::shared_ptr<socket_t> socket_connect(const char * host, int port) {
     return sock_ptr;
 }
 
-static std::shared_ptr<socket_t> socket_accept(sockfd_t srv_sockfd, int timeout_sec = -1) {
+static std::shared_ptr<socket_t> socket_accept(sockfd_t srv_sockfd
+#ifdef ACI_RPC_RING
+    , int timeout_sec = -1
+#endif // ACI_RPC_RING
+) {
+#ifdef ACI_RPC_RING // ring accept timeout
     if (timeout_sec >= 0) {
         fd_set read_fds;
         FD_ZERO(&read_fds);
@@ -483,6 +499,7 @@ static std::shared_ptr<socket_t> socket_accept(sockfd_t srv_sockfd, int timeout_
             return nullptr;
         }
     }
+#endif // ACI_RPC_RING
     auto client_socket_fd = accept(srv_sockfd, NULL, NULL);
     auto client_socket = make_socket(client_socket_fd);
     if (client_socket == nullptr) {
@@ -643,7 +660,7 @@ static bool send_rpc_cmd(const std::shared_ptr<socket_t> & sock, enum rpc_cmd cm
     return true;
 }
 
-// Ring RPC command variants - ring commands use different enum but same protocol
+#ifdef ACI_RPC_RING // ring RPC command variants
 static bool send_ring_cmd(const std::shared_ptr<socket_t> & sock, enum rpc_ring_cmd cmd, const void * input, size_t input_size) {
     uint8_t cmd_byte = cmd;
     if (!send_data(sock->fd, &cmd_byte, sizeof(cmd_byte))) {
@@ -674,9 +691,11 @@ static bool send_ring_cmd(const std::shared_ptr<socket_t> & sock, enum rpc_ring_
     }
     return true;
 }
+#endif // ACI_RPC_RING
 
 // RPC client-side implementation
 
+#ifdef ACI_RPC_RING // socket liveness check for ring reconnection
 // Check if socket is still connected (not closed by peer)
 // Uses select with zero timeout to check for errors without blocking
 static bool socket_is_alive(sockfd_t sockfd) {
@@ -715,6 +734,7 @@ static bool socket_is_alive(sockfd_t sockfd) {
     }
     return true;
 }
+#endif // ACI_RPC_RING
 
 static bool check_server_version(const std::shared_ptr<socket_t> & sock) {
     rpc_msg_hello_rsp response;
@@ -739,6 +759,7 @@ static std::shared_ptr<socket_t> get_socket(const std::string & endpoint) {
     auto it = sockets.find(endpoint);
     if (it != sockets.end()) {
         if (auto sock = it->second.lock()) {
+#ifdef ACI_RPC_RING // ring socket liveness check + reconnection
             // Verify socket is still alive (not closed by server)
             if (socket_is_alive(sock->fd)) {
                 return sock;
@@ -746,6 +767,9 @@ static std::shared_ptr<socket_t> get_socket(const std::string & endpoint) {
             // Socket was closed, remove from cache and reconnect
             LOG_DBG("[%s] cached socket for %s is dead, reconnecting\n", __func__, endpoint.c_str());
             sockets.erase(it);
+#else
+            return sock;
+#endif // ACI_RPC_RING
         }
     }
     std::string host;
@@ -816,8 +840,10 @@ static rpc_tensor serialize_tensor(const ggml_tensor * tensor) {
         ggml_backend_buffer_t buffer = tensor->buffer;
         ggml_backend_rpc_buffer_context * ctx = (ggml_backend_rpc_buffer_context *)buffer->context;
         result.buffer = ctx != nullptr ? ctx->remote_ptr : 0;
+        result.data = reinterpret_cast<uint64_t>(tensor->data);
     } else {
         result.buffer = 0;
+        result.data   = 0;
     }
     for (uint32_t i = 0; i < GGML_MAX_DIMS; i++) {
         result.ne[i] = tensor->ne[i];
@@ -833,7 +859,6 @@ static rpc_tensor serialize_tensor(const ggml_tensor * tensor) {
     }
     result.view_src = reinterpret_cast<uint64_t>(tensor->view_src);
     result.view_offs = tensor->view_offs;
-    result.data = reinterpret_cast<uint64_t>(tensor->data);
 
     // Avoid sending uninitialized data over the wire
     memset(result.name, 0, sizeof(result.name));
@@ -943,6 +968,7 @@ static void ggml_backend_rpc_buffer_set_tensor(ggml_backend_buffer_t buffer, ggm
 }
 
 static void ggml_backend_rpc_buffer_get_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
+#ifdef ACI_RPC_RING // skip tensor fetch during ring compute
     // During ring compute, skip RPC tensor operations - the ring flow handles data movement
     if (g_ring_state.compute_in_progress) {
         LOG_DBG("[RPC] get_tensor skipped during ring compute: tensor=%s\n",
@@ -950,6 +976,7 @@ static void ggml_backend_rpc_buffer_get_tensor(ggml_backend_buffer_t buffer, con
         memset(data, 0, size);  // Zero-fill as a fallback
         return;
     }
+#endif // ACI_RPC_RING
     ggml_backend_rpc_buffer_context * ctx = (ggml_backend_rpc_buffer_context *)buffer->context;
     rpc_msg_get_tensor_req request;
     request.tensor = serialize_tensor(tensor);
@@ -1160,6 +1187,7 @@ static enum ggml_status ggml_backend_rpc_graph_compute(ggml_backend_t backend, g
 
     GGML_ASSERT(cgraph->n_nodes > 0);
 
+#ifdef ACI_RPC_RING // ring mode graph compute
     LOG_DBG("[RPC graph_compute] device=%u, n_nodes=%d, ring_enabled=%d, ring_ready=%d\n",
                   rpc_ctx->device, cgraph->n_nodes, g_ring_state.enabled.load(), g_ring_state.ring_connections_ready.load());
 
@@ -1366,6 +1394,7 @@ static enum ggml_status ggml_backend_rpc_graph_compute(ggml_backend_t backend, g
         g_ring_state.compute_in_progress = false;
         return GGML_STATUS_SUCCESS;
     }
+#endif // ACI_RPC_RING
 
     // Hub mode: use existing logic
     bool reuse = rpc_ctx->gc.is_cached(cgraph);
@@ -1479,7 +1508,7 @@ void ggml_backend_rpc_get_device_memory(const char * endpoint, uint32_t device, 
     get_device_memory(sock, device, free, total);
 }
 
-// Ring topology client-side implementation
+#ifdef ACI_RPC_RING // ring topology client-side implementation
 
 // Helper to split comma-separated endpoints
 static std::vector<std::string> split_endpoints(const std::string & str) {
@@ -1777,6 +1806,7 @@ bool ggml_backend_rpc_init_ring(const char * endpoints, uint32_t n_layers) {
 bool ggml_backend_rpc_is_ring_mode(void) {
     return g_ring_state.enabled;
 }
+#endif // ACI_RPC_RING
 
 // RPC server-side implementation
 
@@ -1838,13 +1868,16 @@ public:
     bool get_tensor(const rpc_msg_get_tensor_req & request, std::vector<uint8_t> & response);
     bool copy_tensor(const rpc_msg_copy_tensor_req & request, rpc_msg_copy_tensor_rsp & response);
     bool graph_compute(const std::vector<uint8_t> & input);
+#ifdef ACI_RPC_RING // ring graph compute declaration
     bool graph_compute_ring(const std::vector<uint8_t> & input, uint32_t sequence_id);
+#endif // ACI_RPC_RING
     bool graph_recompute(const rpc_msg_graph_recompute_req & request);
     bool init_tensor(const rpc_msg_init_tensor_req & request);
     bool get_alloc_size(const rpc_msg_get_alloc_size_req & request, rpc_msg_get_alloc_size_rsp & response);
     ggml_tensor * deserialize_tensor(struct ggml_context * ctx, const rpc_tensor * tensor);
     bool get_device_memory(const rpc_msg_get_device_memory_req & request, rpc_msg_get_device_memory_rsp & response);
 
+#ifdef ACI_RPC_RING // ring topology method declarations
     // Ring topology methods
     bool enable_ring_mode(const rpc_ring_config & config);
     bool init_ring_listen_socket();  // Set up listening socket early (during RING_INIT)
@@ -1864,6 +1897,7 @@ public:
     int32_t map_layer_to_local_id(uint32_t layer_id) const;
     uint32_t get_layer_start() const;
     uint32_t get_layer_end() const;
+#endif // ACI_RPC_RING
 
     struct stored_graph {
         ggml_context_ptr ctx_ptr;
@@ -1885,7 +1919,7 @@ private:
     // store the last computed graph for each backend
     std::vector<stored_graph> stored_graphs;
 
-    // Ring topology state
+#ifdef ACI_RPC_RING // ring member variables
     bool ring_mode_enabled = false;
     bool ring_listen_initialized = false;       // Whether the ring listen socket is set up
     bool ring_connections_initialized = false;  // Whether inter-worker ring connections are established
@@ -1893,6 +1927,7 @@ private:
     std::shared_ptr<socket_t> ring_send_socket;   // To next peer
     std::shared_ptr<socket_t> ring_recv_socket;   // From previous peer
     sockfd_t ring_recv_listen_fd = -1;            // Listening socket for prev peer
+#endif // ACI_RPC_RING
 };
 
 void rpc_server::hello(rpc_msg_hello_rsp & response) {
@@ -2029,12 +2064,18 @@ ggml_tensor * rpc_server::deserialize_tensor(struct ggml_context * ctx, const rp
         return nullptr;
     }
 
+    // Fix: Prevent division by zero if blck_size is 0 (e.g., deprecated types)
+    if (ggml_blck_size((enum ggml_type)tensor->type) == 0) {
+        GGML_LOG_ERROR("[%s] invalid tensor type received (blck_size is 0): %u\n", __func__, tensor->type);
+        return nullptr;
+    }
+
     ggml_tensor * result = ggml_new_tensor_4d(ctx, (ggml_type) tensor->type,
         tensor->ne[0], tensor->ne[1], tensor->ne[2], tensor->ne[3]);
 
     // ggml_new_tensor_4d might fail if dimensions are invalid, although less likely to crash than invalid type
     if (result == nullptr) {
-        GGML_LOG_ERROR("[%s] ggml_new_tensor_4d failed for type %u\\n", __func__, tensor->type);
+        GGML_LOG_ERROR("[%s] ggml_new_tensor_4d failed for type %u\n", __func__, tensor->type);
         return nullptr;
     }
 
@@ -2285,7 +2326,9 @@ bool rpc_server::init_tensor(const rpc_msg_init_tensor_req & request) {
     if (buffer && buffer->iface.init_tensor) {
         buffer->iface.init_tensor(buffer, tensor);
     } else {
-        GGML_LOG_ERROR("Null buffer for tensor passed to init_tensor function\n");
+        if (!buffer) {
+            GGML_LOG_ERROR("Tensor with null buffer passed to init_tensor function\n");
+        }
     }
 
     if (tensor->extra != nullptr) {
@@ -2390,6 +2433,10 @@ ggml_tensor * rpc_server::create_node(uint64_t id,
 
     struct ggml_tensor * result = deserialize_tensor(ctx, tensor);
     if (result == nullptr) {
+        return nullptr;
+    }
+    if (result->buffer == nullptr && result->data != nullptr) {
+        GGML_LOG_ERROR("[%s] invalid data ptr", __func__);
         return nullptr;
     }
     tensor_map[id] = result;
@@ -2516,6 +2563,7 @@ bool rpc_server::graph_recompute(const rpc_msg_graph_recompute_req & request) {
     return true;
 }
 
+#ifdef ACI_RPC_RING // ring graph compute + ring server methods + static ring helpers
 bool rpc_server::graph_compute_ring(const std::vector<uint8_t> & input, uint32_t sequence_id) {
     // Static counter for tracking ring compute sequences
     static uint32_t ring_sequence_counter = 0;
@@ -2792,6 +2840,7 @@ bool rpc_server::graph_compute_ring(const std::vector<uint8_t> & input, uint32_t
     ggml_backend_buffer_free(ring_buffer);
     return true;
 }
+#endif // ACI_RPC_RING
 
 bool rpc_server::get_device_memory(const rpc_msg_get_device_memory_req & request, rpc_msg_get_device_memory_rsp & response) {
     uint32_t dev_id = request.device;
@@ -2811,7 +2860,7 @@ rpc_server::~rpc_server() {
     for (auto buffer : buffers) {
         ggml_backend_buffer_free(buffer);
     }
-    // Clean up ring listening socket if open
+#ifdef ACI_RPC_RING // ring listen socket cleanup
     if (ring_recv_listen_fd >= 0) {
 #ifdef _WIN32
         closesocket(ring_recv_listen_fd);
@@ -2819,9 +2868,10 @@ rpc_server::~rpc_server() {
         close_socket(ring_recv_listen_fd);
 #endif
     }
+#endif // ACI_RPC_RING
 }
 
-// Ring topology methods
+#ifdef ACI_RPC_RING // ring topology server methods + static ring helpers
 
 bool rpc_server::enable_ring_mode(const rpc_ring_config & config) {
     this->ring_config = config;
@@ -3209,6 +3259,7 @@ static void rpc_ring_compute_layer_windows(
         layer_ends[rank] = current;
     }
 }
+#endif // ACI_RPC_RING
 
 static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const char * cache_dir,
                              sockfd_t sockfd) {
@@ -3234,12 +3285,12 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
         if (!recv_data(sockfd, &cmd, 1)) {
             break;
         }
-        // Check for valid command range (standard commands or ring commands)
-        // Note: Ring commands are 20-23 (RPC_CMD_RING_INIT through RPC_CMD_RING_COMPUTE)
+        // Check for valid command range
+#ifdef ACI_RPC_RING // ring command validation
+        // Standard commands or ring commands (20-23)
         bool is_valid_cmd = (cmd < RPC_CMD_COUNT) ||
                            (cmd >= RPC_CMD_RING_INIT && cmd <= RPC_CMD_RING_COMPUTE);
         if (!is_valid_cmd) {
-            // fail fast if the command is invalid
             GGML_LOG_ERROR("[RPC] Invalid command (validation): %d (valid range: 0-%d or %d-%d)\n",
                           cmd, RPC_CMD_COUNT-1, RPC_CMD_RING_INIT, RPC_CMD_RING_COMPUTE);
             break;
@@ -3249,6 +3300,11 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
             GGML_LOG_INFO("[RPC] Received ring command: %d (RING_INIT=%d, RING_COMPUTE=%d)\n",
                          cmd, RPC_CMD_RING_INIT, RPC_CMD_RING_COMPUTE);
         }
+#else
+        if (cmd >= RPC_CMD_COUNT) {
+            break;
+        }
+#endif // ACI_RPC_RING
         switch (cmd) {
             case RPC_CMD_HELLO: {
                 // HELLO command is handled above
@@ -3665,6 +3721,7 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
                 }
                 break;
             }
+#ifdef ACI_RPC_RING // ring command case blocks
             case RPC_CMD_RING_INIT: {
                 rpc_ring_config ring_config;
                 LOG_DBG("[Ring] RING_INIT: expecting %zu bytes for ring_config\n", sizeof(ring_config));
@@ -3760,6 +3817,7 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
                 }
                 break;
             }
+#endif // ACI_RPC_RING
             default: {
                 // This should never happen if validation is correct
                 GGML_LOG_ERROR("[RPC] Unhandled command in switch: %d (passed validation but no case matched)\n", cmd);
@@ -3844,6 +3902,7 @@ void ggml_backend_rpc_start_server(const char * endpoint, const char * cache_dir
     }
 }
 
+#ifdef ACI_RPC_RING // ring server entry point
 void ggml_backend_rpc_start_ring_server(
     const char * endpoint,
     const char * cache_dir,
@@ -3984,6 +4043,7 @@ void ggml_backend_rpc_start_ring_server(
         ggml_backend_free(backend);
     }
 }
+#endif // ACI_RPC_RING
 
 // device interface
 
@@ -4116,12 +4176,14 @@ static void * ggml_backend_rpc_get_proc_address(ggml_backend_reg_t reg, const ch
     if (std::strcmp(name, "ggml_backend_rpc_start_server") == 0) {
         return (void *)ggml_backend_rpc_start_server;
     }
+#ifdef ACI_RPC_RING // ring function pointer lookups
     if (std::strcmp(name, "ggml_backend_rpc_init_ring") == 0) {
         return (void *)ggml_backend_rpc_init_ring;
     }
     if (std::strcmp(name, "ggml_backend_rpc_is_ring_mode") == 0) {
         return (void *)ggml_backend_rpc_is_ring_mode;
     }
+#endif // ACI_RPC_RING
     return NULL;
 
     GGML_UNUSED(reg);
