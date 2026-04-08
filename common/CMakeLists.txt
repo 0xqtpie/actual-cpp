@@ -44,6 +44,8 @@ endif()
 set(TARGET common)
 
 add_library(${TARGET} STATIC
+    aci-chat.cpp
+    aci-chat.h
     arg.cpp
     arg.h
     base64.hpp
