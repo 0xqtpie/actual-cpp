@@ -1,9 +1,8 @@
 /**
- * ACI Chat Template FFI
+ * ACI Chat FFI — session-based inference with KV cache reuse.
  *
- * C-compatible shim over llama.cpp's C++ chat template / tool calling machinery.
- * Uses JSON strings at the FFI boundary so Rust can (de)serialize with serde
- * without complex struct mapping.
+ * Multiple sessions share one context, each with its own seq_id
+ * for discrete KV cache pools. JSON in, JSON out.
  */
 
 #pragma once
@@ -15,123 +14,60 @@
 extern "C" {
 #endif
 
-/* ---- opaque handles ---- */
+typedef struct aci_session aci_session;
 
-typedef struct aci_chat_templates aci_chat_templates;
-typedef struct aci_chat_result    aci_chat_result;
-
-/* ---- lifetime ---- */
+/** Streaming delta types. */
+enum aci_delta_type {
+    ACI_DELTA_TEXT       = 0,  // content text
+    ACI_DELTA_REASONING  = 1,  // thinking/reasoning text
+    ACI_DELTA_TOOL_START = 2,  // tool call started (text = tool name)
+    ACI_DELTA_TOOL_ARGS  = 3,  // tool call arguments delta
+};
 
 /**
- * Create a chat template set from a loaded model.
- *
- * @param model                   A loaded llama_model (must outlive the returned handle).
- * @param chat_template_override  Jinja source to use instead of the model's builtin
- *                                template, or NULL to use the model default.
- * @return Opaque handle, or NULL on error.  Free with aci_chat_templates_free().
+ * Streaming callback.
+ * @param type       Delta type (text, reasoning, tool_start, tool_args).
+ * @param text       The delta text/name/arguments.
+ * @param tool_index For tool deltas, the tool call index.
+ * @param tool_id    For ACI_DELTA_TOOL_START, the tool call ID.
+ * @param user_data  Opaque pointer.
+ * @return false to cancel generation.
  */
-LLAMA_API aci_chat_templates * aci_chat_templates_init(
-    const struct llama_model * model,
-    const char * chat_template_override
+typedef bool (*aci_stream_callback)(
+    enum aci_delta_type type,
+    const char * text,
+    int tool_index,
+    const char * tool_id,
+    void * user_data
 );
 
-LLAMA_API void aci_chat_templates_free(aci_chat_templates * tmpls);
-
-/* ---- capability queries ---- */
-
-/** Returns 1 if the template advertises tool-call support, 0 otherwise. */
-LLAMA_API int32_t aci_chat_templates_supports_tools(const aci_chat_templates * tmpls);
-
-/** Returns 1 if the template supports thinking / reasoning tags, 0 otherwise. */
-LLAMA_API int32_t aci_chat_templates_supports_thinking(const aci_chat_templates * tmpls);
-
-/* ---- apply (prompt + grammar generation) ---- */
-
 /**
- * Apply the chat template to produce a prompt and (optionally) a constrained-
- * decoding grammar.
- *
- * @param tmpls       Handle from aci_chat_templates_init().
- * @param inputs_json JSON object with the following keys (all optional except messages):
- *   - "messages"             : array  – OpenAI-format chat messages
- *   - "tools"                : array  – OpenAI-format tool definitions
- *   - "tool_choice"          : string – "auto" | "required" | "none"
- *   - "parallel_tool_calls"  : bool
- *   - "add_generation_prompt": bool   – default true
- *   - "json_schema"          : string – optional JSON schema for structured output
- *   - "grammar"              : string – optional GBNF grammar (mutually exclusive w/ tools)
- *   - "reasoning_format"     : string – "none" | "deepseek" | etc.
- *   - "enable_thinking"      : bool   – default true
- *
- * @return Opaque result handle, or NULL on error.  Free with aci_chat_result_free().
+ * Create a session with a dedicated KV cache pool (seq_id).
  */
-LLAMA_API aci_chat_result * aci_chat_templates_apply(
-    const aci_chat_templates * tmpls,
-    const char * inputs_json
+LLAMA_API aci_session * aci_session_init(
+    struct llama_model * model,
+    struct llama_context * ctx,
+    int32_t seq_id
 );
 
-/* ---- result accessors ---- */
-
-/** The formatted prompt string (never NULL while result is alive). */
-LLAMA_API const char * aci_chat_result_prompt(const aci_chat_result * r);
-
-/** The GBNF grammar string (empty string if none). */
-LLAMA_API const char * aci_chat_result_grammar(const aci_chat_result * r);
-
-/** Whether grammar_lazy mode should be used (1 = yes). */
-LLAMA_API int32_t aci_chat_result_grammar_lazy(const aci_chat_result * r);
-
-/** The common_chat_format enum value (as int32_t). */
-LLAMA_API int32_t aci_chat_result_format(const aci_chat_result * r);
-
-/** Generation prompt string used by template (needed for parser context). */
-LLAMA_API const char * aci_chat_result_generation_prompt(const aci_chat_result * r);
-
-/** Whether the template reported that it supports thinking (1 = yes). */
-LLAMA_API int32_t aci_chat_result_supports_thinking(const aci_chat_result * r);
-
 /**
- * Grammar triggers as a JSON array.
- * Each element: {"type": <int>, "value": "...", "token": <int>}
- * type values: 0=token, 1=word, 2=pattern, 3=pattern_full
+ * Run a chat completion with KV cache reuse and optional streaming.
+ * Returns heap-allocated JSON response. Caller frees with aci_str_free().
  */
-LLAMA_API const char * aci_chat_result_grammar_triggers_json(const aci_chat_result * r);
-
-/** Additional stop sequences as a JSON array of strings. */
-LLAMA_API const char * aci_chat_result_additional_stops_json(const aci_chat_result * r);
-
-/** Preserved tokens as a JSON array of strings. */
-LLAMA_API const char * aci_chat_result_preserved_tokens_json(const aci_chat_result * r);
-
-/** Serialized PEG parser (for common_chat_parser_params.parser). Empty string if none. */
-LLAMA_API const char * aci_chat_result_parser(const aci_chat_result * r);
-
-LLAMA_API void aci_chat_result_free(aci_chat_result * r);
-
-/* ---- parse model output ---- */
-
-/**
- * Parse raw model output into a structured assistant message.
- *
- * @param generated_text   The raw text generated by the model.
- * @param is_partial       1 if this is a partial (streaming) parse, 0 for final.
- * @param format           The common_chat_format value from aci_chat_result_format().
- * @param generation_prompt The generation prompt from aci_chat_result_generation_prompt().
- * @param parser_json      Serialized PEG parser from aci_chat_result_parser(), or NULL.
- *
- * @return Heap-allocated JSON string.  Caller must free with aci_str_free().
- *   Shape: {"role":"assistant","content":"...","tool_calls":[...],"reasoning_content":"..."}
- *   Returns NULL on error.
- */
-LLAMA_API const char * aci_chat_parse(
-    const char * generated_text,
-    int32_t      is_partial,
-    int32_t      format,
-    const char * generation_prompt,
-    const char * parser_json
+LLAMA_API const char * aci_session_chat(
+    aci_session * session,
+    const char * request_json,
+    aci_stream_callback callback,
+    void * user_data
 );
 
-/** Free a heap-allocated string returned by aci_chat_parse(). */
+/** Reset this session's KV cache pool. */
+LLAMA_API void aci_session_clear(aci_session * session);
+
+/** Free the session. Does NOT free model or context. */
+LLAMA_API void aci_session_free(aci_session * session);
+
+/** Free a heap-allocated string. */
 LLAMA_API void aci_str_free(const char * str);
 
 #ifdef __cplusplus
