@@ -147,3 +147,4 @@ poetry.toml
 /.windsurf/
 # emscripten
 a.out.*
+local-sdk/
