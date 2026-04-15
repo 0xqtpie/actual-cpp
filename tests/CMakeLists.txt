@@ -198,6 +198,13 @@ llama_build_and_test(test-chat-auto-parser.cpp WORKING_DIRECTORY ${PROJECT_SOURC
 llama_build_and_test(test-chat-template.cpp)
 llama_build_and_test(test-json-partial.cpp)
 llama_build_and_test(test-log.cpp)
+add_executable(test-server-task test-server-task.cpp)
+target_include_directories(test-server-task PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+target_link_libraries(test-server-task PRIVATE server-context)
+if (LLAMA_TESTS_INSTALL)
+    install(TARGETS test-server-task RUNTIME)
+endif()
+llama_test(test-server-task)
 llama_build_and_test(
     test-peg-parser.cpp
     peg-parser/simple-tokenize.cpp
