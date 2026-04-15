@@ -7,6 +7,7 @@
 #include "aci-chat.h"
 #include "chat.h"
 #include "common.h"
+#include "json-schema-to-grammar.h"
 #include "sampling.h"
 #include "llama.h"
 #include "nlohmann/json.hpp"
@@ -142,6 +143,11 @@ const char * aci_session_chat(
             if (top_logprobs > 0) logprobs = true;
         }
 
+        std::string user_grammar;
+        if (body.contains("grammar") && body.at("grammar").is_string()) {
+            user_grammar = body.at("grammar").get<std::string>();
+        }
+
         std::vector<std::string> stop_sequences;
         if (body.contains("stop")) {
             if (body.at("stop").is_string()) {
@@ -171,6 +177,11 @@ const char * aci_session_chat(
         }
         if (body.contains("parallel_tool_calls")) {
             inputs.parallel_tool_calls = body.at("parallel_tool_calls").get<bool>();
+        }
+        // Pass json_schema through template inputs so the template system can
+        // handle grammar + reasoning correctly (same as llama.cpp server).
+        if (body.contains("json_schema") && body.at("json_schema").is_object()) {
+            inputs.json_schema = body.at("json_schema").dump();
         }
 
         /* ---- 3. Apply template ---- */
@@ -259,6 +270,8 @@ const char * aci_session_chat(
 
         if (!chat_params.grammar.empty()) {
             sampling.grammar = {COMMON_GRAMMAR_TYPE_TOOL_CALLS, chat_params.grammar};
+        } else if (!user_grammar.empty()) {
+            sampling.grammar = {COMMON_GRAMMAR_TYPE_USER, user_grammar};
         }
         sampling.grammar_lazy = chat_params.grammar_lazy;
 
