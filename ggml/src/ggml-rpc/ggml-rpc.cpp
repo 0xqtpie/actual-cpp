@@ -2617,12 +2617,15 @@ bool rpc_server::graph_compute_ring(const std::vector<uint8_t> & input, uint32_t
         return false;
     }
 
-    // Create context and graph
+    // Create context and graph (use stored_graphs buffer so graph survives ctx_ptr scope)
     size_t buf_size = ggml_tensor_overhead()*(n_nodes + n_tensors) + ggml_graph_overhead_custom(n_nodes, false);
+    if (stored_graphs[device].buffer.size() < buf_size) {
+        stored_graphs[device].buffer.resize(buf_size);
+    }
 
     struct ggml_init_params params = {
         /*.mem_size   =*/ buf_size,
-        /*.mem_buffer =*/ NULL,
+        /*.mem_buffer =*/ stored_graphs[device].buffer.data(),
         /*.no_alloc   =*/ true,
     };
     ggml_context_ptr ctx_ptr { ggml_init(params) };
@@ -2835,7 +2838,6 @@ bool rpc_server::graph_compute_ring(const std::vector<uint8_t> & input, uint32_t
     }
 
     // Store graph for potential recompute
-    stored_graphs[device].ctx_ptr.swap(ctx_ptr);
     stored_graphs[device].graph = graph;
 
     ring_sequence_counter++;
