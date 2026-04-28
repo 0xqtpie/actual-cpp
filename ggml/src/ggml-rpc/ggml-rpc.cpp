@@ -3,29 +3,30 @@
 #include "ggml-backend-impl.h"
 #include "ggml-cpp.h"
 #include "ggml-alloc.h"
+#include "transport.h"
 
+#include <array>
 #include <cinttypes>
+#include <optional>
 #include <string>
 #include <vector>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
 #include <unordered_set>
+// ggml_rpc_usleep needs Sleep() / usleep() for the ring-connect retry loop;
+// the netinet headers are included only for INET_ADDRSTRLEN (the size of the
+// master IP buffer the ring init code passes to socket_t::get_local_ipv4_str).
+// Every other socket-level operation goes through socket_t in transport.cpp.
 #ifdef _WIN32
 #  define WIN32_LEAN_AND_MEAN
 #  ifndef NOMINMAX
 #     define NOMINMAX
 #  endif
 #  include <windows.h>
-#  include <winsock2.h>
 #  include <ws2tcpip.h>
 #else
 #  include <arpa/inet.h>
-#  include <sys/socket.h>
-#  include <sys/types.h>
-#  include <netinet/in.h>
-#  include <netinet/tcp.h>
-#  include <netdb.h>
 #  include <unistd.h>
 #endif
 #include <cstring>
@@ -44,52 +45,21 @@ static const char * RPC_DEBUG = std::getenv("GGML_RPC_DEBUG");
 
 namespace fs = std::filesystem;
 
-static constexpr size_t MAX_CHUNK_SIZE = 1024ull * 1024ull * 1024ull; // 1 GiB
-
-#ifdef _WIN32
-typedef SOCKET sockfd_t;
-using ssize_t = __int64;
-#ifdef ACI_RPC_RING // ring platform helpers
+// socket_t and MAX_CHUNK_SIZE moved to ggml-rpc/transport.{h,cpp} by upstream
+// PR #21998 (rpc: refactor the RPC transport). The ring-mode reconnect retry
+// loop needs a portable usleep; everything else goes through socket_t methods.
+#ifdef ACI_RPC_RING
 static void ggml_rpc_usleep(unsigned int usec) {
+#ifdef _WIN32
     Sleep(usec / 1000);  // Windows Sleep takes milliseconds
-}
-static void close_socket(sockfd_t fd) {
-    closesocket(fd);
-}
-#endif // ACI_RPC_RING
 #else
-typedef int sockfd_t;
-#ifdef ACI_RPC_RING // ring platform helpers
-static void ggml_rpc_usleep(unsigned int usec) {
     usleep(usec);
-}
-static void close_socket(sockfd_t fd) {
-    close(fd);
+#endif
 }
 #endif // ACI_RPC_RING
-#endif
-
-// Portable MSG_NOSIGNAL - prevents SIGPIPE when writing to closed sockets
-#ifndef MSG_NOSIGNAL
-#  define MSG_NOSIGNAL 0
-#endif
-
-// cross-platform socket
-struct socket_t {
-    sockfd_t fd;
-    socket_t(sockfd_t fd) : fd(fd) {}
-    ~socket_t() {
-        LOG_DBG("[%s] closing socket %d\n", __func__, this->fd);
-#ifdef _WIN32
-        closesocket(this->fd);
-#else
-        close(this->fd);
-#endif
-    }
-};
 
 #ifdef ACI_RPC_RING // ring global state
-// Global ring state for client-side coordination
+// Global ring state for client-side coordination.
 // Master participates in ring as rank 0:
 //   Master(0) → W1(1) → W2(2) → ... → WN(N) → Master(0)
 static struct {
@@ -101,13 +71,14 @@ static struct {
     std::atomic<uint32_t> sequence_counter{0};
 
     // Master's ring sockets (master is rank 0)
-    sockfd_t ring_listen_fd = -1;              // Listen for connection from last worker
-    std::shared_ptr<socket_t> ring_send_sock;  // Send to first worker (W1)
-    std::shared_ptr<socket_t> ring_recv_sock;  // Receive from last worker (WN)
+    socket_ptr ring_listener;                  // Listens for connection from last worker
+    socket_ptr ring_send_sock;                 // Send to first worker (W1)
+    socket_ptr ring_recv_sock;                 // Receive from last worker (WN)
     int ring_listen_port = 0;                  // Port master listens on (base + 1000 + 0)
     std::atomic<bool> ring_connections_ready{false};  // Whether ring connections are established
 } g_ring_state;
 #endif // ACI_RPC_RING
+
 
 // macro for nicer error messages on server crash
 #define RPC_STATUS_ASSERT(x) if (!(x)) GGML_ABORT("Remote RPC server crashed or returned malformed response")
@@ -212,10 +183,16 @@ static int get_ring_connect_delay_ms() {
 }
 #endif // ACI_RPC_RING
 
+struct rpc_msg_hello_req {
+    uint8_t conn_caps[RPC_CONN_CAPS_SIZE];
+};
+
 struct rpc_msg_hello_rsp {
     uint8_t major;
     uint8_t minor;
     uint8_t patch;
+    uint8_t padding;
+    uint8_t conn_caps[RPC_CONN_CAPS_SIZE];
 };
 
 struct rpc_msg_device_count_rsp {
@@ -385,210 +362,22 @@ static uint64_t fnv_hash(const uint8_t * data, size_t len) {
     return hash;
 }
 
-static std::shared_ptr<socket_t> make_socket(sockfd_t fd) {
-#ifdef _WIN32
-    if (fd == INVALID_SOCKET) {
-        return nullptr;
-    }
-#else
-    if (fd < 0) {
-        return nullptr;
-    }
-#endif
-    return std::make_shared<socket_t>(fd);
-}
+// socket_t and the connect/create_server/accept helpers were moved to
+// transport.{h,cpp} by upstream PR #21998. ACI_RPC_RING and chunked
+// tensor-transfer paths use the transport-agnostic methods on socket_t
+// (send_data, recv_data, accept_with_timeout, set_recv_timeout, is_alive,
+// peek, log_endpoints, get_local_ipv4_str) instead of poking raw fds.
 
-static bool set_no_delay(sockfd_t sockfd) {
-    int flag = 1;
-    // set TCP_NODELAY to disable Nagle's algorithm
-    int ret = setsockopt(sockfd, IPPROTO_TCP, TCP_NODELAY, (char *)&flag, sizeof(int));
-    return ret == 0;
-}
-
-#ifdef ACI_RPC_RING // ring debugging helper
-static void print_socket_info(sockfd_t sockfd, const char* label) {
-    struct sockaddr_in local_addr, peer_addr;
-    socklen_t addr_len = sizeof(local_addr);
-
-    char local_ip[INET_ADDRSTRLEN] = "unknown";
-    char peer_ip[INET_ADDRSTRLEN] = "unknown";
-    int local_port = 0, peer_port = 0;
-
-    if (getsockname(sockfd, (struct sockaddr*)&local_addr, &addr_len) == 0) {
-        inet_ntop(AF_INET, &local_addr.sin_addr, local_ip, sizeof(local_ip));
-        local_port = ntohs(local_addr.sin_port);
-    }
-
-    addr_len = sizeof(peer_addr);
-    if (getpeername(sockfd, (struct sockaddr*)&peer_addr, &addr_len) == 0) {
-        inet_ntop(AF_INET, &peer_addr.sin_addr, peer_ip, sizeof(peer_ip));
-        peer_port = ntohs(peer_addr.sin_port);
-    }
-
-    LOG_DBG("[Socket] %s (fd=%d): local=%s:%d, peer=%s:%d\n",
-           label, sockfd, local_ip, local_port, peer_ip, peer_port);
-}
-#endif // ACI_RPC_RING
-
-static bool set_reuse_addr(sockfd_t sockfd) {
-    int flag = 1;
-    int ret = setsockopt(sockfd, SOL_SOCKET, SO_REUSEADDR, (char *)&flag, sizeof(int));
-    return ret == 0;
-}
-
-#ifdef ACI_RPC_RING // ring recv timeout helper
-static bool set_recv_timeout(sockfd_t sockfd, int timeout_sec) {
-#ifdef _WIN32
-    DWORD timeout_ms = timeout_sec * 1000;
-    int ret = setsockopt(sockfd, SOL_SOCKET, SO_RCVTIMEO, (const char*)&timeout_ms, sizeof(timeout_ms));
-#else
-    struct timeval tv;
-    tv.tv_sec = timeout_sec;
-    tv.tv_usec = 0;
-    int ret = setsockopt(sockfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-#endif
-    return ret == 0;
-}
-#endif // ACI_RPC_RING
-
-static std::shared_ptr<socket_t> socket_connect(const char * host, int port) {
-    struct sockaddr_in addr;
-    auto sockfd = socket(AF_INET, SOCK_STREAM, 0);
-    auto sock_ptr = make_socket(sockfd);
-    if (sock_ptr == nullptr) {
-        return nullptr;
-    }
-    if (!set_no_delay(sockfd)) {
-        GGML_LOG_ERROR("Failed to set TCP_NODELAY\n");
-        return nullptr;
-    }
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(port);
-    struct hostent * server = gethostbyname(host);
-    if (server == NULL) {
-        GGML_LOG_ERROR("Cannot resolve host '%s'\n", host);
-        return nullptr;
-    }
-    memcpy(&addr.sin_addr.s_addr, server->h_addr, server->h_length);
-    if (connect(sock_ptr->fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-        return nullptr;
-    }
-    return sock_ptr;
-}
-
-static std::shared_ptr<socket_t> socket_accept(sockfd_t srv_sockfd
-#ifdef ACI_RPC_RING
-    , int timeout_sec = -1
-#endif // ACI_RPC_RING
-) {
-#ifdef ACI_RPC_RING // ring accept timeout
-    if (timeout_sec >= 0) {
-        fd_set read_fds;
-        FD_ZERO(&read_fds);
-        FD_SET(srv_sockfd, &read_fds);
-        struct timeval tv;
-        tv.tv_sec = timeout_sec;
-        tv.tv_usec = 0;
-        int ret = select((int)srv_sockfd + 1, &read_fds, NULL, NULL, &tv);
-        if (ret <= 0) {
-            if (ret == 0) {
-                GGML_LOG_ERROR("socket_accept: timeout after %d seconds\n", timeout_sec);
-            } else {
-                GGML_LOG_ERROR("socket_accept: select failed\n");
-            }
-            return nullptr;
-        }
-    }
-#endif // ACI_RPC_RING
-    auto client_socket_fd = accept(srv_sockfd, NULL, NULL);
-    auto client_socket = make_socket(client_socket_fd);
-    if (client_socket == nullptr) {
-        return nullptr;
-    }
-    if (!set_no_delay(client_socket_fd)) {
-        GGML_LOG_ERROR("Failed to set TCP_NODELAY\n");
-        return nullptr;
-    }
-    return client_socket;
-}
-
-static std::shared_ptr<socket_t> create_server_socket(const char * host, int port) {
-    auto sockfd = socket(AF_INET, SOCK_STREAM, 0);
-    auto sock = make_socket(sockfd);
-    if (sock == nullptr) {
-        return nullptr;
-    }
-    if (!set_reuse_addr(sockfd)) {
-        GGML_LOG_ERROR("Failed to set SO_REUSEADDR\n");
-        return nullptr;
-    }
-    if (inet_addr(host) == INADDR_NONE) {
-        GGML_LOG_ERROR("Invalid host address: %s\n", host);
-        return nullptr;
-    }
-    struct sockaddr_in serv_addr;
-    serv_addr.sin_family = AF_INET;
-    serv_addr.sin_addr.s_addr = inet_addr(host);
-    serv_addr.sin_port = htons(port);
-
-    if (bind(sockfd, (struct sockaddr *) &serv_addr, sizeof(serv_addr)) < 0) {
-        return nullptr;
-    }
-    if (listen(sockfd, 1) < 0) {
-        return nullptr;
-    }
-    return sock;
-}
-
-static bool send_data(sockfd_t sockfd, const void * data, size_t size) {
-    size_t bytes_sent = 0;
-    while (bytes_sent < size) {
-        size_t size_to_send = std::min(size - bytes_sent, MAX_CHUNK_SIZE);
-        ssize_t n = send(sockfd, (const char *)data + bytes_sent, size_to_send, MSG_NOSIGNAL);
-        if (n < 0) {
-            GGML_LOG_ERROR("send failed (bytes_sent=%zu, size_to_send=%zu)\n",
-                           bytes_sent, size_to_send);
-            return false;
-        }
-        bytes_sent += (size_t)n;
-    }
-    return true;
-}
-
-static bool recv_data(sockfd_t sockfd, void * data, size_t size) {
-    size_t bytes_recv = 0;
-    while (bytes_recv < size) {
-        size_t size_to_recv = std::min(size - bytes_recv, MAX_CHUNK_SIZE);
-        ssize_t n = recv(sockfd, (char *)data + bytes_recv, size_to_recv, 0);
-        if (n < 0) {
-            GGML_LOG_ERROR("recv failed (fd=%d, bytes_recv=%zu, size_to_recv=%zu, errno=%d)\n",
-                           sockfd, bytes_recv, size_to_recv, errno);
-            return false;
-        }
-        if (n == 0) {
-            if (bytes_recv == 0) {
-                GGML_LOG_WARN("recv returned 0 (fd=%d, peer closed at message boundary)\n", sockfd);
-            } else {
-                GGML_LOG_ERROR("recv returned 0 (fd=%d, peer closed mid-transfer, bytes_recv=%zu/%zu)\n",
-                               sockfd, bytes_recv, size);
-            }
-            return false;
-        }
-        bytes_recv += (size_t)n;
-    }
-    return true;
-}
-
-static bool send_msg(sockfd_t sockfd, const void * msg, size_t msg_size) {
-    if (!send_data(sockfd, &msg_size, sizeof(msg_size))) {
+static bool send_msg(socket_ptr sock, const void * msg, size_t msg_size) {
+    if (!sock->send_data(&msg_size, sizeof(msg_size))) {
         return false;
     }
-    return send_data(sockfd, msg, msg_size);
+    return sock->send_data(msg, msg_size);
 }
 
-static bool recv_msg(sockfd_t sockfd, void * msg, size_t msg_size) {
+static bool recv_msg(socket_ptr sock, void * msg, size_t msg_size) {
     uint64_t size;
-    if (!recv_data(sockfd, &size, sizeof(size))) {
+    if (!sock->recv_data(&size, sizeof(size))) {
         GGML_LOG_ERROR("recv_msg: failed to recv size\n");
         return false;
     }
@@ -596,12 +385,12 @@ static bool recv_msg(sockfd_t sockfd, void * msg, size_t msg_size) {
         GGML_LOG_ERROR("recv_msg: size mismatch: got %" PRIu64 ", expected %zu\n", size, msg_size);
         return false;
     }
-    return recv_data(sockfd, msg, msg_size);
+    return sock->recv_data(msg, msg_size);
 }
 
-static bool recv_msg(sockfd_t sockfd, std::vector<uint8_t> & input) {
+static bool recv_msg(socket_ptr sock, std::vector<uint8_t> & input) {
     uint64_t size;
-    if (!recv_data(sockfd, &size, sizeof(size))) {
+    if (!sock->recv_data(&size, sizeof(size))) {
         return false;
     }
     try {
@@ -610,7 +399,7 @@ static bool recv_msg(sockfd_t sockfd, std::vector<uint8_t> & input) {
         GGML_LOG_ERROR("Failed to allocate input buffer of size %" PRIu64 "\n", size);
         return false;
     }
-    return recv_data(sockfd, input.data(), size);
+    return sock->recv_data(input.data(), size);
 }
 
 static bool parse_endpoint(const std::string & endpoint, std::string & host, int & port) {
@@ -619,21 +408,25 @@ static bool parse_endpoint(const std::string & endpoint, std::string & host, int
         return false;
     }
     host = endpoint.substr(0, pos);
-    port = std::stoi(endpoint.substr(pos + 1));
+    try {
+        port = std::stoi(endpoint.substr(pos + 1));
+    } catch (...) {
+        return false;
+    }
     return true;
 }
 
 // RPC request : | rpc_cmd (1 byte) | request_size (8 bytes) | request_data (request_size bytes) |
 // No response
-static bool send_rpc_cmd(const std::shared_ptr<socket_t> & sock, enum rpc_cmd cmd, const void * input, size_t input_size) {
+static bool send_rpc_cmd(socket_ptr sock, enum rpc_cmd cmd, const void * input, size_t input_size) {
     uint8_t cmd_byte = cmd;
-    if (!send_data(sock->fd, &cmd_byte, sizeof(cmd_byte))) {
+    if (!sock->send_data(&cmd_byte, sizeof(cmd_byte))) {
         return false;
     }
-    if (!send_data(sock->fd, &input_size, sizeof(input_size))) {
+    if (!sock->send_data(&input_size, sizeof(input_size))) {
         return false;
     }
-    if (!send_data(sock->fd, input, input_size)) {
+    if (!sock->send_data(input, input_size)) {
         return false;
     }
     return true;
@@ -641,20 +434,18 @@ static bool send_rpc_cmd(const std::shared_ptr<socket_t> & sock, enum rpc_cmd cm
 
 // RPC request : | rpc_cmd (1 byte) | request_size (8 bytes) | request_data (request_size bytes) |
 // RPC response: | response_size (8 bytes) | response_data (response_size bytes) |
-static bool send_rpc_cmd(const std::shared_ptr<socket_t> & sock, enum rpc_cmd cmd, const void * input, size_t input_size, void * output, size_t output_size) {
+static bool send_rpc_cmd(socket_ptr sock, enum rpc_cmd cmd, const void * input, size_t input_size, void * output, size_t output_size) {
     if (!send_rpc_cmd(sock, cmd, input, input_size)) {
         return false;
     }
-    // TODO: currently the output_size is always known, do we need support for commands with variable output size?
-    // even if we do, we can skip sending output_size from the server for commands with known output size
     uint64_t out_size;
-    if (!recv_data(sock->fd, &out_size, sizeof(out_size))) {
+    if (!sock->recv_data(&out_size, sizeof(out_size))) {
         return false;
     }
     if (out_size != output_size) {
         return false;
     }
-    if (!recv_data(sock->fd, output, output_size)) {
+    if (!sock->recv_data(output, output_size)) {
         return false;
     }
     return true;
@@ -663,13 +454,13 @@ static bool send_rpc_cmd(const std::shared_ptr<socket_t> & sock, enum rpc_cmd cm
 #ifdef ACI_RPC_RING // ring RPC command variants
 static bool send_ring_cmd(const std::shared_ptr<socket_t> & sock, enum rpc_ring_cmd cmd, const void * input, size_t input_size) {
     uint8_t cmd_byte = cmd;
-    if (!send_data(sock->fd, &cmd_byte, sizeof(cmd_byte))) {
+    if (!sock->send_data(&cmd_byte, sizeof(cmd_byte))) {
         return false;
     }
-    if (!send_data(sock->fd, &input_size, sizeof(input_size))) {
+    if (!sock->send_data(&input_size, sizeof(input_size))) {
         return false;
     }
-    if (!send_data(sock->fd, input, input_size)) {
+    if (!sock->send_data(input, input_size)) {
         return false;
     }
     return true;
@@ -680,13 +471,13 @@ static bool send_ring_cmd(const std::shared_ptr<socket_t> & sock, enum rpc_ring_
         return false;
     }
     uint64_t out_size;
-    if (!recv_data(sock->fd, &out_size, sizeof(out_size))) {
+    if (!sock->recv_data(&out_size, sizeof(out_size))) {
         return false;
     }
     if (out_size != output_size) {
         return false;
     }
-    if (!recv_data(sock->fd, output, output_size)) {
+    if (!sock->recv_data(output, output_size)) {
         return false;
     }
     return true;
@@ -695,58 +486,25 @@ static bool send_ring_cmd(const std::shared_ptr<socket_t> & sock, enum rpc_ring_
 
 // RPC client-side implementation
 
-#ifdef ACI_RPC_RING // socket liveness check for ring reconnection
-// Check if socket is still connected (not closed by peer)
-// Uses select with zero timeout to check for errors without blocking
-static bool socket_is_alive(sockfd_t sockfd) {
-    fd_set read_fds, error_fds;
-    FD_ZERO(&read_fds);
-    FD_ZERO(&error_fds);
-    FD_SET(sockfd, &read_fds);
-    FD_SET(sockfd, &error_fds);
-    struct timeval tv = {0, 0};  // zero timeout = non-blocking check
-    int ret = select((int)sockfd + 1, &read_fds, NULL, &error_fds, &tv);
-    if (ret < 0) {
-        return false;  // select error
-    }
-    if (FD_ISSET(sockfd, &error_fds)) {
-        return false;  // socket has error
-    }
-    if (FD_ISSET(sockfd, &read_fds)) {
-        // Socket is readable - check if it's a close notification (recv returns 0)
-        char buf;
-        ssize_t n = recv(sockfd, &buf, 1, MSG_PEEK);
-        if (n == 0) {
-            return false;  // peer closed connection
-        }
-        if (n < 0) {
-#ifdef _WIN32
-            int err = WSAGetLastError();
-            if (err != WSAEWOULDBLOCK) {
-                return false;
-            }
-#else
-            if (errno != EAGAIN && errno != EWOULDBLOCK) {
-                return false;
-            }
-#endif
-        }
-    }
-    return true;
-}
-#endif // ACI_RPC_RING
+// Performs HELLO handshake with transport auto-negotiation.
+// Advertises local capabilities via conn_caps; if the server responds with
+// matching capabilities, the socket is upgraded transparently (e.g. to RDMA).
+static bool negotiate_hello(const std::shared_ptr<socket_t> & sock) {
+    rpc_msg_hello_req request = {};
+    rpc_msg_hello_rsp response = {};
 
-static bool check_server_version(const std::shared_ptr<socket_t> & sock) {
-    rpc_msg_hello_rsp response;
-    bool status = send_rpc_cmd(sock, RPC_CMD_HELLO, nullptr, 0, &response, sizeof(response));
+    sock->get_caps(request.conn_caps);
+
+    bool status = send_rpc_cmd(sock, RPC_CMD_HELLO, &request, sizeof(request), &response, sizeof(response));
     RPC_STATUS_ASSERT(status);
+
     if (response.major != RPC_PROTO_MAJOR_VERSION || response.minor > RPC_PROTO_MINOR_VERSION) {
-        GGML_LOG_ERROR("RPC server version mismatch: %d.%d.%d\n", response.major, response.minor, response.patch);
+        GGML_LOG_ERROR("RPC server version mismatch: %d.%d.%d\n",
+                       response.major, response.minor, response.patch);
         return false;
     }
-    if (response.minor != RPC_PROTO_MINOR_VERSION || response.patch != RPC_PROTO_PATCH_VERSION) {
-        GGML_LOG_INFO("WARNING: RPC server version mismatch: %d.%d.%d\n", response.major, response.minor, response.patch);
-    }
+
+    sock->update_caps(response.conn_caps);
     return true;
 }
 
@@ -754,14 +512,13 @@ static std::shared_ptr<socket_t> get_socket(const std::string & endpoint) {
     static std::mutex mutex;
     std::lock_guard<std::mutex> lock(mutex);
     static std::unordered_map<std::string, std::weak_ptr<socket_t>> sockets;
-    static bool initialized = false;
 
     auto it = sockets.find(endpoint);
     if (it != sockets.end()) {
         if (auto sock = it->second.lock()) {
 #ifdef ACI_RPC_RING // ring socket liveness check + reconnection
             // Verify socket is still alive (not closed by server)
-            if (socket_is_alive(sock->fd)) {
+            if (sock->is_alive()) {
                 return sock;
             }
             // Socket was closed, remove from cache and reconnect
@@ -778,26 +535,18 @@ static std::shared_ptr<socket_t> get_socket(const std::string & endpoint) {
         GGML_LOG_ERROR("Failed to parse endpoint: %s\n", endpoint.c_str());
         return nullptr;
     }
-#ifdef _WIN32
-    if (!initialized) {
-        WSADATA wsaData;
-        int res = WSAStartup(MAKEWORD(2, 2), &wsaData);
-        if (res != 0) {
-            return nullptr;
-        }
-        initialized = true;
+
+    if (!rpc_transport_init()) {
+        return nullptr;
     }
-#else
-    GGML_UNUSED(initialized);
-#endif
-    auto sock = socket_connect(host.c_str(), port);
+    auto sock = socket_t::connect(host.c_str(), port);
     if (sock == nullptr) {
         return nullptr;
     }
-    if (!check_server_version(sock)) {
+    if (!negotiate_hello(sock)) {
         return nullptr;
     }
-    LOG_DBG("[%s] connected to %s, sockfd=%d\n", __func__, endpoint.c_str(), sock->fd);
+    LOG_DBG("[%s] connected to %s\n", __func__, endpoint.c_str());
     sockets[endpoint] = sock;
     return sock;
 }
@@ -927,20 +676,20 @@ static void ggml_backend_rpc_buffer_set_tensor(ggml_backend_buffer_t buffer, ggm
         
         // Send RPC command header
         uint8_t cmd = RPC_CMD_SET_TENSOR;
-        bool status = send_data(ctx->sock->fd, &cmd, sizeof(cmd));
+        bool status = ctx->sock->send_data(&cmd, sizeof(cmd));
         RPC_STATUS_ASSERT(status);
         
         // Send total message size
         uint64_t msg_size = total_size;
-        status = send_data(ctx->sock->fd, &msg_size, sizeof(msg_size));
+        status = ctx->sock->send_data(&msg_size, sizeof(msg_size));
         RPC_STATUS_ASSERT(status);
         
         // Send tensor header
-        status = send_data(ctx->sock->fd, &rpc_tensor, sizeof(rpc_tensor));
+        status = ctx->sock->send_data(&rpc_tensor, sizeof(rpc_tensor));
         RPC_STATUS_ASSERT(status);
         
         // Send offset
-        status = send_data(ctx->sock->fd, &offset, sizeof(offset));
+        status = ctx->sock->send_data(&offset, sizeof(offset));
         RPC_STATUS_ASSERT(status);
         
         // Send data in chunks directly from source buffer
@@ -950,7 +699,7 @@ static void ggml_backend_rpc_buffer_set_tensor(ggml_backend_buffer_t buffer, ggm
         while (bytes_sent < size) {
             size_t current_chunk = std::min(chunk_size, size - bytes_sent);
 
-            status = send_data(ctx->sock->fd, src + bytes_sent, current_chunk);
+            status = ctx->sock->send_data(src + bytes_sent, current_chunk);
             RPC_STATUS_ASSERT(status);
 
             bytes_sent += current_chunk;
@@ -1280,10 +1029,9 @@ static enum ggml_status ggml_backend_rpc_graph_compute(ggml_backend_t backend, g
             LOG_DBG("[RPC Ring] Step 2: ggml_backend_tensor_get completed\n");
 
             // Send via ring using the forward protocol
-            LOG_DBG("[RPC Ring] Step 2: Sending ring forward command to W1 (fd=%d)\n",
-                          g_ring_state.ring_send_sock->fd);
+            LOG_DBG("[RPC Ring] Step 2: Sending ring forward command to W1\n");
             uint8_t cmd = RPC_CMD_RING_FORWARD;
-            if (!send_data(g_ring_state.ring_send_sock->fd, &cmd, 1)) {
+            if (!g_ring_state.ring_send_sock->send_data(&cmd, 1)) {
                 GGML_LOG_ERROR("[RPC Ring] Failed to send ring forward command\n");
                 return GGML_STATUS_FAILED;
             }
@@ -1302,13 +1050,13 @@ static enum ggml_status ggml_backend_rpc_graph_compute(ggml_backend_t backend, g
             LOG_DBG("[RPC Ring] Step 2: Sending header (ne=[%lld,%lld,%lld,%lld], size=%zu)\n",
                           (long long)header.ne[0], (long long)header.ne[1],
                           (long long)header.ne[2], (long long)header.ne[3], tensor_size);
-            if (!send_data(g_ring_state.ring_send_sock->fd, &header, sizeof(header))) {
+            if (!g_ring_state.ring_send_sock->send_data(&header, sizeof(header))) {
                 GGML_LOG_ERROR("[RPC Ring] Failed to send ring forward header\n");
                 return GGML_STATUS_FAILED;
             }
 
             LOG_DBG("[RPC Ring] Step 2: Sending tensor data (%zu bytes)\n", tensor_size);
-            if (!send_data(g_ring_state.ring_send_sock->fd, tensor_data.data(), tensor_size)) {
+            if (!g_ring_state.ring_send_sock->send_data(tensor_data.data(), tensor_size)) {
                 GGML_LOG_ERROR("[RPC Ring] Failed to send ring forward data\n");
                 return GGML_STATUS_FAILED;
             }
@@ -1320,7 +1068,7 @@ static enum ggml_status ggml_backend_rpc_graph_compute(ggml_backend_t backend, g
             GGML_LOG_WARN("[RPC Ring] Step 2: No LOCAL input tensor found (all on RPC), sending empty activation\n");
 
             uint8_t cmd = RPC_CMD_RING_FORWARD;
-            if (!send_data(g_ring_state.ring_send_sock->fd, &cmd, 1)) {
+            if (!g_ring_state.ring_send_sock->send_data(&cmd, 1)) {
                 GGML_LOG_ERROR("[RPC Ring] Failed to send empty ring forward command\n");
                 return GGML_STATUS_FAILED;
             }
@@ -1331,7 +1079,7 @@ static enum ggml_status ggml_backend_rpc_graph_compute(ggml_backend_t backend, g
             header.flags = 0;  // flags=0 means no real activation data
             header.tensor_size = 0;
 
-            if (!send_data(g_ring_state.ring_send_sock->fd, &header, sizeof(header))) {
+            if (!g_ring_state.ring_send_sock->send_data(&header, sizeof(header))) {
                 GGML_LOG_ERROR("[RPC Ring] Failed to send empty ring forward header\n");
                 return GGML_STATUS_FAILED;
             }
@@ -1340,12 +1088,11 @@ static enum ggml_status ggml_backend_rpc_graph_compute(ggml_backend_t backend, g
         }
 
         // Step 3: Receive final output from WN via ring socket
-        LOG_DBG("[RPC Ring] Step 3: Waiting for output from WN (fd=%d)...\n",
-                      g_ring_state.ring_recv_sock->fd);
-        print_socket_info(g_ring_state.ring_recv_sock->fd, "Master ring_recv before recv");
+        LOG_DBG("[RPC Ring] Step 3: Waiting for output from WN...\n");
+        g_ring_state.ring_recv_sock->log_endpoints("Master ring_recv before recv");
 
         uint8_t recv_cmd;
-        if (!recv_data(g_ring_state.ring_recv_sock->fd, &recv_cmd, 1)) {
+        if (!g_ring_state.ring_recv_sock->recv_data(&recv_cmd, 1)) {
             GGML_LOG_ERROR("[RPC Ring] Failed to receive ring result command\n");
             return GGML_STATUS_FAILED;
         }
@@ -1358,7 +1105,7 @@ static enum ggml_status ggml_backend_rpc_graph_compute(ggml_backend_t backend, g
 
         LOG_DBG("[RPC Ring] Step 3: Receiving header...\n");
         rpc_msg_ring_forward_header recv_header;
-        if (!recv_data(g_ring_state.ring_recv_sock->fd, &recv_header, sizeof(recv_header))) {
+        if (!g_ring_state.ring_recv_sock->recv_data(&recv_header, sizeof(recv_header))) {
             GGML_LOG_ERROR("[RPC Ring] Failed to receive ring result header\n");
             return GGML_STATUS_FAILED;
         }
@@ -1367,7 +1114,7 @@ static enum ggml_status ggml_backend_rpc_graph_compute(ggml_backend_t backend, g
 
         std::vector<uint8_t> result_data(recv_header.tensor_size);
         LOG_DBG("[RPC Ring] Step 3: Receiving %zu bytes of tensor data...\n", (size_t)recv_header.tensor_size);
-        if (!recv_data(g_ring_state.ring_recv_sock->fd, result_data.data(), recv_header.tensor_size)) {
+        if (!g_ring_state.ring_recv_sock->recv_data(result_data.data(), recv_header.tensor_size)) {
             GGML_LOG_ERROR("[RPC Ring] Failed to receive ring result data\n");
             return GGML_STATUS_FAILED;
         }
@@ -1381,7 +1128,7 @@ static enum ggml_status ggml_backend_rpc_graph_compute(ggml_backend_t backend, g
             auto sock = get_socket(g_ring_state.endpoints[i]);
             uint8_t ack = 0;
             // Use recv_msg to match worker's send_msg (which includes size prefix)
-            if (!recv_msg(sock->fd, &ack, sizeof(ack))) {
+            if (!recv_msg(sock, &ack, sizeof(ack))) {
                 GGML_LOG_ERROR("[RPC Ring] Failed to receive ack from worker %zu\n", i);
                 return GGML_STATUS_FAILED;
             }
@@ -1592,60 +1339,33 @@ bool ggml_backend_rpc_init_ring(const char * endpoints, uint32_t n_layers) {
     }
     g_ring_state.ring_listen_port = base_port + 1000;  // Master is rank 0, so port = base + 1000 + 0
 
-    // Create master's ring listen socket
-    auto listen_fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (listen_fd < 0) {
-        GGML_LOG_ERROR("[RPC Ring] Failed to create master ring listen socket\n");
+    // Create master's ring listen socket via the transport layer.
+    g_ring_state.ring_listener = socket_t::create_server("0.0.0.0", g_ring_state.ring_listen_port);
+    if (g_ring_state.ring_listener == nullptr) {
+        GGML_LOG_ERROR("[RPC Ring] Failed to create master ring listen socket on port %d\n",
+                       g_ring_state.ring_listen_port);
         return false;
     }
-
-    if (!set_reuse_addr(listen_fd)) {
-        GGML_LOG_ERROR("[RPC Ring] Failed to set SO_REUSEADDR on master ring socket\n");
-        close_socket(listen_fd);
-        return false;
-    }
-
-    struct sockaddr_in listen_addr;
-    listen_addr.sin_family = AF_INET;
-    listen_addr.sin_addr.s_addr = INADDR_ANY;
-    listen_addr.sin_port = htons(g_ring_state.ring_listen_port);
-
-    if (bind(listen_fd, (struct sockaddr *)&listen_addr, sizeof(listen_addr)) < 0) {
-        GGML_LOG_ERROR("[RPC Ring] Failed to bind master ring socket on port %d: %s\n",
-                      g_ring_state.ring_listen_port, strerror(errno));
-        close_socket(listen_fd);
-        return false;
-    }
-
-    if (listen(listen_fd, 1) < 0) {
-        GGML_LOG_ERROR("[RPC Ring] Failed to listen on master ring socket\n");
-        close_socket(listen_fd);
-        return false;
-    }
-
-    g_ring_state.ring_listen_fd = listen_fd;
     GGML_LOG_INFO("[RPC Ring] Master listening for ring connections on port %d\n",
                   g_ring_state.ring_listen_port);
 
     // === PHASE 2: Get master's IP address for workers to connect back ===
-    // Connect to first worker and use getsockname to find our local IP
+    // Connect to first worker and ask the transport which local interface
+    // it dialed out on; that's the address workers can reach us on.
     auto first_sock = get_socket(endpoint_list[0]);
     if (first_sock == nullptr) {
         GGML_LOG_ERROR("[RPC Ring] Failed to connect to first endpoint: %s\n", endpoint_list[0].c_str());
-        close_socket(listen_fd);
-        return false;
-    }
-
-    struct sockaddr_in local_addr;
-    socklen_t addr_len = sizeof(local_addr);
-    if (getsockname(first_sock->fd, (struct sockaddr *)&local_addr, &addr_len) < 0) {
-        GGML_LOG_ERROR("[RPC Ring] Failed to get local address\n");
-        close_socket(listen_fd);
+        g_ring_state.ring_listener.reset();
         return false;
     }
 
     char master_ip[INET_ADDRSTRLEN];
-    inet_ntop(AF_INET, &local_addr.sin_addr, master_ip, sizeof(master_ip));
+    if (!first_sock->get_local_ipv4_str(master_ip, sizeof(master_ip))) {
+        GGML_LOG_ERROR("[RPC Ring] Failed to get local address\n");
+        g_ring_state.ring_listener.reset();
+        return false;
+    }
+
     char master_ring_endpoint[256];  // Match rpc_ring_config peer buffer size
     snprintf(master_ring_endpoint, sizeof(master_ring_endpoint), "%s:%d", master_ip, g_ring_state.ring_listen_port);
 
@@ -1661,7 +1381,7 @@ bool ggml_backend_rpc_init_ring(const char * endpoints, uint32_t n_layers) {
         GGML_LOG_INFO("[RPC Ring] PHASE 3: got socket for worker %zu: %p\n", i, (void*)sock.get());
         if (sock == nullptr) {
             GGML_LOG_ERROR("[RPC Ring] Failed to connect to endpoint: %s\n", endpoint_list[i].c_str());
-            close_socket(listen_fd);
+            g_ring_state.ring_listener.reset();
             return false;
         }
 
@@ -1710,7 +1430,7 @@ bool ggml_backend_rpc_init_ring(const char * endpoints, uint32_t n_layers) {
         if (!status || ack != 1) {
             GGML_LOG_ERROR("[RPC Ring] Failed to initialize ring on endpoint: %s (status=%d, ack=%d)\n",
                           endpoint_list[i].c_str(), status, ack);
-            close_socket(listen_fd);
+            g_ring_state.ring_listener.reset();
             return false;
         }
 
@@ -1735,7 +1455,7 @@ bool ggml_backend_rpc_init_ring(const char * endpoints, uint32_t n_layers) {
     const int retry_delay_ms = get_ring_connect_delay_ms();
 
     for (int retry = 0; retry < max_retries; retry++) {
-        g_ring_state.ring_send_sock = socket_connect(first_host.c_str(), w1_ring_port);
+        g_ring_state.ring_send_sock = socket_t::connect(first_host.c_str(), w1_ring_port);
         if (g_ring_state.ring_send_sock != nullptr) {
             GGML_LOG_INFO("[RPC Ring] Master connected to W1 after %d retries\n", retry);
             break;
@@ -1748,7 +1468,7 @@ bool ggml_backend_rpc_init_ring(const char * endpoints, uint32_t n_layers) {
 
     if (g_ring_state.ring_send_sock == nullptr) {
         GGML_LOG_ERROR("[RPC Ring] Master failed to connect to W1 after %d retries\n", max_retries);
-        close_socket(listen_fd);
+        g_ring_state.ring_listener.reset();
         return false;
     }
 
@@ -1758,7 +1478,7 @@ bool ggml_backend_rpc_init_ring(const char * endpoints, uint32_t n_layers) {
         auto sock = get_socket(endpoint_list[i]);
         if (sock == nullptr) {
             GGML_LOG_ERROR("[RPC Ring] Failed to connect to endpoint for RING_SYNC: %s\n", endpoint_list[i].c_str());
-            close_socket(listen_fd);
+            g_ring_state.ring_listener.reset();
             return false;
         }
 
@@ -1769,7 +1489,7 @@ bool ggml_backend_rpc_init_ring(const char * endpoints, uint32_t n_layers) {
         if (!status || rsp.ready != 1) {
             GGML_LOG_ERROR("[RPC Ring] Failed to establish ring connections on worker %zu (status=%d, ready=%d)\n",
                           i, status, rsp.ready);
-            close_socket(listen_fd);
+            g_ring_state.ring_listener.reset();
             return false;
         }
         LOG_DBG("[RPC Ring] Worker %zu ring connections established\n", i);
@@ -1777,21 +1497,20 @@ bool ggml_backend_rpc_init_ring(const char * endpoints, uint32_t n_layers) {
 
     // Master accepts connection from last worker (should already be connected from WN's connect-to-next)
     GGML_LOG_INFO("[RPC Ring] Master waiting for last worker to connect...\n");
-    g_ring_state.ring_recv_sock = socket_accept(g_ring_state.ring_listen_fd, 60);
+    g_ring_state.ring_recv_sock = socket_t::accept_with_timeout(g_ring_state.ring_listener, 60);
     if (g_ring_state.ring_recv_sock == nullptr) {
         GGML_LOG_ERROR("[RPC Ring] Master failed to accept connection from last worker (timeout or error)\n");
-        close_socket(listen_fd);
+        g_ring_state.ring_listener.reset();
         return false;
     }
     // Set receive timeout on ring socket to prevent blocking forever if worker dies
-    if (!set_recv_timeout(g_ring_state.ring_recv_sock->fd, 60)) {
+    if (!g_ring_state.ring_recv_sock->set_recv_timeout(60)) {
         GGML_LOG_WARN("[RPC Ring] Failed to set recv timeout on master ring socket\n");
     }
 
-    GGML_LOG_INFO("[RPC Ring] Master ring connections established (send_fd=%d, recv_fd=%d)\n",
-                  g_ring_state.ring_send_sock->fd, g_ring_state.ring_recv_sock->fd);
-    print_socket_info(g_ring_state.ring_send_sock->fd, "Master ring_send (to W1)");
-    print_socket_info(g_ring_state.ring_recv_sock->fd, "Master ring_recv (from WN)");
+    GGML_LOG_INFO("[RPC Ring] Master ring connections established\n");
+    g_ring_state.ring_send_sock->log_endpoints("Master ring_send (to W1)");
+    g_ring_state.ring_recv_sock->log_endpoints("Master ring_recv (from WN)");
     g_ring_state.ring_connections_ready = true;
 
     // Store ring state globally
@@ -1815,14 +1534,14 @@ bool ggml_backend_rpc_is_ring_mode(void) {
 // RPC server-side implementation
 
 // Helper function to consume remaining data from socket to maintain protocol sync
-static void consume_remaining_data(sockfd_t sockfd, size_t size) {
+static void consume_remaining_data(const socket_ptr & sock, size_t size) {
     const size_t buf_size = 1024 * 1024; // 1MB buffer
     std::vector<char> dummy(buf_size);
     size_t remaining = size;
-    
+
     while (remaining > 0) {
         size_t chunk = std::min(remaining, buf_size);
-        if (!recv_data(sockfd, dummy.data(), chunk)) {
+        if (!sock->recv_data(dummy.data(), chunk)) {
             break;
         }
         remaining -= chunk;
@@ -1928,9 +1647,9 @@ private:
     bool ring_listen_initialized = false;       // Whether the ring listen socket is set up
     bool ring_connections_initialized = false;  // Whether inter-worker ring connections are established
     rpc_ring_config ring_config;
-    std::shared_ptr<socket_t> ring_send_socket;   // To next peer
-    std::shared_ptr<socket_t> ring_recv_socket;   // From previous peer
-    sockfd_t ring_recv_listen_fd = -1;            // Listening socket for prev peer
+    socket_ptr ring_send_socket;                 // To next peer
+    socket_ptr ring_recv_socket;                 // From previous peer
+    socket_ptr ring_recv_listener;               // Listens for the prev peer to dial in
 #endif // ACI_RPC_RING
 };
 
@@ -2168,7 +1887,7 @@ bool rpc_server::set_tensor(const std::vector<uint8_t> & input) {
         fs::path cache_file = fs::path(cache_dir) / hash_str;
         std::ofstream ofs(cache_file, std::ios::binary);
         ofs.write((const char *)data, size);
-        GGML_LOG_INFO("[%s] saved to '%s'\n", __func__, cache_file.c_str());
+        GGML_LOG_INFO("[%s] saved to '%s'\n", __func__, cache_file.string().c_str());
     }
     ggml_backend_tensor_set(tensor, data, offset, size);
     return true;
@@ -2867,15 +2586,7 @@ rpc_server::~rpc_server() {
     for (auto buffer : buffers) {
         ggml_backend_buffer_free(buffer);
     }
-#ifdef ACI_RPC_RING // ring listen socket cleanup
-    if (ring_recv_listen_fd >= 0) {
-#ifdef _WIN32
-        closesocket(ring_recv_listen_fd);
-#else
-        close_socket(ring_recv_listen_fd);
-#endif
-    }
-#endif // ACI_RPC_RING
+    // ring_recv_listener (socket_ptr) closes itself via its destructor.
 }
 
 #ifdef ACI_RPC_RING // ring topology server methods + static ring helpers
@@ -2903,53 +2614,14 @@ bool rpc_server::init_ring_listen_socket() {
     // This ensures each node listens on a unique port for ring traffic
     int ring_listen_port = ring_config.base_port + 1000 + ring_config.rank;
 
-    // Create listening socket for incoming ring connection (from previous peer)
-    auto listen_fd = socket(AF_INET, SOCK_STREAM, 0);
-#ifdef _WIN32
-    if (listen_fd == INVALID_SOCKET) {
-#else
-    if (listen_fd < 0) {
-#endif
-        GGML_LOG_ERROR("[Ring] Failed to create ring listen socket\n");
+    // Create the listening socket for the incoming ring connection (from the
+    // previous peer) via the transport layer.
+    ring_recv_listener = socket_t::create_server("0.0.0.0", ring_listen_port);
+    if (ring_recv_listener == nullptr) {
+        GGML_LOG_ERROR("[Ring] Failed to create ring listen socket on port %d\n", ring_listen_port);
         return false;
     }
 
-    if (!set_reuse_addr(listen_fd)) {
-        GGML_LOG_ERROR("[Ring] Failed to set SO_REUSEADDR on ring listen socket\n");
-#ifdef _WIN32
-        closesocket(listen_fd);
-#else
-        close_socket(listen_fd);
-#endif
-        return false;
-    }
-
-    struct sockaddr_in listen_addr;
-    listen_addr.sin_family = AF_INET;
-    listen_addr.sin_addr.s_addr = INADDR_ANY;
-    listen_addr.sin_port = htons(ring_listen_port);
-
-    if (bind(listen_fd, (struct sockaddr *)&listen_addr, sizeof(listen_addr)) < 0) {
-        GGML_LOG_ERROR("[Ring] Failed to bind ring listen socket on port %d\n", ring_listen_port);
-#ifdef _WIN32
-        closesocket(listen_fd);
-#else
-        close_socket(listen_fd);
-#endif
-        return false;
-    }
-
-    if (listen(listen_fd, 1) < 0) {
-        GGML_LOG_ERROR("[Ring] Failed to listen on ring socket\n");
-#ifdef _WIN32
-        closesocket(listen_fd);
-#else
-        close_socket(listen_fd);
-#endif
-        return false;
-    }
-
-    ring_recv_listen_fd = listen_fd;
     ring_listen_initialized = true;
     LOG_DBG("[Ring] Listening for ring connections on port %d (rank %u)\n", ring_listen_port, ring_config.rank);
 
@@ -2981,13 +2653,13 @@ bool rpc_server::init_ring_connections() {
 
     // Step 1: Accept connection from previous peer (they've already connected)
     LOG_DBG("[Ring] Accepting connection from previous peer...\n");
-    ring_recv_socket = socket_accept(ring_recv_listen_fd, 60);
+    ring_recv_socket = socket_t::accept_with_timeout(ring_recv_listener, 60);
     if (ring_recv_socket == nullptr) {
         GGML_LOG_ERROR("[Ring] Failed to accept connection from previous peer (timeout or error)\n");
         return false;
     }
     // Set receive timeout to prevent blocking forever if previous peer dies
-    if (!set_recv_timeout(ring_recv_socket->fd, 60)) {
+    if (!ring_recv_socket->set_recv_timeout(60)) {
         GGML_LOG_WARN("[Ring] Failed to set recv timeout on worker ring socket\n");
     }
     LOG_DBG("[Ring] Accepted connection from previous peer\n");
@@ -3018,9 +2690,9 @@ bool rpc_server::init_ring_connections() {
     const int retry_delay_ms = get_ring_connect_delay_ms();
 
     for (int retry = 0; retry < max_retries; retry++) {
-        ring_send_socket = socket_connect(next_host.c_str(), next_ring_port);
+        ring_send_socket = socket_t::connect(next_host.c_str(), next_ring_port);
         if (ring_send_socket != nullptr) {
-            LOG_DBG("[Ring] Connected to next peer after %d retries (send_fd=%d)\n", retry, ring_send_socket->fd);
+            LOG_DBG("[Ring] Connected to next peer after %d retries\n", retry);
             break;
         }
         if (retry < max_retries - 1) {
@@ -3039,8 +2711,8 @@ bool rpc_server::init_ring_connections() {
     }
 
     LOG_DBG("[Ring] Ring connections established for rank %u\n", ring_config.rank);
-    print_socket_info(ring_recv_socket->fd, "Worker ring_recv (from prev)");
-    print_socket_info(ring_send_socket->fd, "Worker ring_send (to next)");
+    ring_recv_socket->log_endpoints("Worker ring_recv (from prev)");
+    ring_send_socket->log_endpoints("Worker ring_send (to next)");
     ring_connections_initialized = true;
     return true;
 }
@@ -3062,7 +2734,7 @@ bool rpc_server::ring_forward(const void * data, size_t size) {
         GGML_LOG_ERROR("[Ring] Cannot forward: ring not initialized\n");
         return false;
     }
-    return send_data(ring_send_socket->fd, data, size);
+    return ring_send_socket->send_data(data, size);
 }
 
 bool rpc_server::ring_receive(void * data, size_t size) {
@@ -3070,7 +2742,7 @@ bool rpc_server::ring_receive(void * data, size_t size) {
         GGML_LOG_ERROR("[Ring] Cannot receive: ring not initialized\n");
         return false;
     }
-    return recv_data(ring_recv_socket->fd, data, size);
+    return ring_recv_socket->recv_data(data, size);
 }
 
 bool rpc_server::ring_forward_tensor(const void * data, size_t size, const int64_t * ne,
@@ -3080,14 +2752,13 @@ bool rpc_server::ring_forward_tensor(const void * data, size_t size, const int64
         return false;
     }
 
-    LOG_DBG("[Ring] ring_forward_tensor: using fd=%d to send %zu bytes\n",
-           ring_send_socket->fd, size);
-    print_socket_info(ring_send_socket->fd, "Worker ring_send before send");
+    LOG_DBG("[Ring] ring_forward_tensor: sending %zu bytes\n", size);
+    ring_send_socket->log_endpoints("Worker ring_send before send");
 
     // Send command byte
     uint8_t cmd = RPC_CMD_RING_FORWARD;
     LOG_DBG("[Ring] Sending cmd byte %d...\n", cmd);
-    if (!send_data(ring_send_socket->fd, &cmd, 1)) {
+    if (!ring_send_socket->send_data(&cmd, 1)) {
         GGML_LOG_ERROR("[Ring] Failed to send cmd byte\n");
         return false;
     }
@@ -3102,13 +2773,13 @@ bool rpc_server::ring_forward_tensor(const void * data, size_t size, const int64
     header.tensor_type = type;
     header.flags = flags;
 
-    if (!send_data(ring_send_socket->fd, &header, sizeof(header))) {
+    if (!ring_send_socket->send_data(&header, sizeof(header))) {
         return false;
     }
 
     // Send tensor data (skip if size is 0)
     if (size > 0) {
-        if (!send_data(ring_send_socket->fd, data, size)) {
+        if (!ring_send_socket->send_data(data, size)) {
             return false;
         }
     }
@@ -3127,7 +2798,7 @@ bool rpc_server::ring_receive_tensor_with_size(void * data, size_t max_size, int
 
     // Receive command byte
     uint8_t cmd;
-    if (!recv_data(ring_recv_socket->fd, &cmd, 1)) {
+    if (!ring_recv_socket->recv_data(&cmd, 1)) {
         return false;
     }
 
@@ -3138,7 +2809,7 @@ bool rpc_server::ring_receive_tensor_with_size(void * data, size_t max_size, int
 
     // Receive header
     rpc_msg_ring_forward_header header;
-    if (!recv_data(ring_recv_socket->fd, &header, sizeof(header))) {
+    if (!ring_recv_socket->recv_data(&header, sizeof(header))) {
         return false;
     }
 
@@ -3156,7 +2827,7 @@ bool rpc_server::ring_receive_tensor_with_size(void * data, size_t max_size, int
     *actual_size = header.tensor_size;
 
     // Receive tensor data (may be 0 bytes for empty activation)
-    if (header.tensor_size > 0 && !recv_data(ring_recv_socket->fd, data, header.tensor_size)) {
+    if (header.tensor_size > 0 && !ring_recv_socket->recv_data(data, header.tensor_size)) {
         return false;
     }
 
@@ -3181,10 +2852,10 @@ bool rpc_server::ring_sync(uint32_t sync_id) {
         uint8_t cmd = RPC_CMD_RING_SYNC;
         rpc_msg_ring_sync_req req = { sync_id, 0 };
 
-        if (!send_data(ring_send_socket->fd, &cmd, 1)) {
+        if (!ring_send_socket->send_data(&cmd, 1)) {
             return false;
         }
-        if (!send_data(ring_send_socket->fd, &req, sizeof(req))) {
+        if (!ring_send_socket->send_data(&req, sizeof(req))) {
             return false;
         }
     }
@@ -3194,13 +2865,13 @@ bool rpc_server::ring_sync(uint32_t sync_id) {
         uint8_t cmd;
         rpc_msg_ring_sync_req req;
 
-        if (!recv_data(ring_recv_socket->fd, &cmd, 1)) {
+        if (!ring_recv_socket->recv_data(&cmd, 1)) {
             return false;
         }
         if (cmd != RPC_CMD_RING_SYNC) {
             return false;
         }
-        if (!recv_data(ring_recv_socket->fd, &req, sizeof(req))) {
+        if (!ring_recv_socket->recv_data(&req, sizeof(req))) {
             return false;
         }
 
@@ -3269,27 +2940,46 @@ static void rpc_ring_compute_layer_windows(
 #endif // ACI_RPC_RING
 
 static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const char * cache_dir,
-                             sockfd_t sockfd) {
+                             socket_ptr sock) {
     rpc_server server(backends, cache_dir);
     uint8_t cmd;
-    if (!recv_data(sockfd, &cmd, 1)) {
+    if (!sock->recv_data(&cmd, 1)) {
         return;
     }
-    // the first command sent by the client must be HELLO
     if (cmd != RPC_CMD_HELLO) {
         GGML_LOG_ERROR("Expected HELLO command, update client\n");
         return;
     }
-    if (!recv_msg(sockfd, nullptr, 0)) {
+
+    // Read input_size and validate protocol version
+    uint64_t hello_input_size;
+    if (!sock->recv_data(&hello_input_size, sizeof(hello_input_size))) {
         return;
     }
-    rpc_msg_hello_rsp response;
-    server.hello(response);
-    if (!send_msg(sockfd, &response, sizeof(response))) {
+
+    if (hello_input_size != sizeof(rpc_msg_hello_req)) {
+        GGML_LOG_ERROR("HELLO request size mismatch (%zu vs %zu) — client needs upgrade to protocol v%d.x\n",
+                       (size_t)hello_input_size, sizeof(rpc_msg_hello_req), RPC_PROTO_MAJOR_VERSION);
         return;
     }
+
+    rpc_msg_hello_req req = {};
+    if (!sock->recv_data(&req, sizeof(req))) {
+        return;
+    }
+
+    rpc_msg_hello_rsp rsp = {};
+    server.hello(rsp);
+    // Advertise server transport capabilities based on client's caps
+    sock->get_caps(rsp.conn_caps);
+    if (!send_msg(sock, &rsp, sizeof(rsp))) {
+        return;
+    }
+
+    // Activate transport upgrade using client's caps
+    sock->update_caps(req.conn_caps);
     while (true) {
-        if (!recv_data(sockfd, &cmd, 1)) {
+        if (!sock->recv_data(&cmd, 1)) {
             break;
         }
         // Check for valid command range
@@ -3318,119 +3008,124 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
                 return;
             }
             case RPC_CMD_DEVICE_COUNT: {
-                if (!recv_msg(sockfd, nullptr, 0)) {
+                if (!recv_msg(sock, nullptr, 0)) {
                     return;
                 }
                 rpc_msg_device_count_rsp response;
                 response.device_count = backends.size();
-                if (!send_msg(sockfd, &response, sizeof(response))) {
+                if (!send_msg(sock, &response, sizeof(response))) {
                     return;
                 }
                 break;
             }
             case RPC_CMD_ALLOC_BUFFER: {
                 rpc_msg_alloc_buffer_req request;
-                if (!recv_msg(sockfd, &request, sizeof(request))) {
+                if (!recv_msg(sock, &request, sizeof(request))) {
                     return;
                 }
                 rpc_msg_alloc_buffer_rsp response;
                 if (!server.alloc_buffer(request, response)) {
                     return;
                 }
-                if (!send_msg(sockfd, &response, sizeof(response))) {
+                if (!send_msg(sock, &response, sizeof(response))) {
                     return;
                 }
                 break;
             }
             case RPC_CMD_GET_ALLOC_SIZE: {
                 rpc_msg_get_alloc_size_req request;
-                if (!recv_msg(sockfd, &request, sizeof(request))) {
+                if (!recv_msg(sock, &request, sizeof(request))) {
                     return;
                 }
                 rpc_msg_get_alloc_size_rsp response;
                 if (!server.get_alloc_size(request, response)) {
                     return;
                 }
-                if (!send_msg(sockfd, &response, sizeof(response))) {
+                if (!send_msg(sock, &response, sizeof(response))) {
                     return;
                 }
                 break;
             }
             case RPC_CMD_GET_ALIGNMENT: {
                 rpc_msg_get_alignment_req request;
-                if (!recv_msg(sockfd, &request, sizeof(request))) {
+                if (!recv_msg(sock, &request, sizeof(request))) {
                     return;
                 }
                 rpc_msg_get_alignment_rsp response;
                 if (!server.get_alignment(request, response)) {
                     return;
                 }
-                if (!send_msg(sockfd, &response, sizeof(response))) {
+                if (!send_msg(sock, &response, sizeof(response))) {
                     return;
                 }
                 break;
             }
             case RPC_CMD_GET_MAX_SIZE: {
                 rpc_msg_get_max_size_req request;
-                if (!recv_msg(sockfd, &request, sizeof(request))) {
+                if (!recv_msg(sock, &request, sizeof(request))) {
                     return;
                 }
                 rpc_msg_get_max_size_rsp response;
                 if (!server.get_max_size(request, response)) {
                     return;
                 }
-                if (!send_msg(sockfd, &response, sizeof(response))) {
+                if (!send_msg(sock, &response, sizeof(response))) {
                     return;
                 }
                 break;
             }
             case RPC_CMD_BUFFER_GET_BASE: {
                 rpc_msg_buffer_get_base_req request;
-                if (!recv_msg(sockfd, &request, sizeof(request))) {
+                if (!recv_msg(sock, &request, sizeof(request))) {
                     return;
                 }
                 rpc_msg_buffer_get_base_rsp response;
                 if (!server.buffer_get_base(request, response)) {
                     return;
                 }
-                if (!send_msg(sockfd, &response, sizeof(response))) {
+                if (!send_msg(sock, &response, sizeof(response))) {
                     return;
                 }
                 break;
             }
             case RPC_CMD_FREE_BUFFER: {
                 rpc_msg_free_buffer_req request;
-                if (!recv_msg(sockfd, &request, sizeof(request))) {
+                if (!recv_msg(sock, &request, sizeof(request))) {
                     return;
                 }
                 if (!server.free_buffer(request)) {
                     return;
                 }
-                if (!send_msg(sockfd, nullptr, 0)) {
+                if (!send_msg(sock, nullptr, 0)) {
                     return;
                 }
                 break;
             }
             case RPC_CMD_BUFFER_CLEAR: {
                 rpc_msg_buffer_clear_req request;
-                if (!recv_msg(sockfd, &request, sizeof(request))) {
+                if (!recv_msg(sock, &request, sizeof(request))) {
                     return;
                 }
                 if (!server.buffer_clear(request)) {
                     return;
                 }
-                if (!send_msg(sockfd, nullptr, 0)) {
+                if (!send_msg(sock, nullptr, 0)) {
                     return;
                 }
                 break;
             }
             case RPC_CMD_SET_TENSOR: {
+                // SET_TENSOR uses ACI's chunked transfer path so that very large
+                // tensors don't have to fit in a single recv_msg buffer; we
+                // stream them in fixed-size chunks while computing the cache
+                // hash incrementally.
+
                 // Get configurable chunk size
                 const size_t CHUNK_SIZE = get_chunk_size();
-                
+
                 // First, receive the message size
                 uint64_t input_size;
-                if (!recv_data(sockfd, &input_size, sizeof(input_size))) {
+                if (!sock->recv_data(&input_size, sizeof(input_size))) {
                     return;
                 }
                 
@@ -3441,18 +3136,18 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
                     GGML_LOG_ERROR("[%s] Input size too small for header: %" PRIu64 "\n", 
                                    __func__, input_size);
                     // Consume any remaining data to keep sync
-                    consume_remaining_data(sockfd, input_size);
+                    consume_remaining_data(sock, input_size);
                     return;
                 }
                 
                 // Receive header (rpc_tensor + offset)
                 rpc_tensor in_tensor;
-                if (!recv_data(sockfd, &in_tensor, sizeof(in_tensor))) {
+                if (!sock->recv_data(&in_tensor, sizeof(in_tensor))) {
                     return;
                 }
                 
                 uint64_t offset;
-                if (!recv_data(sockfd, &offset, sizeof(offset))) {
+                if (!sock->recv_data(&offset, sizeof(offset))) {
                     return;
                 }
                 
@@ -3474,14 +3169,14 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
                 if (tensor == nullptr || tensor->buffer == nullptr) {
                     GGML_LOG_ERROR("[%s] Failed to deserialize tensor or buffer not found\n", __func__);
                     // Consume remaining data to maintain protocol sync
-                    consume_remaining_data(sockfd, data_size);
+                    consume_remaining_data(sock, data_size);
                     return;
                 }
                 
                 // Validate tensor bounds
                 if (!validate_tensor_bounds(tensor, in_tensor.data, offset, data_size)) {
                     GGML_LOG_ERROR("[%s] Tensor bounds validation failed\n", __func__);
-                    consume_remaining_data(sockfd, data_size);
+                    consume_remaining_data(sock, data_size);
                     return;
                 }
                 
@@ -3547,7 +3242,7 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
                         recv_buffer = chunk_buffer.data();
                     }
 
-                    if (!recv_data(sockfd, recv_buffer, chunk_size)) {
+                    if (!sock->recv_data(recv_buffer, chunk_size)) {
                         GGML_LOG_ERROR("[%s] Failed to receive chunk at offset %zu\n",
                                        __func__, bytes_received);
                         success = false;
@@ -3599,7 +3294,7 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
                     size_t remaining = data_size - bytes_received;
                     GGML_LOG_ERROR("[%s] Transfer failed after %zu of %zu bytes, consuming remaining %zu bytes\n",
                                    __func__, bytes_received, data_size, remaining);
-                    consume_remaining_data(sockfd, remaining);
+                    consume_remaining_data(sock, remaining);
                     // Clean up partial cache file
                     if (cache_stream.is_open()) {
                         cache_stream.close();
@@ -3641,62 +3336,62 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
             }
             case RPC_CMD_SET_TENSOR_HASH: {
                 rpc_msg_set_tensor_hash_req request;
-                if (!recv_msg(sockfd, &request, sizeof(request))) {
+                if (!recv_msg(sock, &request, sizeof(request))) {
                     return;
                 }
                 rpc_msg_set_tensor_hash_rsp response;
                 if (!server.set_tensor_hash(request, response)) {
                     return;
                 }
-                if (!send_msg(sockfd, &response, sizeof(response))) {
+                if (!send_msg(sock, &response, sizeof(response))) {
                     return;
                 }
                 break;
             }
             case RPC_CMD_INIT_TENSOR: {
                 rpc_msg_init_tensor_req request;
-                if (!recv_msg(sockfd, &request,sizeof(request))) {
+                if (!recv_msg(sock, &request,sizeof(request))) {
                     return;
                 }
                 if (!server.init_tensor(request)) {
                     return;
                 }
-                if (!send_msg(sockfd, nullptr, 0)) {
+                if (!send_msg(sock, nullptr, 0)) {
                     return;
                 }
                 break;
             }
             case RPC_CMD_GET_TENSOR: {
                 rpc_msg_get_tensor_req request;
-                if (!recv_msg(sockfd, &request, sizeof(request))) {
+                if (!recv_msg(sock, &request, sizeof(request))) {
                     return;
                 }
                 std::vector<uint8_t> response;
                 if (!server.get_tensor(request, response)) {
                     return;
                 }
-                if (!send_msg(sockfd, response.data(), response.size())) {
+                if (!send_msg(sock, response.data(), response.size())) {
                     return;
                 }
                 break;
             }
             case RPC_CMD_COPY_TENSOR: {
                 rpc_msg_copy_tensor_req request;
-                if (!recv_msg(sockfd, &request, sizeof(request))) {
+                if (!recv_msg(sock, &request, sizeof(request))) {
                     return;
                 }
                 rpc_msg_copy_tensor_rsp response;
                 if (!server.copy_tensor(request, response)) {
                     return;
                 }
-                if (!send_msg(sockfd, &response, sizeof(response))) {
+                if (!send_msg(sock, &response, sizeof(response))) {
                     return;
                 }
                 break;
             }
             case RPC_CMD_GRAPH_COMPUTE: {
                 std::vector<uint8_t> input;
-                if (!recv_msg(sockfd, input)) {
+                if (!recv_msg(sock, input)) {
                     return;
                 }
                 if (!server.graph_compute(input)) {
@@ -3706,7 +3401,7 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
             }
             case RPC_CMD_GRAPH_RECOMPUTE: {
                 rpc_msg_graph_recompute_req request;
-                if (!recv_msg(sockfd, &request, sizeof(request))) {
+                if (!recv_msg(sock, &request, sizeof(request))) {
                     return;
                 }
                 if (!server.graph_recompute(request)) {
@@ -3716,14 +3411,14 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
             }
             case RPC_CMD_GET_DEVICE_MEMORY: {
                 rpc_msg_get_device_memory_req request;
-                if (!recv_msg(sockfd, &request, sizeof(request))) {
+                if (!recv_msg(sock, &request, sizeof(request))) {
                     return;
                 }
                 rpc_msg_get_device_memory_rsp response;
                 if (!server.get_device_memory(request, response)) {
                     return;
                 }
-                if (!send_msg(sockfd, &response, sizeof(response))) {
+                if (!send_msg(sock, &response, sizeof(response))) {
                     return;
                 }
                 break;
@@ -3732,7 +3427,7 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
             case RPC_CMD_RING_INIT: {
                 rpc_ring_config ring_config;
                 LOG_DBG("[Ring] RING_INIT: expecting %zu bytes for ring_config\n", sizeof(ring_config));
-                if (!recv_msg(sockfd, &ring_config, sizeof(ring_config))) {
+                if (!recv_msg(sock, &ring_config, sizeof(ring_config))) {
                     GGML_LOG_ERROR("[Ring] RING_INIT: recv_msg FAILED\n");
                     return;
                 }
@@ -3742,7 +3437,7 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
                 server.enable_ring_mode(ring_config);
 
                 uint8_t ack = 1;
-                if (!send_msg(sockfd, &ack, sizeof(ack))) {
+                if (!send_msg(sock, &ack, sizeof(ack))) {
                     return;
                 }
                 // Note: ring connections will be established after all workers receive their config
@@ -3757,7 +3452,7 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
             case RPC_CMD_RING_SYNC: {
                 // Handle sync request - sync_id=1 means establish ring connections
                 rpc_msg_ring_sync_req req;
-                if (!recv_msg(sockfd, &req, sizeof(req))) {
+                if (!recv_msg(sock, &req, sizeof(req))) {
                     return;
                 }
 
@@ -3779,7 +3474,7 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
                     rsp.ready = 1;
                 }
 
-                if (!send_msg(sockfd, &rsp, sizeof(rsp))) {
+                if (!send_msg(sock, &rsp, sizeof(rsp))) {
                     return;
                 }
                 break;
@@ -3787,7 +3482,7 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
             case RPC_CMD_RING_COMPUTE: {
                 // Ring compute: receive graph payload and execute with activation pipeline
                 std::vector<uint8_t> input;
-                if (!recv_msg(sockfd, input)) {
+                if (!recv_msg(sock, input)) {
                     return;
                 }
 
@@ -3819,7 +3514,7 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
 
                 // Send acknowledgment
                 uint8_t ack = 1;
-                if (!send_msg(sockfd, &ack, sizeof(ack))) {
+                if (!send_msg(sock, &ack, sizeof(ack))) {
                     return;
                 }
                 break;
@@ -3874,36 +3569,34 @@ void ggml_backend_rpc_start_server(const char * endpoint, const char * cache_dir
     if (!parse_endpoint(endpoint, host, port)) {
         return;
     }
-#ifdef _WIN32
-    {
-        WSADATA wsaData;
-        int res = WSAStartup(MAKEWORD(2, 2), &wsaData);
-        if (res != 0) {
-            fprintf(stderr, "WSAStartup failed: %d\n", res);
-            return;
-        }
+
+#ifdef GGML_RPC_RDMA
+    printf("  transport      : TCP (RDMA auto-negotiate enabled)\n");
+#else
+    printf("  transport      : TCP\n");
+#endif // GGML_RPC_RDMA
+    if (!rpc_transport_init()) {
+        fprintf(stderr, "Failed to initialize RPC transport\n");
+        return;
     }
-#endif
-    auto server_socket = create_server_socket(host.c_str(), port);
+    auto server_socket = socket_t::create_server(host.c_str(), port);
     if (server_socket == nullptr) {
         fprintf(stderr, "Failed to create server socket\n");
         return;
     }
     while (true) {
-        auto client_socket = socket_accept(server_socket->fd);
+        auto client_socket = server_socket->accept();
         if (client_socket == nullptr) {
             fprintf(stderr, "Failed to accept client connection\n");
             return;
         }
         printf("Accepted client connection\n");
         fflush(stdout);
-        rpc_serve_client(backends, cache_dir, client_socket->fd);
+        rpc_serve_client(backends, cache_dir, client_socket);
         printf("Client connection closed\n");
         fflush(stdout);
     }
-#ifdef _WIN32
-    WSACleanup();
-#endif
+    rpc_transport_shutdown();
     for (auto backend : backends) {
         ggml_backend_free(backend);
     }
@@ -4015,7 +3708,7 @@ void ggml_backend_rpc_start_ring_server(
     printf("[Ring] Ring connections ready\n");
 
     // Now start the regular RPC server
-    auto server_socket = create_server_socket(host.c_str(), port);
+    auto server_socket = socket_t::create_server(host.c_str(), port);
     if (server_socket == nullptr) {
         fprintf(stderr, "Failed to create server socket\n");
         for (auto backend : backends) {
@@ -4031,14 +3724,14 @@ void ggml_backend_rpc_start_ring_server(
     fflush(stdout);
 
     while (true) {
-        auto client_socket = socket_accept(server_socket->fd);
+        auto client_socket = server_socket->accept();
         if (client_socket == nullptr) {
             fprintf(stderr, "Failed to accept client connection\n");
             break;
         }
         printf("Accepted client connection\n");
         fflush(stdout);
-        rpc_serve_client(backends, cache_dir, client_socket->fd);
+        rpc_serve_client(backends, cache_dir, client_socket);
         printf("Client connection closed\n");
         fflush(stdout);
     }
