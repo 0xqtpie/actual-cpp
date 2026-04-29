@@ -2,6 +2,18 @@
 
 #include "ggml.h"
 
+// All declarations in this header use only C types in their signatures and the
+// C++ implementations in common/fit.cpp catch exceptions internally before
+// returning, so they are safe to expose as a C ABI. Wrapping in `extern "C"`
+// emits unmangled symbols, which lets downstream FFI consumers (e.g. the
+// a Rust crate via bindgen) resolve them without resorting to
+// platform-specific name-mangling. Without this, common_fit_params link
+// errors as "undefined symbol: common_fit_params" because the actual mangled
+// symbol in libllama-common.a is `_Z17common_fit_params...`.
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 enum common_params_fit_status {
     COMMON_PARAMS_FIT_STATUS_SUCCESS = 0, // found allocations that are projected to fit
     COMMON_PARAMS_FIT_STATUS_FAILURE = 1, // could not find allocations that are projected to fit
@@ -30,3 +42,7 @@ void common_fit_print(
                 struct llama_context_params * cparams);
 
 void common_memory_breakdown_print(const struct llama_context * ctx);
+
+#ifdef __cplusplus
+}  // extern "C"
+#endif
