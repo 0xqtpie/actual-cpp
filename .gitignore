@@ -105,6 +105,8 @@
 __pycache__/
 */poetry.lock
 poetry.toml
+poetry.lock
+uv.lock
 
 # Nix
 
@@ -156,7 +158,6 @@ poetry.toml
 a.out.*
 
 local-sdk/
-
 # AGENTS
 
 AGENTS.local.md
