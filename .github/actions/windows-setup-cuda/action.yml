@@ -216,10 +216,13 @@ runs:
         foreach ($pathDir in $pathDirs) {
           $pathDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
         }
+        $nvcc = Join-Path $cudaPath 'bin\nvcc.exe'
+        $cudaLibraryPath = Join-Path $cudaPath 'lib\x64'
+
         "CUDA_PATH=$cudaPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
         "CUDA_HOME=$cudaPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-        "CUDA_LIBRARY_PATH=$(Join-Path $cudaPath 'lib\x64')" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+        "CUDA_LIBRARY_PATH=$cudaLibraryPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
         "$versionEnvName=$cudaPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
-        $nvcc = Join-Path $cudaPath 'bin\nvcc.exe'
+        Write-Host "Using CUDA toolkit at $cudaPath"
         & $nvcc --version
