@@ -11,6 +11,8 @@
 #include "speculative.h"
 #include "preset.h"
 
+#include "gguf.h"
+
 // fix problem with std::min and std::max
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
@@ -397,6 +399,93 @@ static handle_model_result common_params_handle_model(struct common_params_model
     return result;
 }
 
+static bool common_params_model_has_mtp_head(const std::string & path) {
+    if (path.empty() || !string_ends_with(path, ".gguf")) {
+        return false;
+    }
+
+    struct gguf_init_params params = {};
+    params.no_alloc = true;
+    params.ctx      = nullptr;
+
+    gguf_context * ctx = gguf_init_from_file(path.c_str(), params);
+    if (ctx == nullptr) {
+        return false;
+    }
+
+    bool has_mtp = false;
+    const int64_t n_kv = gguf_get_n_kv(ctx);
+
+    for (int64_t i = 0; i < n_kv; ++i) {
+        const char * key_cstr = gguf_get_key(ctx, i);
+        if (key_cstr == nullptr) {
+            continue;
+        }
+
+        const std::string_view key(key_cstr);
+        if (!string_ends_with(key, ".nextn_predict_layers")) {
+            continue;
+        }
+
+        switch (gguf_get_kv_type(ctx, i)) {
+            case GGUF_TYPE_UINT32:
+                has_mtp = gguf_get_val_u32(ctx, i) > 0;
+                break;
+            case GGUF_TYPE_INT32:
+                has_mtp = gguf_get_val_i32(ctx, i) > 0;
+                break;
+            case GGUF_TYPE_UINT64:
+                has_mtp = gguf_get_val_u64(ctx, i) > 0;
+                break;
+            case GGUF_TYPE_INT64:
+                has_mtp = gguf_get_val_i64(ctx, i) > 0;
+                break;
+            default:
+                break;
+        }
+
+        if (has_mtp) {
+            break;
+        }
+    }
+
+    gguf_free(ctx);
+
+    return has_mtp;
+}
+
+static bool common_params_speculative_is_default_unset(const common_params_speculative & speculative) {
+    return !speculative.types_user_set &&
+           speculative.types.size() == 1 &&
+           speculative.types[0] == COMMON_SPECULATIVE_TYPE_NONE;
+}
+
+static void common_params_apply_mtp_defaults(common_params & params) {
+    const bool model_has_mtp = common_params_model_has_mtp_head(params.model.path);
+    if (!model_has_mtp) {
+        return;
+    }
+
+    if (common_params_speculative_is_default_unset(params.speculative)) {
+        // A user-provided draft model without an explicit --spec-type is handled as draft-simple later.
+        // Do not reinterpret it as an MTP head.
+        if (!params.speculative.has_dft() && !params.embedding) {
+            params.speculative.types = { COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
+            LOG_INF("%s: model has MTP head - enabling --spec-type draft-mtp\n", __func__);
+        }
+    }
+
+    const bool spec_type_draft_mtp = std::find(params.speculative.types.begin(),
+                                               params.speculative.types.end(),
+                                               COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
+
+    if (spec_type_draft_mtp && !params.speculative.draft.n_max_user_set) {
+        params.speculative.draft.n_max = 4;
+        LOG_INF("%s: using tuned MTP default --spec-draft-n-max %d\n",
+                __func__, params.speculative.draft.n_max);
+    }
+}
+
 const std::vector<ggml_type> kv_cache_types = {
     GGML_TYPE_F32,
     GGML_TYPE_F16,
@@ -473,6 +562,8 @@ static void common_params_handle_models(common_params & params, llama_example cu
     }
     common_params_handle_model(params.speculative.draft.mparams, params.hf_token, params.offline);
     common_params_handle_model(params.vocoder.model,             params.hf_token, params.offline);
+
+    common_params_apply_mtp_defaults(params);
 }
 
 static bool common_params_parse_ex(int argc, char ** argv, common_params_context & ctx_arg) {
@@ -3541,6 +3632,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         string_format("number of tokens to draft for speculative decoding (default: %d)", params.speculative.draft.n_max),
         [](common_params & params, int value) {
             params.speculative.draft.n_max = value;
+            params.speculative.draft.n_max_user_set = true;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_LOOKUP, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_N_MAX"));
     add_opt(common_arg(
@@ -3608,6 +3700,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             const auto types_str = string_split<std::string>(value, ',');
             auto types = common_speculative_types_from_names(types_str);
             params.speculative.types.insert(params.speculative.types.end(), types.begin(), types.end());
+            params.speculative.types_user_set = true;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_TYPE"));
     add_opt(common_arg(
@@ -4097,6 +4190,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         string_format("enable default speculative decoding config"),
         [](common_params & params) {
             params.speculative.types.push_back(COMMON_SPECULATIVE_TYPE_NGRAM_MOD);
+            params.speculative.types_user_set = true;
             params.speculative.ngram_mod.n_match = 24;
             params.speculative.ngram_mod.n_min = 48;
             params.speculative.ngram_mod.n_max = 64;
