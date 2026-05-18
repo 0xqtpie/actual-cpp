@@ -90,6 +90,15 @@ runs:
           if (-not (Test-Path (Join-Path $CudaRoot 'bin\nvcc.exe'))) {
             $missing.Add('bin\nvcc.exe')
           }
+          if (-not (Test-Path (Join-Path $CudaRoot 'nvvm\bin\cicc.exe'))) {
+            $missing.Add('nvvm\bin\cicc.exe')
+          }
+          if (-not (Test-Path (Join-Path $CudaRoot 'nvvm\bin\x64\nvvm64_*.dll'))) {
+            $missing.Add('nvvm\bin\x64\nvvm64_*.dll')
+          }
+          if (-not (Test-Path (Join-Path $CudaRoot 'nvvm\libdevice\libdevice.10.bc'))) {
+            $missing.Add('nvvm\libdevice\libdevice.10.bc')
+          }
 
           return $missing
         }
@@ -118,7 +127,8 @@ runs:
             (Join-Path $cudaPath 'bin\x64'),
             (Join-Path $cudaPath 'include'),
             (Join-Path $cudaPath 'lib'),
-            (Join-Path $cudaPath 'lib\x64')
+            (Join-Path $cudaPath 'lib\x64'),
+            (Join-Path $cudaPath 'nvvm')
           )) {
             New-Item -ItemType Directory -Path $dir -Force | Out-Null
           }
@@ -135,7 +145,8 @@ runs:
             'libcufft',
             'libcurand',
             'libcusolver',
-            'libcusparse'
+            'libcusparse',
+            'libnvvm'
           )
 
           $baseUrl = 'https://developer.download.nvidia.com/compute/cuda/redist'
@@ -171,7 +182,7 @@ runs:
               throw "Expanded CUDA redist package $package did not produce a root directory"
             }
 
-            foreach ($subdir in @('bin', 'include', 'lib')) {
+            foreach ($subdir in @('bin', 'include', 'lib', 'nvvm')) {
               $sourceDir = Join-Path $packageRoot.FullName $subdir
               if (Test-Path $sourceDir) {
                 Copy-Item -Path (Join-Path $sourceDir '*') -Destination (Join-Path $cudaPath $subdir) -Recurse -Force
@@ -197,7 +208,9 @@ runs:
 
         $pathDirs = @(
           (Join-Path $cudaPath 'bin'),
-          (Join-Path $cudaPath 'bin\x64')
+          (Join-Path $cudaPath 'bin\x64'),
+          (Join-Path $cudaPath 'nvvm\bin'),
+          (Join-Path $cudaPath 'nvvm\bin\x64')
         ) | Where-Object { Test-Path $_ }
 
         foreach ($pathDir in $pathDirs) {
