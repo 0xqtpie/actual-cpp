@@ -22,6 +22,7 @@ enum aci_delta_type {
     ACI_DELTA_REASONING  = 1,  // thinking/reasoning text
     ACI_DELTA_TOOL_START = 2,  // tool call started (text = tool name)
     ACI_DELTA_TOOL_ARGS  = 3,  // tool call arguments delta
+    ACI_DELTA_JSON_EVENT = 4,  // raw OpenAI-compatible stream JSON
 };
 
 /**
