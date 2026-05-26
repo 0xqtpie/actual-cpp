@@ -6,6 +6,7 @@
 #include "common.h"
 #include "json-schema-to-grammar.h"
 #include "llama.h"
+#include "oaicompat.h"
 #include "sampling.h"
 #include "speculative.h"
 #include "server-common.h"
@@ -230,10 +231,6 @@ common_chat_msg task_result_state::update_chat_msg(
         }
     }
     return chat_msg;
-}
-
-static bool oai_resp_should_emit_text_output(const common_chat_msg & msg) {
-    return msg.tool_calls.empty() && !msg.content.empty();
 }
 
 //
@@ -778,12 +775,11 @@ json server_task_result_cmpl_final::to_json_non_oaicompat() {
 }
 
 json server_task_result_cmpl_final::usage_json_oaicompat() {
-    return json {
-        {"completion_tokens", n_decoded},
-        {"prompt_tokens",     n_prompt_tokens},
-        {"total_tokens",      n_decoded + n_prompt_tokens},
-        {"prompt_tokens_details", json { {"cached_tokens", n_prompt_tokens_cache} }},
-    };
+    return common_oaicompat_usage_json_chat({
+        n_prompt_tokens,
+        n_decoded,
+        n_prompt_tokens_cache,
+    });
 }
 
 json server_task_result_cmpl_final::to_json_oaicompat() {
@@ -819,7 +815,7 @@ json server_task_result_cmpl_final::to_json_oaicompat() {
     if (verbose) {
         res["__verbose"] = to_json_non_oaicompat();
     }
-    if (timings.prompt_n >= 0) {
+    if (generation_params.timings_per_token && timings.prompt_n >= 0) {
         res.push_back({"timings", timings.to_json()});
     }
 
@@ -839,35 +835,29 @@ json server_task_result_cmpl_final::to_json_oaicompat_chat() {
         finish_reason = msg.tool_calls.empty() ? "stop" : "tool_calls";
     }
 
-    json choice {
-        {"finish_reason", finish_reason},
-        {"index", index},
-        {"message", msg.to_json_oaicompat()},
-    };
-
+    json logprobs_json = nullptr;
     if (!stream && probs_output.size() > 0) {
-        choice["logprobs"] = json{
+        logprobs_json = json{
             {"content", completion_token_output::probs_vector_to_json(probs_output, post_sampling_probs)},
         };
     }
 
-    std::time_t t = std::time(0);
-
-    json res = json {
-        {"choices",            json::array({choice})},
-        {"created",            t},
-        {"model",              oaicompat_model},
-        {"system_fingerprint", std::string(llama_build_info())},
-        {"object",             "chat.completion"},
-        {"usage",              usage_json_oaicompat()},
-        {"id", oaicompat_cmpl_id}
-    };
+    common_oaicompat_chat_completion_params params;
+    params.id                 = oaicompat_cmpl_id;
+    params.model              = oaicompat_model;
+    params.system_fingerprint = std::string(llama_build_info());
+    params.finish_reason      = finish_reason;
+    params.created            = std::time(0);
+    params.index              = index;
+    params.logprobs           = logprobs_json;
+    params.usage              = { n_prompt_tokens, n_decoded, n_prompt_tokens_cache };
+    json res = common_oaicompat_build_chat_completion(params, msg);
 
     // extra fields for debugging purposes
     if (verbose) {
         res["__verbose"] = to_json_non_oaicompat();
     }
-    if (timings.prompt_n >= 0) {
+    if (generation_params.timings_per_token && timings.prompt_n >= 0) {
         res.push_back({"timings", timings.to_json()});
     }
 
@@ -875,60 +865,40 @@ json server_task_result_cmpl_final::to_json_oaicompat_chat() {
 }
 
 json server_task_result_cmpl_final::to_json_oaicompat_chat_stream() {
-    std::time_t t = std::time(0);
     std::string finish_reason = "length";
     if (stop == STOP_TYPE_WORD || stop == STOP_TYPE_EOS) {
         finish_reason = oaicompat_msg.tool_calls.empty() ? "stop" : "tool_calls";
     }
 
+    common_oaicompat_chat_stream_state state;
+    state.id                 = oaicompat_cmpl_id;
+    state.model              = oaicompat_model;
+    state.system_fingerprint = std::string(llama_build_info());
+    state.created            = std::time(0);
+    state.index              = index;
+
     json deltas = json::array();
     for (const auto & diff : oaicompat_msg_diffs) {
-        deltas.push_back({
-            {"choices", json::array({
-                json {
-                    {"finish_reason", nullptr},
-                    {"index", index},
-                    {"delta", server_chat_msg_diff_to_json_oaicompat(diff)},
-                },
-            })},
-            {"created", t},
-            {"id", oaicompat_cmpl_id},
-            {"model", oaicompat_model},
-            {"system_fingerprint", std::string(llama_build_info())},
-            {"object", "chat.completion.chunk"},
-        });
+        deltas.push_back(common_oaicompat_build_chat_stream_chunk(
+                    state,
+                    common_chat_msg_diff_to_json_oaicompat(diff),
+                    nullptr));
     }
 
-    deltas.push_back({
-        {"choices", json::array({
-            json {
-                {"finish_reason", finish_reason},
-                {"index", index},
-                {"delta", json::object()},
-            },
-        })},
-        {"created",            t},
-        {"id",                 oaicompat_cmpl_id},
-        {"model",              oaicompat_model},
-        {"system_fingerprint", std::string(llama_build_info())},
-        {"object",             "chat.completion.chunk"},
-    });
+    deltas.push_back(common_oaicompat_build_chat_stream_chunk(
+                state,
+                json::object(),
+                finish_reason));
 
     if (include_usage) {
         // OpenAI API spec for chat.completion.chunks specifies an empty `choices` array for the last chunk when including usage
         // https://platform.openai.com/docs/api-reference/chat_streaming/streaming#chat_streaming/streaming-choices
-        deltas.push_back({
-            {"choices", json::array()},
-            {"created",            t},
-            {"id",                 oaicompat_cmpl_id},
-            {"model",              oaicompat_model},
-            {"system_fingerprint", std::string(llama_build_info())},
-            {"object",             "chat.completion.chunk"},
-            {"usage",              usage_json_oaicompat()},
-        });
+        deltas.push_back(common_oaicompat_build_chat_stream_usage_chunk(
+                    state,
+                    usage_json_oaicompat()));
     }
 
-    if (timings.prompt_n >= 0) {
+    if (generation_params.timings_per_token && timings.prompt_n >= 0) {
         deltas.back().push_back({"timings", timings.to_json()});
     }
 
@@ -949,205 +919,28 @@ json server_task_result_cmpl_final::to_json_oaicompat_resp() {
         msg.content = content;
     }
 
-    std::vector<json> output;
-
-    if (msg.reasoning_content != "") {
-        output.push_back(json {
-            {"id",      "rs_" + random_string()},
-            {"summary", json::array()},
-            {"type",    "reasoning"},
-            {"content", json::array({ json {
-                {"text", msg.reasoning_content},
-                {"type", "reasoning_text"},
-            }})},
-            {"encrypted_content", ""},
-            {"status",            "completed"},
-        });
-    }
-
-    if (oai_resp_should_emit_text_output(msg)) {
-        output.push_back(json {
-            {"content", json::array({ json {
-                {"type",        "output_text"},
-                {"annotations", json::array()},
-                {"logprobs",    json::array()},
-                {"text",        msg.content},
-            }})},
-            {"id",     "msg_" + random_string()},
-            {"role",   msg.role},
-            {"status", "completed"},
-            {"type",   "message"},
-        });
-    }
-
-    for (const common_chat_tool_call & tool_call : oaicompat_msg.tool_calls) {
-        output.push_back(json {
-            {"type",      "function_call"},
-            {"status",    "completed"},
-            {"arguments", tool_call.arguments},
-            {"call_id",   "fc_" + tool_call.id},
-            {"name",      tool_call.name},
-        });
-    }
-
-    std::time_t t = std::time(0);
-    json res = {
-        {"completed_at", t},
-        {"created_at",   t},
-        {"id",           oai_resp_id},
-        {"model",        oaicompat_model},
-        {"object",       "response"},
-        {"output",       output},
-        {"status",       "completed"},
-        {"usage",        json {
-            {"input_tokens",  n_prompt_tokens},
-            {"output_tokens", n_decoded},
-            {"total_tokens",  n_decoded + n_prompt_tokens},
-            {"input_tokens_details", json { {"cached_tokens", n_prompt_tokens_cache} }},
-        }},
-    };
-
-    return res;
+    common_oaicompat_responses_params params;
+    params.id      = oai_resp_id;
+    params.model   = oaicompat_model;
+    params.created = std::time(0);
+    params.usage   = { n_prompt_tokens, n_decoded, n_prompt_tokens_cache };
+    return common_oaicompat_build_responses_response(params, msg, random_string);
 }
 
 json server_task_result_cmpl_final::to_json_oaicompat_resp_stream() {
-    std::vector<json> server_sent_events;
-    std::vector<json> output;
-    const bool emit_text_output = oai_resp_should_emit_text_output(oaicompat_msg);
+    common_oaicompat_response_stream_state state;
+    state.model               = oaicompat_model;
+    state.response_id         = oai_resp_id;
+    state.reasoning_id        = oai_resp_reasoning_id;
+    state.message_id          = oai_resp_message_id;
+    state.created             = std::time(0);
+    state.text_started        = oai_resp_text_block_started;
+    state.tool_calls_enabled  = true;
 
-    if (oaicompat_msg.reasoning_content != "") {
-        const json output_item = json {
-            {"id",      oai_resp_reasoning_id},
-            {"summary", json::array()},
-            {"type",    "reasoning"},
-            {"content", json::array({ json {
-                {"text", oaicompat_msg.reasoning_content},
-                {"type", "reasoning_text"},
-            }})},
-            {"encrypted_content", ""},
-        };
-
-        server_sent_events.push_back(json {
-            {"event", "response.output_item.done"},
-            {"data", json {
-                {"type", "response.output_item.done"},
-                {"item", output_item}
-            }}
-        });
-        output.push_back(output_item);
-    }
-
-    if (emit_text_output) {
-        if (!oai_resp_text_block_started) {
-            server_sent_events.push_back(json {
-                {"event", "response.output_item.added"},
-                {"data", json {
-                    {"type", "response.output_item.added"},
-                    {"item", json {
-                        {"content", json::array()},
-                        {"id",      oai_resp_message_id},
-                        {"role",    "assistant"},
-                        {"status",  "in_progress"},
-                        {"type",    "message"},
-                    }},
-                }},
-            });
-            server_sent_events.push_back(json {
-                {"event", "response.content_part.added"},
-                {"data", json {
-                    {"type",    "response.content_part.added"},
-                    {"item_id", oai_resp_message_id},
-                    {"part", json {
-                        {"type", "output_text"},
-                        {"text", ""},
-                    }},
-                }},
-            });
-        }
-
-        server_sent_events.push_back(json {
-            {"event", "response.output_text.done"},
-            {"data", json {
-                {"type",    "response.output_text.done"},
-                {"item_id", oai_resp_message_id},
-                {"text",    oaicompat_msg.content}
-            }}
-        });
-
-        const json content_part = {
-            {"type",        "output_text"},
-            {"annotations", json::array()},
-            {"logprobs",    json::array()},
-            {"text",        oaicompat_msg.content}
-        };
-
-        server_sent_events.push_back(json {
-            {"event", "response.content_part.done"},
-            {"data", json {
-                {"type",    "response.content_part.done"},
-                {"item_id", oai_resp_message_id},
-                {"part",    content_part}
-            }}
-        });
-        const json output_item = {
-            {"type",    "message"},
-            {"status",  "completed"},
-            {"id",      oai_resp_message_id},
-            {"content", json::array({content_part})},
-            {"role",    "assistant"}
-        };
-
-        server_sent_events.push_back(json {
-            {"event", "response.output_item.done"},
-            {"data", json {
-                {"type", "response.output_item.done"},
-                {"item", output_item}
-            }}
-        });
-        output.push_back(output_item);
-    }
-
-    for (const common_chat_tool_call & tool_call : oaicompat_msg.tool_calls) {
-        const json output_item = {
-            {"type",      "function_call"},
-            {"status",    "completed"},
-            {"arguments", tool_call.arguments},
-            {"call_id",   "fc_" + tool_call.id},
-            {"name",      tool_call.name}
-        };
-        server_sent_events.push_back(json {
-            {"event", "response.output_item.done"},
-            {"data", json {
-                {"type", "response.output_item.done"},
-                {"item", output_item}
-            }}
-        });
-        output.push_back(output_item);
-    }
-
-    std::time_t t = std::time(0);
-    server_sent_events.push_back(json {
-        {"event", "response.completed"},
-        {"data", json {
-            {"type", "response.completed"},
-            {"response", json {
-                {"id",         oai_resp_id},
-                {"object",     "response"},
-                {"created_at", t},
-                {"status",     "completed"},
-                {"model",      oaicompat_model},
-                {"output",     output},
-                {"usage",      json {
-                    {"input_tokens",  n_prompt_tokens},
-                    {"output_tokens", n_decoded},
-                    {"total_tokens",  n_decoded + n_prompt_tokens},
-                    {"input_tokens_details", json { {"cached_tokens", n_prompt_tokens_cache} }},
-                }}
-            }},
-        }}
-    });
-
-    return server_sent_events;
+    return common_oaicompat_build_response_final_events(
+            state,
+            oaicompat_msg,
+            { n_prompt_tokens, n_decoded, n_prompt_tokens_cache });
 }
 
 json server_task_result_cmpl_final::to_json_oaicompat_asr() {
@@ -1525,7 +1318,7 @@ json server_task_result_cmpl_partial::to_json_oaicompat() {
     if (verbose) {
         res["__verbose"] = to_json_non_oaicompat();
     }
-    if (timings.prompt_n >= 0) {
+    if (timings_per_token && timings.prompt_n >= 0) {
         res.push_back({"timings", timings.to_json()});
     }
     if (is_progress) {
@@ -1537,25 +1330,18 @@ json server_task_result_cmpl_partial::to_json_oaicompat() {
 
 json server_task_result_cmpl_partial::to_json_oaicompat_chat() {
     bool first = n_decoded == 1;
-    std::time_t t = std::time(0);
     json choices;
+
+    common_oaicompat_chat_stream_state state;
+    state.id                 = oaicompat_cmpl_id;
+    state.model              = oaicompat_model;
+    state.system_fingerprint = std::string(llama_build_info());
+    state.created            = std::time(0);
+    state.index              = index;
 
     std::vector<json> deltas;
     auto add_delta = [&](const json & delta) {
-        deltas.push_back({
-            {"choices", json::array({
-                json {
-                    {"finish_reason", nullptr},
-                    {"index", index},
-                    {"delta", delta},
-                },
-            })},
-            {"created", t},
-            {"id", oaicompat_cmpl_id},
-            {"model", oaicompat_model},
-            {"system_fingerprint", std::string(llama_build_info())},
-            {"object", "chat.completion.chunk"},
-        });
+        deltas.push_back(common_oaicompat_build_chat_stream_chunk(state, delta, nullptr));
     };
     // We have to send an initial update to conform to openai behavior
     if (first || is_progress) {
@@ -1566,7 +1352,7 @@ json server_task_result_cmpl_partial::to_json_oaicompat_chat() {
     }
 
     for (const auto & diff : oaicompat_msg_diffs) {
-        add_delta(server_chat_msg_diff_to_json_oaicompat(diff));
+        add_delta(common_chat_msg_diff_to_json_oaicompat(diff));
     }
 
     if (!deltas.empty()) {
@@ -1579,7 +1365,7 @@ json server_task_result_cmpl_partial::to_json_oaicompat_chat() {
             };
         }
 
-        if (timings.prompt_n >= 0) {
+        if (timings_per_token && timings.prompt_n >= 0) {
             last_json.push_back({"timings", timings.to_json()});
         }
         if (is_progress) {
@@ -1591,129 +1377,19 @@ json server_task_result_cmpl_partial::to_json_oaicompat_chat() {
 }
 
 json server_task_result_cmpl_partial::to_json_oaicompat_resp() {
-    std::vector<json> events;
+    common_oaicompat_response_stream_state state;
+    state.response_id         = oai_resp_id;
+    state.reasoning_id        = oai_resp_reasoning_id;
+    state.message_id          = oai_resp_message_id;
+    state.current_function_id = oai_resp_fc_id;
+    state.reasoning_started   = thinking_block_started;
+    state.text_started        = text_block_started;
+    state.tool_calls_enabled  = oai_resp_tool_calls_enabled;
 
-    if (n_decoded == 1) {
-        events.push_back(json {
-            {"event", "response.created"},
-            {"data", json {
-                {"type", "response.created"},
-                {"response", json {
-                    {"id",     oai_resp_id},
-                    {"object", "response"},
-                    {"status", "in_progress"},
-                }},
-            }},
-        });
-        events.push_back(json {
-            {"event", "response.in_progress"},
-            {"data", json {
-                {"type", "response.in_progress"},
-                {"response", json {
-                    {"id",     oai_resp_id},
-                    {"object", "response"},
-                    {"status", "in_progress"},
-                }},
-            }},
-        });
-    }
-
-    for (const common_chat_msg_diff & diff : oaicompat_msg_diffs) {
-        if (!diff.reasoning_content_delta.empty()) {
-            if (!thinking_block_started) {
-                events.push_back(json {
-                    {"event", "response.output_item.added"},
-                    {"data", json {
-                        {"type", "response.output_item.added"},
-                        {"item", json {
-                            {"id",                oai_resp_reasoning_id},
-                            {"summary",           json::array()},
-                            {"type",              "reasoning"},
-                            {"content",           json::array()},
-                            {"encrypted_content", ""},
-                            {"status",            "in_progress"},
-                        }},
-                    }},
-                });
-                thinking_block_started = true;
-            }
-            events.push_back(json {
-                {"event", "response.reasoning_text.delta"},
-                {"data", json {
-                    {"type",    "response.reasoning_text.delta"},
-                    {"delta",   diff.reasoning_content_delta},
-                    {"item_id", oai_resp_reasoning_id},
-                }},
-            });
-        }
-
-        if (!oai_resp_tool_calls_enabled && !diff.content_delta.empty()) {
-            if (!text_block_started) {
-                events.push_back(json {
-                    {"event", "response.output_item.added"},
-                    {"data", json {
-                        {"type", "response.output_item.added"},
-                        {"item", json {
-                            {"content", json::array()},
-                            {"id",      oai_resp_message_id},
-                            {"role",    "assistant"},
-                            {"status",  "in_progress"},
-                            {"type",    "message"},
-                        }},
-                    }},
-                });
-                events.push_back(json {
-                    {"event", "response.content_part.added"},
-                    {"data", json {
-                        {"type",    "response.content_part.added"},
-                        {"item_id", oai_resp_message_id},
-                        {"part", json {
-                            {"type", "output_text"},
-                            {"text", ""},
-                        }},
-                    }},
-                });
-                text_block_started = true;
-            }
-            events.push_back(json {
-                {"event", "response.output_text.delta"},
-                {"data", json {
-                    {"type",    "response.output_text.delta"},
-                    {"item_id", oai_resp_message_id},
-                    {"delta",   diff.content_delta},
-                }},
-            });
-        }
-
-        if (!diff.tool_call_delta.name.empty()) {
-            events.push_back(json {
-                {"event", "response.output_item.added"},
-                {"data", json {
-                    {"type",  "response.output_item.added"},
-                    {"item", json {
-                        {"arguments", ""},
-                        {"call_id",   "fc_" + diff.tool_call_delta.id},
-                        {"name",      diff.tool_call_delta.name},
-                        {"type",      "function_call"},
-                        {"status",    "in_progress"},
-                    }},
-                }},
-            });
-            oai_resp_fc_id = diff.tool_call_delta.id;
-        }
-
-        if (!diff.tool_call_delta.arguments.empty()) {
-            events.push_back(json {
-                {"event", "response.function_call_arguments.delta"},
-                {"data", json {
-                    {"type",    "response.function_call_arguments.delta"},
-                    {"delta",   diff.tool_call_delta.arguments},
-                    {"item_id", "fc_" + oai_resp_fc_id},
-                }},
-            });
-        }
-    }
-    return events;
+    return common_oaicompat_build_response_partial_events(
+            state,
+            n_decoded,
+            oaicompat_msg_diffs);
 }
 
 json server_task_result_cmpl_partial::to_json_oaicompat_asr() {

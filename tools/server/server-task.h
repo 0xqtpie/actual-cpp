@@ -419,6 +419,7 @@ struct server_task_result_cmpl_partial : server_task_result {
     int32_t n_prompt_tokens_cache;
 
     bool post_sampling_probs;
+    bool timings_per_token = false;
     bool is_progress = false;
     completion_token_output prob_output;
     result_timings timings;

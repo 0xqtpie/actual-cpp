@@ -1766,6 +1766,7 @@ private:
         res->n_prompt_tokens       = slot.task->n_tokens();
         res->n_prompt_tokens_cache = slot.n_prompt_tokens_cache;
         res->post_sampling_probs   = slot.task->params.post_sampling_probs;
+        res->timings_per_token     = slot.task->params.timings_per_token;
 
         res->verbose           = slot.task->params.verbose;
         res->res_type          = slot.task->params.res_type;

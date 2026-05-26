@@ -128,6 +128,8 @@ class ServerProcess:
         if "LLAMA_CACHE" not in os.environ:
             env["LLAMA_CACHE"] = "tmp"
         if self.external_server:
+            if "PORT" in os.environ:
+                self.server_port = int(os.environ["PORT"])
             print(f"[external_server]: Assuming external server running on {self.server_host}:{self.server_port}")
             return
         if self.server_path is not None:

@@ -5,20 +5,24 @@
  */
 
 #include "aci-chat.h"
+#include "build-info.h"
 #include "chat.h"
 #include "common.h"
 #include "json-schema-to-grammar.h"
 #include "log.h"
+#include "oaicompat.h"
 #include "sampling.h"
 #include "speculative.h"
 #include "llama.h"
 #include "nlohmann/json.hpp"
 
 #include <algorithm>
+#include <ctime>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <new>
+#include <random>
 #include <set>
 #include <string>
 #include <vector>
@@ -37,6 +41,19 @@ static char * heap_strdup(const std::string & s) {
 }
 
 static constexpr int32_t ACI_MTP_DRAFT_TOKENS = 16;
+
+static std::string aci_random_suffix(size_t len = 24) {
+    static constexpr char alphabet[] = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    static thread_local std::mt19937_64 rng(std::random_device{}());
+    std::uniform_int_distribution<size_t> dist(0, sizeof(alphabet) - 2);
+
+    std::string out;
+    out.reserve(len);
+    for (size_t i = 0; i < len; ++i) {
+        out.push_back(alphabet[dist(rng)]);
+    }
+    return out;
+}
 
 static bool str_has_suffix(const std::string & value, const char * suffix) {
     const size_t suffix_len = strlen(suffix);
@@ -128,6 +145,101 @@ static aci_chat_templates_internal * chat_templates_init(const llama_model * mod
     } catch (...) {
         return nullptr;
     }
+}
+
+static common_oaicompat_usage aci_usage(int n_prompt_tokens, int n_decoded, int n_prompt_tokens_cache) {
+    return common_oaicompat_usage {
+        n_prompt_tokens,
+        n_decoded,
+        n_prompt_tokens_cache,
+    };
+}
+
+static json aci_string_bytes(const std::string & text) {
+    json bytes = json::array();
+    for (unsigned char byte : text) {
+        bytes.push_back(byte);
+    }
+    return bytes;
+}
+
+static json aci_build_oaicompat_chat_response(
+        const json & body,
+        const common_chat_msg & msg,
+        const std::string & finish_reason,
+        const json & logprobs_json,
+        int n_prompt_tokens,
+        int n_decoded,
+        int n_prompt_tokens_cache) {
+    common_oaicompat_chat_completion_params params;
+    params.id                 = body.value("__aci_response_id", std::string("chatcmpl_") + aci_random_suffix());
+    params.model              = body.value("model", std::string("unknown"));
+    params.system_fingerprint = std::string(llama_build_info());
+    params.finish_reason      = finish_reason;
+    params.logprobs           = logprobs_json;
+    params.usage              = aci_usage(n_prompt_tokens, n_decoded, n_prompt_tokens_cache);
+    return common_oaicompat_build_chat_completion(params, msg);
+}
+
+static json aci_build_oaicompat_responses_response(
+        const json & body,
+        const common_chat_msg & msg,
+        int n_prompt_tokens,
+        int n_decoded,
+        int n_prompt_tokens_cache) {
+    common_oaicompat_responses_params params;
+    params.id      = body.value("__aci_response_id", std::string("resp_") + aci_random_suffix());
+    params.model   = body.value("model", std::string("unknown"));
+    params.usage   = aci_usage(n_prompt_tokens, n_decoded, n_prompt_tokens_cache);
+    return common_oaicompat_build_responses_response(params, msg, []() {
+        return aci_random_suffix();
+    });
+}
+
+struct aci_oaicompat_stream_state {
+    common_oaicompat_chat_stream_state chat;
+    common_oaicompat_response_stream_state response;
+    bool include_usage = false;
+    bool chat_started = false;
+};
+
+static bool aci_stream_options_include_usage(const json & body) {
+    if (!body.contains("stream_options") || !body.at("stream_options").is_object()) {
+        return false;
+    }
+    const json & options = body.at("stream_options");
+    return options.contains("include_usage")
+        && options.at("include_usage").is_boolean()
+        && options.at("include_usage").get<bool>();
+}
+
+static aci_oaicompat_stream_state aci_make_stream_state(const json & body, bool tool_calls_enabled) {
+    aci_oaicompat_stream_state state;
+    const std::string model   = body.value("model", std::string("unknown"));
+    const std::time_t created = std::time(nullptr);
+
+    state.chat.id                 = body.value("__aci_chat_completion_id", std::string("chatcmpl-") + aci_random_suffix());
+    state.chat.model              = model;
+    state.chat.system_fingerprint = std::string(llama_build_info());
+    state.chat.created            = created;
+
+    state.response.model              = model;
+    state.response.response_id        = body.value("__aci_response_id", std::string("resp_") + aci_random_suffix());
+    state.response.reasoning_id       = body.value("__aci_response_reasoning_id", std::string("rs_") + aci_random_suffix());
+    state.response.message_id         = body.value("__aci_response_message_id", std::string("msg_") + aci_random_suffix());
+    state.response.created            = created;
+    state.response.tool_calls_enabled = tool_calls_enabled;
+
+    state.include_usage = aci_stream_options_include_usage(body);
+    return state;
+}
+
+static bool aci_emit_json_event(
+        aci_stream_callback callback,
+        void * user_data,
+        const json & value) {
+    const std::string payload = value.dump();
+    return callback(ACI_DELTA_JSON_EVENT, payload.c_str(), -1, nullptr, user_data);
 }
 
 /* ---------- session ---------- */
@@ -254,47 +366,53 @@ const char * aci_session_chat(
 
         /* ---- 1. Parse request ---- */
         json body = json::parse(request_json);
+        const std::string response_format = body.value("__aci_response_format", std::string("chat"));
+        json chat_body = response_format == "responses" && body.contains("input")
+            ? common_oaicompat_responses_to_chat_completions(body)
+            : body;
 
         int max_tokens    = -1; // no limit — generate until EOS or context full
         float temperature = 0.7f;
         float top_p       = 0.95f;
         uint32_t seed     = LLAMA_DEFAULT_SEED;
 
-        if (body.contains("max_tokens") && body.at("max_tokens").is_number_integer()) {
-            max_tokens = body.at("max_tokens").get<int>();
+        if (chat_body.contains("max_tokens") && chat_body.at("max_tokens").is_number_integer()) {
+            max_tokens = chat_body.at("max_tokens").get<int>();
+        } else if (chat_body.contains("max_output_tokens") && chat_body.at("max_output_tokens").is_number_integer()) {
+            max_tokens = chat_body.at("max_output_tokens").get<int>();
         }
-        if (body.contains("temperature") && body.at("temperature").is_number()) {
-            temperature = body.at("temperature").get<float>();
+        if (chat_body.contains("temperature") && chat_body.at("temperature").is_number()) {
+            temperature = chat_body.at("temperature").get<float>();
         }
-        if (body.contains("top_p") && body.at("top_p").is_number()) {
-            top_p = body.at("top_p").get<float>();
+        if (chat_body.contains("top_p") && chat_body.at("top_p").is_number()) {
+            top_p = chat_body.at("top_p").get<float>();
         }
-        if (body.contains("seed") && body.at("seed").is_number_integer()) {
-            seed = body.at("seed").get<uint32_t>();
+        if (chat_body.contains("seed") && chat_body.at("seed").is_number_integer()) {
+            seed = chat_body.at("seed").get<uint32_t>();
         }
 
         bool logprobs       = false;
         int  top_logprobs   = 0;
 
-        if (body.contains("logprobs") && body.at("logprobs").is_boolean()) {
-            logprobs = body.at("logprobs").get<bool>();
+        if (chat_body.contains("logprobs") && chat_body.at("logprobs").is_boolean()) {
+            logprobs = chat_body.at("logprobs").get<bool>();
         }
-        if (body.contains("top_logprobs") && body.at("top_logprobs").is_number_integer()) {
-            top_logprobs = std::min(body.at("top_logprobs").get<int>(), 20);
+        if (chat_body.contains("top_logprobs") && chat_body.at("top_logprobs").is_number_integer()) {
+            top_logprobs = std::min(chat_body.at("top_logprobs").get<int>(), 20);
             if (top_logprobs > 0) logprobs = true;
         }
 
         std::string user_grammar;
-        if (body.contains("grammar") && body.at("grammar").is_string()) {
-            user_grammar = body.at("grammar").get<std::string>();
+        if (chat_body.contains("grammar") && chat_body.at("grammar").is_string()) {
+            user_grammar = chat_body.at("grammar").get<std::string>();
         }
 
         std::vector<std::string> stop_sequences;
-        if (body.contains("stop")) {
-            if (body.at("stop").is_string()) {
-                stop_sequences.push_back(body.at("stop").get<std::string>());
-            } else if (body.at("stop").is_array()) {
-                for (const auto & s : body.at("stop")) {
+        if (chat_body.contains("stop")) {
+            if (chat_body.at("stop").is_string()) {
+                stop_sequences.push_back(chat_body.at("stop").get<std::string>());
+            } else if (chat_body.at("stop").is_array()) {
+                for (const auto & s : chat_body.at("stop")) {
                     if (s.is_string()) stop_sequences.push_back(s.get<std::string>());
                 }
             }
@@ -305,24 +423,27 @@ const char * aci_session_chat(
         inputs.use_jinja = true;
         inputs.reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
         inputs.enable_thinking  = common_chat_templates_support_enable_thinking(session->tmpls->ptr.get());
+        if (chat_body.contains("enable_thinking") && chat_body.at("enable_thinking").is_boolean()) {
+            inputs.enable_thinking = chat_body.at("enable_thinking").get<bool>();
+        }
 
-        if (body.contains("messages")) {
-            inputs.messages = common_chat_msgs_parse_oaicompat(body.at("messages"));
+        if (chat_body.contains("messages")) {
+            inputs.messages = common_chat_msgs_parse_oaicompat(chat_body.at("messages"));
         }
-        if (body.contains("tools") && !body.at("tools").is_null() && body.at("tools").is_array()) {
-            inputs.tools = common_chat_tools_parse_oaicompat(body.at("tools"));
+        if (chat_body.contains("tools") && !chat_body.at("tools").is_null() && chat_body.at("tools").is_array()) {
+            inputs.tools = common_chat_tools_parse_oaicompat(chat_body.at("tools"));
         }
-        if (body.contains("tool_choice") && body.at("tool_choice").is_string()) {
+        if (chat_body.contains("tool_choice") && chat_body.at("tool_choice").is_string()) {
             inputs.tool_choice = common_chat_tool_choice_parse_oaicompat(
-                body.at("tool_choice").get<std::string>());
+                chat_body.at("tool_choice").get<std::string>());
         }
-        if (body.contains("parallel_tool_calls")) {
-            inputs.parallel_tool_calls = body.at("parallel_tool_calls").get<bool>();
+        if (chat_body.contains("parallel_tool_calls")) {
+            inputs.parallel_tool_calls = chat_body.at("parallel_tool_calls").get<bool>();
         }
         // Pass json_schema through template inputs so the template system can
         // handle grammar + reasoning correctly (same as llama.cpp server).
-        if (body.contains("json_schema") && body.at("json_schema").is_object()) {
-            inputs.json_schema = body.at("json_schema").dump();
+        if (chat_body.contains("json_schema") && chat_body.at("json_schema").is_object()) {
+            inputs.json_schema = chat_body.at("json_schema").dump();
         }
 
         /* ---- 3. Apply template ---- */
@@ -332,6 +453,8 @@ const char * aci_session_chat(
             stop_sequences.push_back(stop);
         }
         bool has_tools = !inputs.tools.empty() && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE;
+        const bool raw_oaicompat_stream = callback && (response_format == "chat" || response_format == "responses");
+        aci_oaicompat_stream_state stream_state = aci_make_stream_state(chat_body, has_tools);
 
         /* ---- 4. Tokenize ---- */
         std::vector<llama_token> new_tokens = common_tokenize(ctx, chat_params.prompt, true, true);
@@ -355,6 +478,7 @@ const char * aci_session_chat(
         const int n_batch = (int)llama_n_batch(ctx);
         const llama_seq_id sid = session->seq_id;
         bool use_mtp = session->spec && session->ctx_mtp && n_new > 1 && max_tokens > 1 && !logprobs;
+        int n_prompt_tokens_cache = 0;
 
         auto decode_prompt_normal = [&]() -> const char * {
             /* ---- 5. KV cache reuse ---- */
@@ -378,6 +502,7 @@ const char * aci_session_chat(
             }
 
             /* ---- 6. Decode new tokens ---- */
+            n_prompt_tokens_cache = (int)n_common;
             const int n_to_decode = n_new - (int)n_common;
 
             if (n_to_decode > 0) {
@@ -414,6 +539,7 @@ const char * aci_session_chat(
             auto * mem_mtp = llama_get_memory(session->ctx_mtp);
             if (mem_mtp) llama_memory_seq_rm(mem_mtp, sid, -1, -1);
 
+            n_prompt_tokens_cache = 0;
             session->cached_tokens.assign(new_tokens.begin(), new_tokens.end() - 1);
             const int n_to_decode = (int)session->cached_tokens.size();
 
@@ -520,6 +646,7 @@ const char * aci_session_chat(
         }
 
         common_chat_msg prev_msg; // empty initial state for diff computation
+        std::vector<std::string> generated_tool_call_ids;
 
         /* ---- 9. Generate ---- */
         struct token_logprob {
@@ -535,6 +662,35 @@ const char * aci_session_chat(
         bool cancelled  = false;
         bool hit_stop   = false;
         std::string finish_reason = "stop";
+
+        auto chat_logprobs_for_delta = [](const token_logprob & tlp, const json & delta) -> json {
+            if (!delta.contains("content") || !delta.at("content").is_string()) {
+                return nullptr;
+            }
+
+            const std::string content_delta = delta.at("content").get<std::string>();
+            if (content_delta.empty()) {
+                return nullptr;
+            }
+
+            json top_arr = json::array();
+            for (const auto & [tid, ttext, tlp_val] : tlp.top) {
+                top_arr.push_back({
+                    {"token",   ttext},
+                    {"bytes",   aci_string_bytes(ttext)},
+                    {"logprob", tlp_val},
+                });
+            }
+
+            return json {
+                {"content", json::array({ json {
+                    {"token",        content_delta},
+                    {"bytes",        aci_string_bytes(content_delta)},
+                    {"logprob",      tlp.logprob},
+                    {"top_logprobs", top_arr},
+                }})},
+            };
+        };
 
         auto emit_token = [&](llama_token new_token, bool update_cache) -> bool {
             if (llama_vocab_is_eog(vocab, new_token)) return false;
@@ -578,36 +734,75 @@ const char * aci_session_chat(
 
             // Incremental parse + streaming diffs
             if (callback) {
-                common_chat_msg msg_new = common_chat_parse(generated_text, false, parser_params);
+                common_chat_msg msg_new = common_chat_parse(generated_text, true, parser_params);
+                msg_new.set_tool_call_ids(generated_tool_call_ids, []() { return aci_random_suffix(12); });
                 auto diffs = common_chat_msg_diff::compute_diffs(prev_msg, msg_new);
-                for (const auto & diff : diffs) {
-                    if (!diff.reasoning_content_delta.empty()) {
-                        if (!callback(ACI_DELTA_REASONING, diff.reasoning_content_delta.c_str(), -1, nullptr, user_data)) {
+
+                if (raw_oaicompat_stream && response_format == "chat") {
+                    if (!stream_state.chat_started && n_generated == 1) {
+                        if (!aci_emit_json_event(callback, user_data, common_oaicompat_build_chat_stream_chunk(
+                                    stream_state.chat,
+                                    json { {"role", "assistant"}, {"content", nullptr} },
+                                    nullptr))) {
+                            cancelled = true;
+                        }
+                        stream_state.chat_started = true;
+                    }
+                    for (const auto & diff : diffs) {
+                        json delta = common_chat_msg_diff_to_json_oaicompat(diff);
+                        if (delta.empty()) {
+                            continue;
+                        }
+                        json chunk_logprobs = nullptr;
+                        if (logprobs && !token_logprobs.empty()) {
+                            chunk_logprobs = chat_logprobs_for_delta(token_logprobs.back(), delta);
+                        }
+                        if (!aci_emit_json_event(callback, user_data, common_oaicompat_build_chat_stream_chunk(
+                                    stream_state.chat, delta, nullptr, nullptr, chunk_logprobs))) {
                             cancelled = true;
                             break;
                         }
                     }
-                    if (!diff.content_delta.empty()) {
-                        if (!callback(ACI_DELTA_TEXT, diff.content_delta.c_str(), -1, nullptr, user_data)) {
+                } else if (raw_oaicompat_stream && response_format == "responses") {
+                    for (const json & event : common_oaicompat_build_response_partial_events(
+                                stream_state.response,
+                                n_generated,
+                                diffs)) {
+                        if (!aci_emit_json_event(callback, user_data, event)) {
                             cancelled = true;
                             break;
                         }
                     }
-                    if (!diff.tool_call_delta.name.empty()) {
-                        std::string tc_id = diff.tool_call_delta.id.empty()
-                            ? ("call_" + std::to_string(diff.tool_call_index))
-                            : diff.tool_call_delta.id;
-                        if (!callback(ACI_DELTA_TOOL_START, diff.tool_call_delta.name.c_str(),
-                                      (int)diff.tool_call_index, tc_id.c_str(), user_data)) {
-                            cancelled = true;
-                            break;
+                } else {
+                    for (const auto & diff : diffs) {
+                        if (!diff.reasoning_content_delta.empty()) {
+                            if (!callback(ACI_DELTA_REASONING, diff.reasoning_content_delta.c_str(), -1, nullptr, user_data)) {
+                                cancelled = true;
+                                break;
+                            }
                         }
-                    }
-                    if (!diff.tool_call_delta.arguments.empty()) {
-                        if (!callback(ACI_DELTA_TOOL_ARGS, diff.tool_call_delta.arguments.c_str(),
-                                      (int)diff.tool_call_index, nullptr, user_data)) {
-                            cancelled = true;
-                            break;
+                        if (!diff.content_delta.empty()) {
+                            if (!callback(ACI_DELTA_TEXT, diff.content_delta.c_str(), -1, nullptr, user_data)) {
+                                cancelled = true;
+                                break;
+                            }
+                        }
+                        if (!diff.tool_call_delta.name.empty()) {
+                            std::string tc_id = diff.tool_call_delta.id.empty()
+                                ? ("call_" + std::to_string(diff.tool_call_index))
+                                : diff.tool_call_delta.id;
+                            if (!callback(ACI_DELTA_TOOL_START, diff.tool_call_delta.name.c_str(),
+                                        (int)diff.tool_call_index, tc_id.c_str(), user_data)) {
+                                cancelled = true;
+                                break;
+                            }
+                        }
+                        if (!diff.tool_call_delta.arguments.empty()) {
+                            if (!callback(ACI_DELTA_TOOL_ARGS, diff.tool_call_delta.arguments.c_str(),
+                                        (int)diff.tool_call_index, nullptr, user_data)) {
+                                cancelled = true;
+                                break;
+                            }
                         }
                     }
                 }
@@ -781,69 +976,62 @@ const char * aci_session_chat(
 
         /* ---- 10. Parse output ---- */
         common_chat_msg parsed = common_chat_parse(generated_text, false, parser_params);
+        parsed.set_tool_call_ids(generated_tool_call_ids, []() { return aci_random_suffix(12); });
 
         if (!parsed.tool_calls.empty()) finish_reason = "tool_calls";
 
-        /* ---- 10. Response JSON ---- */
-        json message;
-        message["role"] = "assistant";
-
-        if (!parsed.tool_calls.empty()) {
-            message["content"] = parsed.content.empty() ? json(nullptr) : json(parsed.content);
-
-            json tool_calls_arr = json::array();
-            int tc_index = 0;
-            for (const auto & tc : parsed.tool_calls) {
-                json tc_obj;
-                tc_obj["id"]   = tc.id.empty() ? ("call_" + std::to_string(tc_index)) : tc.id;
-                tc_obj["type"] = "function";
-                tc_obj["function"] = {{"name", tc.name}, {"arguments", tc.arguments}};
-                tool_calls_arr.push_back(std::move(tc_obj));
-                tc_index++;
+        if (raw_oaicompat_stream) {
+            if (response_format == "chat") {
+                (void) aci_emit_json_event(callback, user_data, common_oaicompat_build_chat_stream_chunk(
+                            stream_state.chat,
+                            json::object(),
+                            finish_reason));
+                if (stream_state.include_usage) {
+                    (void) aci_emit_json_event(callback, user_data, common_oaicompat_build_chat_stream_usage_chunk(
+                                stream_state.chat,
+                                common_oaicompat_usage_json_chat(aci_usage(n_new, n_generated, n_prompt_tokens_cache))));
+                }
+            } else if (response_format == "responses") {
+                for (const json & event : common_oaicompat_build_response_final_events(
+                            stream_state.response,
+                            parsed,
+                            aci_usage(n_new, n_generated, n_prompt_tokens_cache))) {
+                    (void) aci_emit_json_event(callback, user_data, event);
+                }
             }
-            message["tool_calls"] = std::move(tool_calls_arr);
-        } else {
-            message["content"] = parsed.content;
         }
 
-        if (!parsed.reasoning_content.empty()) {
-            message["reasoning_content"] = parsed.reasoning_content;
-        }
-
-        json response;
-        response["id"]      = "chatcmpl-aci";
-        response["object"]  = "chat.completion";
-        json choice;
-        choice["index"] = 0;
-        choice["message"] = std::move(message);
-        choice["finish_reason"] = finish_reason;
-
+        /* ---- 10. Response JSON ---- */
         if (logprobs && !token_logprobs.empty()) {
             json lp_content = json::array();
             for (const auto & tlp : token_logprobs) {
                 json entry;
                 entry["token"]   = tlp.text;
+                entry["bytes"]   = aci_string_bytes(tlp.text);
                 entry["logprob"] = tlp.logprob;
                 json top_arr = json::array();
                 for (const auto & [tid, ttext, tlp_val] : tlp.top) {
-                    top_arr.push_back({{"token", ttext}, {"logprob", tlp_val}});
+                    top_arr.push_back({
+                        {"token",   ttext},
+                        {"bytes",   aci_string_bytes(ttext)},
+                        {"logprob", tlp_val},
+                    });
                 }
                 entry["top_logprobs"] = std::move(top_arr);
                 lp_content.push_back(std::move(entry));
             }
-            choice["logprobs"] = {{"content", std::move(lp_content)}};
+            json logprobs_json = {{"content", std::move(lp_content)}};
+            json response = response_format == "responses"
+                ? aci_build_oaicompat_responses_response(body, parsed, n_new, n_generated, n_prompt_tokens_cache)
+                : aci_build_oaicompat_chat_response(body, parsed, finish_reason, logprobs_json, n_new, n_generated, n_prompt_tokens_cache);
+            return heap_strdup(response.dump());
         } else {
-            choice["logprobs"] = nullptr;
+            json logprobs_json = nullptr;
+            json response = response_format == "responses"
+                ? aci_build_oaicompat_responses_response(body, parsed, n_new, n_generated, n_prompt_tokens_cache)
+                : aci_build_oaicompat_chat_response(body, parsed, finish_reason, logprobs_json, n_new, n_generated, n_prompt_tokens_cache);
+            return heap_strdup(response.dump());
         }
-
-        response["choices"] = json::array({std::move(choice)});
-        response["usage"] = {
-            {"prompt_tokens", n_new},
-            {"completion_tokens", n_generated},
-            {"total_tokens", n_new + n_generated}
-        };
-
-        return heap_strdup(response.dump());
 
     } catch (const std::exception & e) {
         json err; err["error"] = std::string("aci_session_chat: ") + e.what();

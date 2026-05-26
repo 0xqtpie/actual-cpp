@@ -42,6 +42,62 @@ static void test_responses_nonstream_omits_message_output_for_tool_calls(testing
     t.assert_equal("tool-call item should be preserved", std::string("function_call"), output.at(0).at("type").get<std::string>());
 }
 
+static void test_responses_nonstream_preserves_reasoning_output(testing & t) {
+    server_task_result_cmpl_final result;
+    result.oai_resp_id = "resp_test";
+    result.oaicompat_model = "test-model";
+    result.oaicompat_msg.role = "assistant";
+    result.oaicompat_msg.reasoning_content = "I should add the numbers.";
+    result.oaicompat_msg.content = "4";
+
+    const json response = result.to_json_oaicompat_resp();
+    const json & output = response.at("output");
+
+    t.assert_equal("reasoning plus final text should produce two output items", size_t(2), output.size());
+    t.assert_equal("reasoning item should be first", std::string("reasoning"), output.at(0).at("type").get<std::string>());
+    t.assert_equal("reasoning content should not be dropped",
+            std::string("I should add the numbers."),
+            output.at(0).at("content").at(0).at("text").get<std::string>());
+    t.assert_equal("final text should remain a message", std::string("message"), output.at(1).at("type").get<std::string>());
+}
+
+static void test_responses_stream_preserves_reasoning_output(testing & t) {
+    server_task_result_cmpl_final result;
+    result.oai_resp_id = "resp_test";
+    result.oai_resp_reasoning_id = "rs_test";
+    result.oai_resp_message_id = "msg_test";
+    result.oaicompat_model = "test-model";
+    result.oaicompat_msg.role = "assistant";
+    result.oaicompat_msg.reasoning_content = "I should add the numbers.";
+    result.oaicompat_msg.content = "4";
+
+    const json events = result.to_json_oaicompat_resp_stream();
+
+    bool saw_reasoning_done = false;
+    bool saw_reasoning_in_completed_response = false;
+    for (const auto & event : events) {
+        if (event.at("event") == "response.output_item.done") {
+            const auto & item = event.at("data").at("item");
+            if (item.at("type") == "reasoning") {
+                saw_reasoning_done = true;
+                t.assert_equal("stream reasoning content should not be dropped",
+                        std::string("I should add the numbers."),
+                        item.at("content").at(0).at("text").get<std::string>());
+            }
+        }
+        if (event.at("event") == "response.completed") {
+            for (const auto & item : event.at("data").at("response").at("output")) {
+                if (item.at("type") == "reasoning") {
+                    saw_reasoning_in_completed_response = true;
+                }
+            }
+        }
+    }
+
+    t.assert_true("responses stream should emit a completed reasoning item", saw_reasoning_done);
+    t.assert_true("completed response should include reasoning item", saw_reasoning_in_completed_response);
+}
+
 static void test_responses_stream_partial_suppresses_text_deltas_when_tools_enabled(testing & t) {
     server_task_result_cmpl_partial result;
     result.n_decoded = 1;
@@ -101,6 +157,8 @@ int main() {
     testing t;
 
     t.test("responses non-stream canonicalizes mixed tool turn", test_responses_nonstream_omits_message_output_for_tool_calls);
+    t.test("responses non-stream preserves reasoning output", test_responses_nonstream_preserves_reasoning_output);
+    t.test("responses stream preserves reasoning output", test_responses_stream_preserves_reasoning_output);
     t.test("responses stream suppresses text before tool calls", test_responses_stream_partial_suppresses_text_deltas_when_tools_enabled);
     t.test("responses stream backfills deferred message start", test_responses_stream_backfills_message_start_when_text_was_deferred);
 
