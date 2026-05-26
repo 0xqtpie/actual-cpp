@@ -219,7 +219,13 @@ if (LLAMA_BUILD_COMMON AND LLAMA_BUILD_TOOLS)
 endif()
 
 if (LLAMA_BUILD_APP)
-    add_subdirectory(app)
+    if (NOT LLAMA_BUILD_TOOLS)
+        # app/llama.cpp links against the *-impl libraries defined in tools/,
+        # so without tools the unified binary cannot be built.
+        message(STATUS "LLAMA_BUILD_APP requires LLAMA_BUILD_TOOLS — skipping app/")
+    else()
+        add_subdirectory(app)
+    endif()
 endif()
 
 # Automatically add all files from the 'licenses' directory
