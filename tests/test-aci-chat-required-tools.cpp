@@ -40,7 +40,8 @@ static bool stream_callback(
 static void usage(const char * argv0) {
     std::fprintf(stderr,
             "usage: %s -m MODEL [--ctx N] [--ngl N] [--threads N] "
-            "[--max-tokens N] [--cancel-after-keepalives N]\n",
+            "[--max-tokens N] [--cancel-after-keepalives N] [--print-response] "
+            "[--long-payload-items N] [--min-completion-tokens N]\n",
             argv0);
 }
 
@@ -51,6 +52,9 @@ int main(int argc, char ** argv) {
     int n_threads = 4;
     int max_tokens = -1;
     int cancel_after_keepalives = 0;
+    int long_payload_items = 0;
+    int min_completion_tokens = 0;
+    bool print_response = false;
 
     for (int i = 1; i < argc; i++) {
         if (std::strcmp(argv[i], "-m") == 0 && i + 1 < argc) {
@@ -65,6 +69,12 @@ int main(int argc, char ** argv) {
             max_tokens = std::stoi(argv[++i]);
         } else if (std::strcmp(argv[i], "--cancel-after-keepalives") == 0 && i + 1 < argc) {
             cancel_after_keepalives = std::stoi(argv[++i]);
+        } else if (std::strcmp(argv[i], "--print-response") == 0) {
+            print_response = true;
+        } else if (std::strcmp(argv[i], "--long-payload-items") == 0 && i + 1 < argc) {
+            long_payload_items = std::stoi(argv[++i]);
+        } else if (std::strcmp(argv[i], "--min-completion-tokens") == 0 && i + 1 < argc) {
+            min_completion_tokens = std::stoi(argv[++i]);
         } else {
             usage(argv[0]);
             return 1;
@@ -112,30 +122,65 @@ int main(int argc, char ** argv) {
         return 1;
     }
 
-    json req = {
-        {"messages", json::array({{
-            {"role", "user"},
-            {"content", "Call get_weather for Boston using celsius. Do not explain."},
-        }})},
-        {"temperature", 0.0},
-        {"tools", json::array({{
-            {"type", "function"},
-            {"function", {
-                {"name", "get_weather"},
-                {"description", "Get the current weather for a city."},
-                {"parameters", {
-                    {"type", "object"},
-                    {"properties", {
-                        {"location", {{"type", "string"}}},
-                        {"unit", {{"type", "string"}, {"enum", json::array({"celsius", "fahrenheit"})}}},
+    json req;
+    if (long_payload_items > 0) {
+        json properties = json::object();
+        json required = json::array();
+        for (int i = 0; i < long_payload_items; ++i) {
+            const std::string item_name = "item_" + std::to_string(i);
+            properties[item_name] = {
+                {"type", "integer"},
+            };
+            required.push_back(item_name);
+        }
+
+        req = {
+            {"messages", json::array({{
+                {"role", "user"},
+                {"content", "Call submit_payload with its required parameters. Do not explain."},
+            }})},
+            {"temperature", 0.0},
+            {"tools", json::array({{
+                {"type", "function"},
+                {"function", {
+                    {"name", "submit_payload"},
+                    {"description", "Submit the required payload."},
+                    {"parameters", {
+                        {"type", "object"},
+                        {"properties", properties},
+                        {"required", required},
+                        {"additionalProperties", false},
                     }},
-                    {"required", json::array({"location", "unit"})},
-                    {"additionalProperties", false},
                 }},
-            }},
-        }})},
-        {"tool_choice", "required"},
-    };
+            }})},
+            {"tool_choice", "required"},
+        };
+    } else {
+        req = {
+            {"messages", json::array({{
+                {"role", "user"},
+                {"content", "Call get_weather for Boston using celsius. Do not explain."},
+            }})},
+            {"temperature", 0.0},
+            {"tools", json::array({{
+                {"type", "function"},
+                {"function", {
+                    {"name", "get_weather"},
+                    {"description", "Get the current weather for a city."},
+                    {"parameters", {
+                        {"type", "object"},
+                        {"properties", {
+                            {"location", {{"type", "string"}}},
+                            {"unit", {{"type", "string"}, {"enum", json::array({"celsius", "fahrenheit"})}}},
+                        }},
+                        {"required", json::array({"location", "unit"})},
+                        {"additionalProperties", false},
+                    }},
+                }},
+            }})},
+            {"tool_choice", "required"},
+        };
+    }
     if (max_tokens >= 0) {
         req["max_tokens"] = max_tokens;
     }
@@ -173,20 +218,61 @@ int main(int argc, char ** argv) {
 
     const std::string finish_reason =
         response["choices"][0].value("finish_reason", std::string());
+    const int completion_tokens = response.value("usage", json::object())
+        .value("completion_tokens", -1);
+    const json tool_calls_json = response["choices"][0]["message"]
+        .value("tool_calls", json::array());
+    const int tool_calls = (int)tool_calls_json.size();
+
+    std::fprintf(stdout,
+            "finish_reason=%s completion_tokens=%d tool_calls=%d keepalives=%d elapsed_ms=%lld payload_items=%d model=%s\n",
+            finish_reason.c_str(),
+            completion_tokens,
+            tool_calls,
+            state.keepalives,
+            (long long)elapsed_ms,
+            long_payload_items,
+            model_path.c_str());
+    std::fflush(stdout);
 
     if (cancel_after_keepalives > 0) {
         assert(state.keepalives >= cancel_after_keepalives);
         assert(finish_reason == "cancelled");
     } else {
-        assert(finish_reason == "tool_calls" || finish_reason == "length" || finish_reason == "stop");
+        assert(finish_reason == "tool_calls");
+        assert(tool_calls_json.size() == 1);
+        const json & tool_call = tool_calls_json.at(0);
+        assert(tool_call.value("type", std::string()) == "function");
+        const std::string tool_name = tool_call.at("function").value("name", std::string());
+        const json args = json::parse(tool_call.at("function").value("arguments", std::string("{}")));
+        if (long_payload_items > 0) {
+            assert(tool_name == "submit_payload");
+            if (!args.is_object() || (int)args.size() != long_payload_items) {
+                std::fprintf(stderr,
+                        "payload mismatch: expected_items=%d actual_items=%zu is_object=%d\n",
+                        long_payload_items,
+                        args.is_object() ? args.size() : 0,
+                        args.is_object() ? 1 : 0);
+                return 1;
+            }
+            for (int i = 0; i < long_payload_items; ++i) {
+                const std::string item_name = "item_" + std::to_string(i);
+                assert(args.contains(item_name));
+                assert(args.at(item_name).is_number_integer());
+            }
+            if (min_completion_tokens > 0) {
+                assert(completion_tokens >= min_completion_tokens);
+            }
+        } else {
+            assert(tool_name == "get_weather");
+            assert(args.value("unit", std::string()) == "celsius");
+            assert(args.value("location", std::string()).find("Boston") != std::string::npos);
+        }
     }
 
-    std::fprintf(stdout,
-            "finish_reason=%s keepalives=%d elapsed_ms=%lld model=%s\n",
-            finish_reason.c_str(),
-            state.keepalives,
-            (long long)elapsed_ms,
-            model_path.c_str());
+    if (print_response) {
+        std::fprintf(stdout, "%s\n", response.dump(2).c_str());
+    }
 
     aci_session_free(session);
     llama_free(ctx);

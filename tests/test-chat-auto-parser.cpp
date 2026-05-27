@@ -57,6 +57,7 @@ static void test_seed_oss_tool_with_reasoning(testing & t);
 static void test_nemotron_analysis(testing & t);
 static void test_nemotron_reasoning_detection(testing & t);
 static void test_nemotron_tool_format(testing & t);
+static void test_nemotron_required_tool_parser(testing & t);
 
 // CohereForAI template analysis tests
 static void test_cohere_reasoning_detection(testing & t);
@@ -1306,6 +1307,7 @@ static common_chat_template load_nemotron_template(testing & t) {
 static void test_nemotron_analysis(testing & t) {
     t.test("Nemotron reasoning detection", test_nemotron_reasoning_detection);
     t.test("Nemotron tool format", test_nemotron_tool_format);
+    t.test("Nemotron required tool parser", test_nemotron_required_tool_parser);
 }
 
 static void test_nemotron_reasoning_detection(testing & t) {
@@ -1376,6 +1378,62 @@ static void test_nemotron_tool_format(testing & t) {
 
     // Verify tool support
     t.assert_true("should support tools", analysis.jinja_caps.supports_tools);
+}
+
+static void test_nemotron_required_tool_parser(testing & t) {
+    common_chat_template tmpl = load_nemotron_template(t);
+
+    generation_params params;
+    params.messages = json::array({
+        json{
+            { "role", "user" },
+            { "content", "Call the test function." },
+        },
+    });
+    params.tools = build_tools_definition();
+    params.tool_choice = COMMON_CHAT_TOOL_CHOICE_REQUIRED;
+    params.add_generation_prompt = true;
+    params.enable_thinking = true;
+    params.reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
+
+    auto chat_params = peg_generator::generate_parser(tmpl, params);
+
+    common_peg_arena parser;
+    parser.load(chat_params.parser);
+
+    common_chat_parser_params parser_params(chat_params);
+    parser_params.parser = parser;
+    parser_params.parse_tool_calls = true;
+
+    const std::string tool_call =
+        "</think>\n"
+        "<tool_call>\n"
+        "<function=test_function_name>\n"
+        "<parameter=param1>\n"
+        "value1\n"
+        "</parameter>\n"
+        "<parameter=param2>\n"
+        "value2\n"
+        "</parameter>\n"
+        "</function>\n"
+        "</tool_call>";
+
+    common_chat_msg msg = common_chat_parse(tool_call, false, parser_params);
+    t.assert_equal("content should stay empty", "", msg.content);
+    t.assert_equal("reasoning should stay empty", "", msg.reasoning_content);
+    t.assert_equal("tool calls count", 1u, msg.tool_calls.size());
+    if (!msg.tool_calls.empty()) {
+        t.assert_equal("tool name", "test_function_name", msg.tool_calls[0].name);
+        t.assert_equal("tool args", R"({"param1":"value1","param2":"value2"})", msg.tool_calls[0].arguments);
+    }
+
+    bool rejected_prefixed_reasoning = false;
+    try {
+        (void) common_chat_parse("I should think first.\n" + tool_call, false, parser_params);
+    } catch (const std::exception &) {
+        rejected_prefixed_reasoning = true;
+    }
+    t.assert_true("required tool parser rejects generated reasoning before tool call", rejected_prefixed_reasoning);
 }
 
 static common_chat_template load_cohere_template(testing & t) {
@@ -2091,4 +2149,3 @@ static void test_tagged_args_with_embedded_quotes(testing & t) {
         }
     }
 }
-

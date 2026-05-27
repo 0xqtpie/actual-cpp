@@ -41,7 +41,6 @@ static char * heap_strdup(const std::string & s) {
 }
 
 static constexpr int32_t ACI_MTP_DRAFT_TOKENS = 16;
-static constexpr int32_t ACI_REQUIRED_TOOL_DEFAULT_MAX_TOKENS = 512;
 
 static std::string aci_random_suffix(size_t len = 24) {
     static constexpr char alphabet[] = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
@@ -383,17 +382,14 @@ const char * aci_session_chat_with_abort(
             : body;
 
         int max_tokens          = -1; // no limit — generate until EOS or context full
-        bool max_tokens_explicit = false;
         float temperature       = 0.7f;
         float top_p             = 0.95f;
         uint32_t seed           = LLAMA_DEFAULT_SEED;
 
         if (chat_body.contains("max_tokens") && chat_body.at("max_tokens").is_number_integer()) {
             max_tokens = chat_body.at("max_tokens").get<int>();
-            max_tokens_explicit = true;
         } else if (chat_body.contains("max_output_tokens") && chat_body.at("max_output_tokens").is_number_integer()) {
             max_tokens = chat_body.at("max_output_tokens").get<int>();
-            max_tokens_explicit = true;
         }
         if (chat_body.contains("temperature") && chat_body.at("temperature").is_number()) {
             temperature = chat_body.at("temperature").get<float>();
@@ -498,10 +494,6 @@ const char * aci_session_chat_with_abort(
         const int n_ctx_train = (int)llama_model_n_ctx_train(session->model);
         const int n_ctx_pool  = (int)llama_n_ctx(ctx);
         const int n_ctx = std::min(n_ctx_train, n_ctx_pool);
-
-        if (!max_tokens_explicit && has_tools && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED) {
-            max_tokens = ACI_REQUIRED_TOOL_DEFAULT_MAX_TOKENS;
-        }
 
         // -1 = no limit (generate until EOS or context full), matching llama.cpp
         if (max_tokens < 0 || n_new + max_tokens > n_ctx) {
@@ -1069,7 +1061,9 @@ const char * aci_session_chat_with_abort(
         common_chat_msg parsed = common_chat_parse(generated_text, false, parser_params);
         parsed.set_tool_call_ids(generated_tool_call_ids, []() { return aci_random_suffix(12); });
 
-        if (!cancelled && !parsed.tool_calls.empty()) finish_reason = "tool_calls";
+        if (!cancelled && finish_reason != "length" && !parsed.tool_calls.empty()) {
+            finish_reason = "tool_calls";
+        }
 
         if (raw_oaicompat_stream && !cancelled) {
             if (response_format == "chat") {
