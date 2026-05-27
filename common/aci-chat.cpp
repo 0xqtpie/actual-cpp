@@ -41,6 +41,7 @@ static char * heap_strdup(const std::string & s) {
 }
 
 static constexpr int32_t ACI_MTP_DRAFT_TOKENS = 16;
+static constexpr int32_t ACI_REQUIRED_TOOL_DEFAULT_MAX_TOKENS = 512;
 
 static std::string aci_random_suffix(size_t len = 24) {
     static constexpr char alphabet[] = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
@@ -355,6 +356,16 @@ const char * aci_session_chat(
         const char * request_json,
         aci_stream_callback callback,
         void * user_data) {
+    return aci_session_chat_with_abort(session, request_json, callback, user_data, nullptr, nullptr);
+}
+
+const char * aci_session_chat_with_abort(
+        aci_session * session,
+        const char * request_json,
+        aci_stream_callback callback,
+        void * stream_user_data,
+        aci_abort_callback abort_callback,
+        void * abort_user_data) {
     try {
         if (!session || !session->ctx || !session->model || !session->tmpls || !request_json) {
             return nullptr;
@@ -371,15 +382,18 @@ const char * aci_session_chat(
             ? common_oaicompat_responses_to_chat_completions(body)
             : body;
 
-        int max_tokens    = -1; // no limit — generate until EOS or context full
-        float temperature = 0.7f;
-        float top_p       = 0.95f;
-        uint32_t seed     = LLAMA_DEFAULT_SEED;
+        int max_tokens          = -1; // no limit — generate until EOS or context full
+        bool max_tokens_explicit = false;
+        float temperature       = 0.7f;
+        float top_p             = 0.95f;
+        uint32_t seed           = LLAMA_DEFAULT_SEED;
 
         if (chat_body.contains("max_tokens") && chat_body.at("max_tokens").is_number_integer()) {
             max_tokens = chat_body.at("max_tokens").get<int>();
+            max_tokens_explicit = true;
         } else if (chat_body.contains("max_output_tokens") && chat_body.at("max_output_tokens").is_number_integer()) {
             max_tokens = chat_body.at("max_output_tokens").get<int>();
+            max_tokens_explicit = true;
         }
         if (chat_body.contains("temperature") && chat_body.at("temperature").is_number()) {
             temperature = chat_body.at("temperature").get<float>();
@@ -455,6 +469,25 @@ const char * aci_session_chat(
         bool has_tools = !inputs.tools.empty() && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE;
         const bool raw_oaicompat_stream = callback && (response_format == "chat" || response_format == "responses");
         aci_oaicompat_stream_state stream_state = aci_make_stream_state(chat_body, has_tools);
+        bool cancelled = false;
+        std::string finish_reason = "stop";
+
+        auto should_cancel = [&]() -> bool {
+            if (cancelled) {
+                return true;
+            }
+            if (abort_callback && abort_callback(abort_user_data)) {
+                cancelled = true;
+                finish_reason = "cancelled";
+                return true;
+            }
+            if (callback && !callback(ACI_DELTA_KEEPALIVE, "", -1, nullptr, stream_user_data)) {
+                cancelled = true;
+                finish_reason = "cancelled";
+                return true;
+            }
+            return false;
+        };
 
         /* ---- 4. Tokenize ---- */
         std::vector<llama_token> new_tokens = common_tokenize(ctx, chat_params.prompt, true, true);
@@ -465,6 +498,10 @@ const char * aci_session_chat(
         const int n_ctx_train = (int)llama_model_n_ctx_train(session->model);
         const int n_ctx_pool  = (int)llama_n_ctx(ctx);
         const int n_ctx = std::min(n_ctx_train, n_ctx_pool);
+
+        if (!max_tokens_explicit && has_tools && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED) {
+            max_tokens = ACI_REQUIRED_TOOL_DEFAULT_MAX_TOKENS;
+        }
 
         // -1 = no limit (generate until EOS or context full), matching llama.cpp
         if (max_tokens < 0 || n_new + max_tokens > n_ctx) {
@@ -508,6 +545,10 @@ const char * aci_session_chat(
             if (n_to_decode > 0) {
                 llama_batch batch = llama_batch_init(n_batch, 0, 1);
                 for (int i = 0; i < n_to_decode; i += n_batch) {
+                    if (should_cancel()) {
+                        llama_batch_free(batch);
+                        return nullptr;
+                    }
                     int n_tokens = std::min(n_batch, n_to_decode - i);
                     batch.n_tokens = 0;
                     for (int j = 0; j < n_tokens; j++) {
@@ -521,9 +562,17 @@ const char * aci_session_chat(
                     }
                     int rc = llama_decode(ctx, batch);
                     if (rc != 0) {
+                        if (rc == 2 && should_cancel()) {
+                            llama_batch_free(batch);
+                            return nullptr;
+                        }
                         llama_batch_free(batch);
                         json err; err["error"] = "llama_decode failed (rc=" + std::to_string(rc) + ")";
                         return heap_strdup(err.dump());
+                    }
+                    if (should_cancel()) {
+                        llama_batch_free(batch);
+                        return nullptr;
                     }
                 }
                 llama_batch_free(batch);
@@ -546,6 +595,10 @@ const char * aci_session_chat(
             if (n_to_decode > 0) {
                 llama_batch batch = llama_batch_init(n_batch, 0, 1);
                 for (int i = 0; i < n_to_decode; i += n_batch) {
+                    if (should_cancel()) {
+                        llama_batch_free(batch);
+                        return nullptr;
+                    }
                     int n_tokens = std::min(n_batch, n_to_decode - i);
                     batch.n_tokens = 0;
                     for (int j = 0; j < n_tokens; j++) {
@@ -559,14 +612,26 @@ const char * aci_session_chat(
                     }
                     int rc = llama_decode(ctx, batch);
                     if (rc != 0) {
+                        if (rc == 2 && should_cancel()) {
+                            llama_batch_free(batch);
+                            return nullptr;
+                        }
                         llama_batch_free(batch);
                         json err; err["error"] = "llama_decode failed (rc=" + std::to_string(rc) + ")";
                         return heap_strdup(err.dump());
+                    }
+                    if (should_cancel()) {
+                        llama_batch_free(batch);
+                        return nullptr;
                     }
                     if (!common_speculative_process(session->spec, batch)) {
                         llama_batch_free(batch);
                         json err; err["error"] = "MTP speculative prompt processing failed";
                         return heap_strdup(err.dump());
+                    }
+                    if (should_cancel()) {
+                        llama_batch_free(batch);
+                        return nullptr;
                     }
                 }
                 llama_batch_free(batch);
@@ -659,9 +724,7 @@ const char * aci_session_chat(
         std::string generated_text;
         std::vector<token_logprob> token_logprobs;
         int n_generated = 0;
-        bool cancelled  = false;
         bool hit_stop   = false;
-        std::string finish_reason = "stop";
 
         auto chat_logprobs_for_delta = [](const token_logprob & tlp, const json & delta) -> json {
             if (!delta.contains("content") || !delta.at("content").is_string()) {
@@ -740,11 +803,12 @@ const char * aci_session_chat(
 
                 if (raw_oaicompat_stream && response_format == "chat") {
                     if (!stream_state.chat_started && n_generated == 1) {
-                        if (!aci_emit_json_event(callback, user_data, common_oaicompat_build_chat_stream_chunk(
+                        if (!aci_emit_json_event(callback, stream_user_data, common_oaicompat_build_chat_stream_chunk(
                                     stream_state.chat,
                                     json { {"role", "assistant"}, {"content", nullptr} },
                                     nullptr))) {
                             cancelled = true;
+                            finish_reason = "cancelled";
                         }
                         stream_state.chat_started = true;
                     }
@@ -757,9 +821,10 @@ const char * aci_session_chat(
                         if (logprobs && !token_logprobs.empty()) {
                             chunk_logprobs = chat_logprobs_for_delta(token_logprobs.back(), delta);
                         }
-                        if (!aci_emit_json_event(callback, user_data, common_oaicompat_build_chat_stream_chunk(
+                        if (!aci_emit_json_event(callback, stream_user_data, common_oaicompat_build_chat_stream_chunk(
                                     stream_state.chat, delta, nullptr, nullptr, chunk_logprobs))) {
                             cancelled = true;
+                            finish_reason = "cancelled";
                             break;
                         }
                     }
@@ -768,22 +833,25 @@ const char * aci_session_chat(
                                 stream_state.response,
                                 n_generated,
                                 diffs)) {
-                        if (!aci_emit_json_event(callback, user_data, event)) {
+                        if (!aci_emit_json_event(callback, stream_user_data, event)) {
                             cancelled = true;
+                            finish_reason = "cancelled";
                             break;
                         }
                     }
                 } else {
                     for (const auto & diff : diffs) {
                         if (!diff.reasoning_content_delta.empty()) {
-                            if (!callback(ACI_DELTA_REASONING, diff.reasoning_content_delta.c_str(), -1, nullptr, user_data)) {
+                            if (!callback(ACI_DELTA_REASONING, diff.reasoning_content_delta.c_str(), -1, nullptr, stream_user_data)) {
                                 cancelled = true;
+                                finish_reason = "cancelled";
                                 break;
                             }
                         }
                         if (!diff.content_delta.empty()) {
-                            if (!callback(ACI_DELTA_TEXT, diff.content_delta.c_str(), -1, nullptr, user_data)) {
+                            if (!callback(ACI_DELTA_TEXT, diff.content_delta.c_str(), -1, nullptr, stream_user_data)) {
                                 cancelled = true;
+                                finish_reason = "cancelled";
                                 break;
                             }
                         }
@@ -792,15 +860,17 @@ const char * aci_session_chat(
                                 ? ("call_" + std::to_string(diff.tool_call_index))
                                 : diff.tool_call_delta.id;
                             if (!callback(ACI_DELTA_TOOL_START, diff.tool_call_delta.name.c_str(),
-                                        (int)diff.tool_call_index, tc_id.c_str(), user_data)) {
+                                        (int)diff.tool_call_index, tc_id.c_str(), stream_user_data)) {
                                 cancelled = true;
+                                finish_reason = "cancelled";
                                 break;
                             }
                         }
                         if (!diff.tool_call_delta.arguments.empty()) {
                             if (!callback(ACI_DELTA_TOOL_ARGS, diff.tool_call_delta.arguments.c_str(),
-                                        (int)diff.tool_call_index, nullptr, user_data)) {
+                                        (int)diff.tool_call_index, nullptr, stream_user_data)) {
                                 cancelled = true;
+                                finish_reason = "cancelled";
                                 break;
                             }
                         }
@@ -826,11 +896,14 @@ const char * aci_session_chat(
         };
 
         if (!use_mtp) {
-            for (int i = 0; i < max_tokens; i++) {
+            for (int i = 0; i < max_tokens && !cancelled; i++) {
+                if (should_cancel()) break;
                 llama_token new_token = common_sampler_sample(smpl, ctx, -1);
+                if (should_cancel()) break;
                 common_sampler_accept(smpl, new_token, true);
 
                 if (!emit_token(new_token, true)) break;
+                if (should_cancel()) break;
 
                 llama_batch gen_batch = llama_batch_init(1, 0, 1);
                 gen_batch.n_tokens    = 1;
@@ -842,10 +915,14 @@ const char * aci_session_chat(
                 int rc = llama_decode(ctx, gen_batch);
                 llama_batch_free(gen_batch);
                 if (rc != 0) {
+                    if (rc == 2 && should_cancel()) {
+                        break;
+                    }
                     common_sampler_free(smpl);
                     json err; err["error"] = "llama_decode failed during generation";
                     return heap_strdup(err.dump());
                 }
+                if (should_cancel()) break;
             }
         } else {
             llama_tokens mtp_prompt = session->cached_tokens;
@@ -869,6 +946,7 @@ const char * aci_session_chat(
             };
 
             while (n_generated < max_tokens && !cancelled && !hit_stop && !mtp_done) {
+                if (should_cancel()) break;
                 const int remaining = max_tokens - n_generated;
                 int n_draft_max = std::min(ACI_MTP_DRAFT_TOKENS, n_mtp_batch - 1);
                 n_draft_max = std::min(n_draft_max, remaining - 1);
@@ -891,6 +969,9 @@ const char * aci_session_chat(
                         /* .result   = */ &draft,
                     };
                     common_speculative_draft(session->spec);
+                    if (should_cancel()) {
+                        break;
+                    }
                     if ((int)draft.size() > n_draft_max) {
                         draft.resize(n_draft_max);
                     }
@@ -911,12 +992,16 @@ const char * aci_session_chat(
 
                 int rc = llama_decode(ctx, batch);
                 if (rc != 0) {
+                    if (rc == 2 && should_cancel()) {
+                        break;
+                    }
                     llama_batch_free(batch);
                     common_sampler_free(smpl);
                     aci_session_clear(session);
                     json err; err["error"] = "llama_decode failed during MTP generation";
                     return heap_strdup(err.dump());
                 }
+                if (should_cancel()) break;
                 if (!common_speculative_process(session->spec, batch)) {
                     llama_batch_free(batch);
                     common_sampler_free(smpl);
@@ -924,8 +1009,10 @@ const char * aci_session_chat(
                     json err; err["error"] = "MTP speculative generation processing failed";
                     return heap_strdup(err.dump());
                 }
+                if (should_cancel()) break;
 
                 auto ids = common_sampler_sample_and_accept_n(smpl, ctx, draft);
+                if (should_cancel()) break;
                 if (ids.empty()) {
                     llama_batch_free(batch);
                     common_sampler_free(smpl);
@@ -954,6 +1041,10 @@ const char * aci_session_chat(
                 }
 
                 for (llama_token id : ids) {
+                    if (should_cancel()) {
+                        mtp_done = true;
+                        break;
+                    }
                     if (!emit_token(id, false)) {
                         mtp_done = true;
                         break;
@@ -978,16 +1069,16 @@ const char * aci_session_chat(
         common_chat_msg parsed = common_chat_parse(generated_text, false, parser_params);
         parsed.set_tool_call_ids(generated_tool_call_ids, []() { return aci_random_suffix(12); });
 
-        if (!parsed.tool_calls.empty()) finish_reason = "tool_calls";
+        if (!cancelled && !parsed.tool_calls.empty()) finish_reason = "tool_calls";
 
-        if (raw_oaicompat_stream) {
+        if (raw_oaicompat_stream && !cancelled) {
             if (response_format == "chat") {
-                (void) aci_emit_json_event(callback, user_data, common_oaicompat_build_chat_stream_chunk(
+                (void) aci_emit_json_event(callback, stream_user_data, common_oaicompat_build_chat_stream_chunk(
                             stream_state.chat,
                             json::object(),
                             finish_reason));
                 if (stream_state.include_usage) {
-                    (void) aci_emit_json_event(callback, user_data, common_oaicompat_build_chat_stream_usage_chunk(
+                    (void) aci_emit_json_event(callback, stream_user_data, common_oaicompat_build_chat_stream_usage_chunk(
                                 stream_state.chat,
                                 common_oaicompat_usage_json_chat(aci_usage(n_new, n_generated, n_prompt_tokens_cache))));
                 }
@@ -996,7 +1087,7 @@ const char * aci_session_chat(
                             stream_state.response,
                             parsed,
                             aci_usage(n_new, n_generated, n_prompt_tokens_cache))) {
-                    (void) aci_emit_json_event(callback, user_data, event);
+                    (void) aci_emit_json_event(callback, stream_user_data, event);
                 }
             }
         }

@@ -23,6 +23,7 @@ enum aci_delta_type {
     ACI_DELTA_TOOL_START = 2,  // tool call started (text = tool name)
     ACI_DELTA_TOOL_ARGS  = 3,  // tool call arguments delta
     ACI_DELTA_JSON_EVENT = 4,  // raw OpenAI-compatible stream JSON
+    ACI_DELTA_KEEPALIVE  = 5,  // cancellation poll; no user-visible delta
 };
 
 /**
@@ -43,6 +44,12 @@ typedef bool (*aci_stream_callback)(
 );
 
 /**
+ * Abort callback.
+ * @return true to cancel generation.
+ */
+typedef bool (*aci_abort_callback)(void * user_data);
+
+/**
  * Create a session with a dedicated KV cache pool (seq_id).
  */
 LLAMA_API aci_session * aci_session_init(
@@ -60,6 +67,19 @@ LLAMA_API const char * aci_session_chat(
     const char * request_json,
     aci_stream_callback callback,
     void * user_data
+);
+
+/**
+ * Run a chat completion with an explicit abort callback.
+ * Returns heap-allocated JSON response. Caller frees with aci_str_free().
+ */
+LLAMA_API const char * aci_session_chat_with_abort(
+    aci_session * session,
+    const char * request_json,
+    aci_stream_callback callback,
+    void * stream_user_data,
+    aci_abort_callback abort_callback,
+    void * abort_user_data
 );
 
 /** Reset this session's KV cache pool. */
