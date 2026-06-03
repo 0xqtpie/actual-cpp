@@ -1,0 +1,542 @@
+#include "aci-chat.h"
+
+#include "common.h"
+#include "gguf.h"
+#include "server-context.h"
+
+#ifdef GGML_USE_RPC
+#include "ggml-rpc.h"
+#endif
+
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <atomic>
+#include <cstdlib>
+#include <cstring>
+#include <exception>
+#include <memory>
+#include <mutex>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <vector>
+
+using json = nlohmann::ordered_json;
+
+struct aci_batcher {
+    common_params params;
+    server_context ctx_server;
+    std::unique_ptr<server_routes> routes;
+    std::thread loop_thread;
+    std::atomic<bool> stopping { false };
+    std::mutex error_mu;
+    std::string last_error;
+    uint32_t context_length = 0;
+    bool supports_reasoning = false;
+};
+
+static char * aci_strdup(const std::string & value) {
+    char * out = static_cast<char *>(std::malloc(value.size() + 1));
+    if (!out) {
+        return nullptr;
+    }
+    std::memcpy(out, value.c_str(), value.size() + 1);
+    return out;
+}
+
+static void aci_batcher_set_error(aci_batcher * batcher, const std::string & error) {
+    if (!batcher) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(batcher->error_mu);
+    batcher->last_error = error;
+}
+
+static std::vector<std::string> split_csv(const std::string & input) {
+    std::vector<std::string> out;
+    size_t start = 0;
+    while (start <= input.size()) {
+        const size_t comma = input.find(',', start);
+        std::string item = input.substr(start, comma == std::string::npos ? std::string::npos : comma - start);
+        item = string_strip(item);
+        if (!item.empty()) {
+            out.push_back(std::move(item));
+        }
+        if (comma == std::string::npos) {
+            break;
+        }
+        start = comma + 1;
+    }
+    return out;
+}
+
+static bool model_path_has_mtp_head(const std::string & path) {
+    if (path.empty() || !string_ends_with(path, ".gguf")) {
+        return false;
+    }
+
+    gguf_init_params params {};
+    params.no_alloc = true;
+    params.ctx      = nullptr;
+
+    gguf_context * ctx = gguf_init_from_file(path.c_str(), params);
+    if (ctx == nullptr) {
+        return false;
+    }
+
+    bool has_mtp = false;
+    const int64_t n_kv = gguf_get_n_kv(ctx);
+    for (int64_t i = 0; i < n_kv; ++i) {
+        const char * key_cstr = gguf_get_key(ctx, i);
+        if (key_cstr == nullptr) {
+            continue;
+        }
+
+        const std::string_view key(key_cstr);
+        if (!string_ends_with(key, ".nextn_predict_layers")) {
+            continue;
+        }
+
+        switch (gguf_get_kv_type(ctx, i)) {
+            case GGUF_TYPE_UINT32:
+                has_mtp = gguf_get_val_u32(ctx, i) > 0;
+                break;
+            case GGUF_TYPE_INT32:
+                has_mtp = gguf_get_val_i32(ctx, i) > 0;
+                break;
+            case GGUF_TYPE_UINT64:
+                has_mtp = gguf_get_val_u64(ctx, i) > 0;
+                break;
+            case GGUF_TYPE_INT64:
+                has_mtp = gguf_get_val_i64(ctx, i) > 0;
+                break;
+            default:
+                has_mtp = true;
+                break;
+        }
+        break;
+    }
+
+    gguf_free(ctx);
+    return has_mtp;
+}
+
+static bool gguf_get_string_kv(gguf_context * ctx, const char * key, std::string & out) {
+    const int key_id = gguf_find_key(ctx, key);
+    if (key_id < 0 || gguf_get_kv_type(ctx, key_id) != GGUF_TYPE_STRING) {
+        return false;
+    }
+    out = gguf_get_val_str(ctx, key_id);
+    return true;
+}
+
+static bool gguf_get_u32_kv(gguf_context * ctx, const std::string & key, uint32_t & out) {
+    const int key_id = gguf_find_key(ctx, key.c_str());
+    if (key_id < 0) {
+        return false;
+    }
+
+    switch (gguf_get_kv_type(ctx, key_id)) {
+        case GGUF_TYPE_UINT32:
+            out = gguf_get_val_u32(ctx, key_id);
+            return true;
+        case GGUF_TYPE_INT32: {
+            const int32_t value = gguf_get_val_i32(ctx, key_id);
+            if (value < 0) {
+                return false;
+            }
+            out = static_cast<uint32_t>(value);
+            return true;
+        }
+        case GGUF_TYPE_UINT64: {
+            const uint64_t value = gguf_get_val_u64(ctx, key_id);
+            if (value > UINT32_MAX) {
+                return false;
+            }
+            out = static_cast<uint32_t>(value);
+            return true;
+        }
+        case GGUF_TYPE_INT64: {
+            const int64_t value = gguf_get_val_i64(ctx, key_id);
+            if (value < 0 || value > UINT32_MAX) {
+                return false;
+            }
+            out = static_cast<uint32_t>(value);
+            return true;
+        }
+        default:
+            return false;
+    }
+}
+
+static bool model_path_layer_count(const std::string & path, uint32_t & n_layers) {
+    if (path.empty() || !string_ends_with(path, ".gguf")) {
+        return false;
+    }
+
+    gguf_init_params params {};
+    params.no_alloc = true;
+    params.ctx      = nullptr;
+
+    gguf_context * ctx = gguf_init_from_file(path.c_str(), params);
+    if (ctx == nullptr) {
+        return false;
+    }
+
+    std::string arch;
+    bool ok = gguf_get_string_kv(ctx, "general.architecture", arch) &&
+              gguf_get_u32_kv(ctx, arch + ".block_count", n_layers);
+    gguf_free(ctx);
+    return ok;
+}
+
+static void configure_mtp_if_supported(common_params & params, int32_t n_rs_seq) {
+    if (!model_path_has_mtp_head(params.model.path)) {
+        return;
+    }
+
+    params.speculative.types = { COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
+    params.speculative.draft.n_max = std::max(1, n_rs_seq);
+    params.speculative.draft.n_min = 0;
+}
+
+static bool register_rpc_servers_for_batcher(const common_params & params, std::string & error) {
+    if (params.rpc_servers.empty()) {
+        return true;
+    }
+
+#ifdef GGML_USE_RPC
+    for (const auto & server : split_csv(params.rpc_servers)) {
+        ggml_backend_reg_t reg = ggml_backend_rpc_add_server(server.c_str());
+        if (reg == nullptr) {
+            error = "failed to register RPC server: " + server;
+            return false;
+        }
+    }
+    return true;
+#else
+    error = "RPC backend not available; build with GGML_RPC=ON";
+    return false;
+#endif
+}
+
+static bool register_rpc_ring_for_batcher(const common_params & params, uint32_t n_layers, std::string & error) {
+    if (params.rpc_servers.empty() || params.rpc_topology != RPC_TOPOLOGY_RING) {
+        return true;
+    }
+
+#ifdef GGML_USE_RPC
+    if (!ggml_backend_rpc_init_ring(params.rpc_servers.c_str(), n_layers)) {
+        error = "failed to initialize RPC ring topology";
+        return false;
+    }
+    return true;
+#else
+    (void) n_layers;
+    error = "RPC ring topology requested but RPC backend is not available";
+    return false;
+#endif
+}
+
+static common_params common_params_from_aci(const aci_batcher_params & input) {
+    common_params params;
+    params.model.path = input.model_path ? input.model_path : "";
+    params.rpc_servers = input.rpc_servers ? input.rpc_servers : "";
+    params.rpc_topology = input.rpc_topology == ACI_RPC_TOPOLOGY_RING ? RPC_TOPOLOGY_RING : RPC_TOPOLOGY_HUB;
+    params.n_gpu_layers = input.n_gpu_layers;
+    params.n_ctx = input.n_ctx;
+    params.n_batch = input.n_batch;
+    params.n_ubatch = input.n_ubatch;
+    params.n_parallel = std::max(1, input.n_parallel);
+    params.cpuparams.n_threads = input.n_threads;
+    params.cpuparams_batch.n_threads = input.n_threads_batch;
+    params.fit_params = input.fit_params;
+    params.fit_params_min_ctx = 2048;
+    params.fit_params_target.assign(llama_max_devices(), input.memory_margin_bytes);
+    params.use_mmap = input.use_mmap;
+    params.use_mlock = input.use_mlock;
+    params.check_tensors = input.check_tensors;
+    params.flash_attn_type = input.flash_attn
+        ? LLAMA_FLASH_ATTN_TYPE_AUTO
+        : LLAMA_FLASH_ATTN_TYPE_DISABLED;
+    params.cache_type_k = static_cast<ggml_type>(input.cache_type_k);
+    params.cache_type_v = static_cast<ggml_type>(input.cache_type_v);
+    params.kv_unified = input.kv_unified;
+    params.swa_full = input.swa_full;
+    params.cont_batching = input.cont_batching;
+    params.no_perf = false;
+    params.cache_prompt = true;
+    params.cache_idle_slots = true;
+    params.cache_ram_mib = 8192;
+    params.n_ctx_checkpoints = 32;
+    params.sleep_idle_seconds = -1;
+    params.endpoint_slots = true;
+    params.endpoint_metrics = false;
+    configure_mtp_if_supported(params, input.n_rs_seq);
+    return params;
+}
+
+static bool emit_json_event(
+        aci_stream_callback callback,
+        void * user_data,
+        const json & payload) {
+    const std::string serialized = payload.dump();
+    return callback(ACI_DELTA_JSON_EVENT, serialized.c_str(), -1, nullptr, user_data);
+}
+
+static bool emit_json_payload(
+        aci_stream_callback callback,
+        void * user_data,
+        const std::string & payload) {
+    return callback(ACI_DELTA_JSON_EVENT, payload.c_str(), -1, nullptr, user_data);
+}
+
+static bool emit_sse_events(
+        const std::string & sse,
+        aci_stream_callback callback,
+        void * user_data) {
+    size_t cursor = 0;
+    while (cursor < sse.size()) {
+        size_t next = sse.find("\n\n", cursor);
+        const std::string block = sse.substr(cursor, next == std::string::npos ? std::string::npos : next - cursor);
+        cursor = next == std::string::npos ? sse.size() : next + 2;
+
+        std::string event_name;
+        std::string data_payload;
+        std::istringstream lines(block);
+        std::string line;
+        while (std::getline(lines, line)) {
+            if (!line.empty() && line.back() == '\r') {
+                line.pop_back();
+            }
+            if (line.rfind("event: ", 0) == 0) {
+                event_name = line.substr(7);
+            } else if (line.rfind("data: ", 0) == 0) {
+                if (!data_payload.empty()) {
+                    data_payload.push_back('\n');
+                }
+                data_payload += line.substr(6);
+            }
+        }
+
+        if (data_payload.empty() || data_payload == "[DONE]") {
+            continue;
+        }
+
+        bool emitted = false;
+        if (event_name.empty()) {
+            emitted = emit_json_payload(callback, user_data, data_payload);
+        } else {
+            emitted = emit_json_event(callback, user_data, json {
+                {"event", event_name},
+                {"data", json::parse(data_payload)},
+            });
+        }
+        if (!emitted) {
+            return false;
+        }
+    }
+    return true;
+}
+
+aci_batcher_params aci_batcher_default_params(void) {
+    aci_batcher_params params {};
+    params.model_path = nullptr;
+    params.rpc_servers = nullptr;
+    params.n_gpu_layers = -1;
+    params.n_ctx = 0;
+    params.n_batch = 2048;
+    params.n_ubatch = 512;
+    params.n_threads = -1;
+    params.n_threads_batch = -1;
+    params.n_parallel = 4;
+    params.n_rs_seq = 4;
+    params.cache_type_k = GGML_TYPE_F16;
+    params.cache_type_v = GGML_TYPE_F16;
+    params.memory_margin_bytes = 2ull * 1024ull * 1024ull * 1024ull;
+    params.rpc_topology = ACI_RPC_TOPOLOGY_HUB;
+    params.fit_params = false;
+    params.use_mmap = true;
+    params.use_mlock = false;
+    params.check_tensors = false;
+    params.flash_attn = true;
+    params.kv_unified = true;
+    params.swa_full = false;
+    params.cont_batching = true;
+    return params;
+}
+
+aci_batcher * aci_batcher_init(const aci_batcher_params * params_in) {
+    if (params_in == nullptr || params_in->model_path == nullptr || params_in->model_path[0] == '\0') {
+        return nullptr;
+    }
+
+    std::unique_ptr<aci_batcher> batcher(new aci_batcher());
+    batcher->params = common_params_from_aci(*params_in);
+
+    std::string error;
+    if (!register_rpc_servers_for_batcher(batcher->params, error)) {
+        aci_batcher_set_error(batcher.get(), error);
+        return batcher.release();
+    }
+
+    uint32_t n_layers = 0;
+    if (batcher->params.rpc_topology == RPC_TOPOLOGY_RING &&
+            !batcher->params.rpc_servers.empty() &&
+            !model_path_layer_count(batcher->params.model.path, n_layers)) {
+        aci_batcher_set_error(batcher.get(), "failed to read model layer count for RPC ring topology");
+        return batcher.release();
+    }
+    if (!register_rpc_ring_for_batcher(
+            batcher->params,
+            n_layers,
+            error)) {
+        aci_batcher_set_error(batcher.get(), error);
+        return batcher.release();
+    }
+
+    if (!batcher->ctx_server.load_model(batcher->params)) {
+        aci_batcher_set_error(batcher.get(), "server_context failed to load model");
+        return batcher.release();
+    }
+
+    llama_context * ctx = batcher->ctx_server.get_llama_context();
+    if (ctx == nullptr) {
+        aci_batcher_set_error(batcher.get(), "server_context loaded without a context");
+        return batcher.release();
+    }
+
+    batcher->context_length = llama_n_ctx(ctx);
+    const auto meta = batcher->ctx_server.get_meta();
+    batcher->supports_reasoning = meta.chat_params.enable_thinking;
+    batcher->routes = std::make_unique<server_routes>(batcher->params, batcher->ctx_server);
+    batcher->routes->update_meta(batcher->ctx_server);
+    batcher->loop_thread = std::thread([ptr = batcher.get()]() {
+        ptr->ctx_server.start_loop();
+    });
+
+    return batcher.release();
+}
+
+const char * aci_batcher_chat(
+        aci_batcher * batcher,
+        const char * request_json,
+        aci_stream_callback callback,
+        void * user_data) {
+    if (batcher == nullptr || !batcher->routes) {
+        return aci_strdup("{\"error\":\"aci_batcher is not initialized\"}");
+    }
+    if (request_json == nullptr) {
+        return aci_strdup("{\"error\":\"request_json is null\"}");
+    }
+
+    try {
+        json body = json::parse(request_json);
+        if (callback != nullptr) {
+            body["stream"] = true;
+        }
+
+        std::atomic<bool> stopped { false };
+        auto should_stop = [&]() -> bool {
+            return batcher->stopping.load(std::memory_order_seq_cst) ||
+                   stopped.load(std::memory_order_seq_cst);
+        };
+
+        server_http_req req {
+            /* .params       = */ {},
+            /* .headers      = */ {},
+            /* .path         = */ body.value("__aci_response_format", std::string()) == "responses"
+                ? "/v1/responses"
+                : "/v1/chat/completions",
+            /* .query_string = */ "",
+            /* .body         = */ body.dump(),
+            /* .files        = */ {},
+            /* .should_stop  = */ should_stop,
+        };
+
+        server_http_res_ptr res = body.value("__aci_response_format", std::string()) == "responses"
+            ? batcher->routes->post_responses_oai(req)
+            : batcher->routes->post_chat_completions(req);
+
+        if (res == nullptr) {
+            return aci_strdup("{\"error\":\"aci_batcher route returned null\"}");
+        }
+
+        if (callback == nullptr) {
+            if (res->data.empty()) {
+                return aci_strdup("{\"error\":\"aci_batcher route returned empty response\"}");
+            }
+            return aci_strdup(res->data);
+        }
+
+        if (res->status < 200 || res->status >= 300) {
+            return aci_strdup(res->data.empty() ? "{\"error\":\"aci_batcher route failed\"}" : res->data);
+        }
+
+        if (!res->data.empty() && !emit_sse_events(res->data, callback, user_data)) {
+            stopped.store(true, std::memory_order_seq_cst);
+            return aci_strdup("{\"error\":\"aborted\"}");
+        }
+
+        if (res->next) {
+            std::string chunk;
+            while (res->next(chunk)) {
+                if (!chunk.empty() && !emit_sse_events(chunk, callback, user_data)) {
+                    stopped.store(true, std::memory_order_seq_cst);
+                    return aci_strdup("{\"error\":\"aborted\"}");
+                }
+                chunk.clear();
+            }
+        }
+
+        return aci_strdup("{\"ok\":true}");
+    } catch (const std::exception & e) {
+        aci_batcher_set_error(batcher, e.what());
+        return aci_strdup(std::string("{\"error\":") + json(e.what()).dump() + "}");
+    }
+}
+
+uint32_t aci_batcher_context_length(const aci_batcher * batcher) {
+    return batcher ? batcher->context_length : 0;
+}
+
+bool aci_batcher_supports_reasoning(const aci_batcher * batcher) {
+    return batcher ? batcher->supports_reasoning : false;
+}
+
+int32_t aci_batcher_count_text_tokens(aci_batcher * batcher, const char * text) {
+    if (!batcher || !text) {
+        return -1;
+    }
+    llama_context * ctx = batcher->ctx_server.get_llama_context();
+    if (ctx == nullptr) {
+        return -1;
+    }
+    try {
+        return static_cast<int32_t>(common_tokenize(ctx, text, true, false).size());
+    } catch (...) {
+        return -1;
+    }
+}
+
+const char * aci_batcher_last_error(const aci_batcher * batcher) {
+    if (!batcher) {
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> lock(const_cast<aci_batcher *>(batcher)->error_mu);
+    return batcher->last_error.empty() ? nullptr : batcher->last_error.c_str();
+}
+
+void aci_batcher_free(aci_batcher * batcher) {
+    if (!batcher) {
+        return;
+    }
+    batcher->stopping.store(true, std::memory_order_seq_cst);
+    batcher->ctx_server.terminate();
+    if (batcher->loop_thread.joinable()) {
+        batcher->loop_thread.join();
+    }
+    delete batcher;
+}
