@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <filesystem>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -243,6 +244,17 @@ static bool register_rpc_ring_for_batcher(const common_params & params, uint32_t
 static common_params common_params_from_aci(const aci_batcher_params & input) {
     common_params params;
     params.model.path = input.model_path ? input.model_path : "";
+    if (!params.model.path.empty()) {
+        std::string model_alias = std::filesystem::path(params.model.path).filename().string();
+        constexpr std::string_view gguf_suffix = ".gguf";
+        if (model_alias.size() > gguf_suffix.size() &&
+                model_alias.compare(model_alias.size() - gguf_suffix.size(), gguf_suffix.size(), gguf_suffix) == 0) {
+            model_alias.resize(model_alias.size() - gguf_suffix.size());
+        }
+        if (!model_alias.empty()) {
+            params.model_alias.insert(model_alias);
+        }
+    }
     params.rpc_servers = input.rpc_servers ? input.rpc_servers : "";
     params.rpc_topology = input.rpc_topology == ACI_RPC_TOPOLOGY_RING ? RPC_TOPOLOGY_RING : RPC_TOPOLOGY_HUB;
     params.n_gpu_layers = input.n_gpu_layers;
@@ -475,20 +487,22 @@ const char * aci_batcher_chat(
             return aci_strdup(res->data.empty() ? "{\"error\":\"aci_batcher route failed\"}" : res->data);
         }
 
-        if (!res->data.empty() && !emit_sse_events(res->data, callback, user_data)) {
-            stopped.store(true, std::memory_order_seq_cst);
-            return aci_strdup("{\"error\":\"aborted\"}");
-        }
-
         if (res->next) {
             std::string chunk;
-            while (res->next(chunk)) {
+            while (true) {
+                const bool has_next = res->next(chunk);
                 if (!chunk.empty() && !emit_sse_events(chunk, callback, user_data)) {
                     stopped.store(true, std::memory_order_seq_cst);
                     return aci_strdup("{\"error\":\"aborted\"}");
                 }
                 chunk.clear();
+                if (!has_next) {
+                    break;
+                }
             }
+        } else if (!res->data.empty() && !emit_sse_events(res->data, callback, user_data)) {
+            stopped.store(true, std::memory_order_seq_cst);
+            return aci_strdup("{\"error\":\"aborted\"}");
         }
 
         return aci_strdup("{\"ok\":true}");
