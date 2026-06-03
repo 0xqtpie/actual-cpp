@@ -20,10 +20,12 @@
 #include <ctime>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <memory>
 #include <new>
 #include <random>
 #include <set>
+#include <unordered_map>
 #include <string>
 #include <vector>
 
@@ -41,6 +43,20 @@ static char * heap_strdup(const std::string & s) {
 }
 
 static constexpr int32_t ACI_MTP_DRAFT_TOKENS = 16;
+
+static std::mutex g_aci_context_mutexes_mu;
+static std::unordered_map<llama_context *, std::weak_ptr<std::mutex>> g_aci_context_mutexes;
+
+static std::shared_ptr<std::mutex> aci_context_mutex(llama_context * ctx) {
+    std::lock_guard<std::mutex> guard(g_aci_context_mutexes_mu);
+    auto & weak = g_aci_context_mutexes[ctx];
+    auto shared = weak.lock();
+    if (!shared) {
+        shared = std::make_shared<std::mutex>();
+        weak = shared;
+    }
+    return shared;
+}
 
 static std::string aci_random_suffix(size_t len = 24) {
     static constexpr char alphabet[] = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
@@ -250,6 +266,7 @@ struct aci_session {
     llama_context *              ctx_mtp; // OWNED when the model exposes an MTP head
     common_speculative *         spec;   // OWNED
     aci_chat_templates_internal * tmpls; // OWNED
+    std::shared_ptr<std::mutex>  ctx_mutex;
     std::vector<llama_token>     cached_tokens;
     llama_seq_id                 seq_id;
 };
@@ -321,6 +338,7 @@ aci_session * aci_session_init(llama_model * model, llama_context * ctx, int32_t
         session->ctx_mtp = nullptr;
         session->spec    = nullptr;
         session->tmpls  = tmpls;
+        session->ctx_mutex = aci_context_mutex(ctx);
         session->seq_id = seq_id;
 
         aci_session_init_mtp(session);
@@ -333,6 +351,7 @@ aci_session * aci_session_init(llama_model * model, llama_context * ctx, int32_t
 
 void aci_session_clear(aci_session * session) {
     if (!session) return;
+    std::lock_guard<std::mutex> lock(*session->ctx_mutex);
     auto * mem = llama_get_memory(session->ctx);
     if (mem) llama_memory_seq_rm(mem, session->seq_id, -1, -1);
     if (session->ctx_mtp) {
@@ -457,13 +476,21 @@ const char * aci_session_chat(
         aci_oaicompat_stream_state stream_state = aci_make_stream_state(chat_body, has_tools);
 
         /* ---- 4. Tokenize ---- */
-        std::vector<llama_token> new_tokens = common_tokenize(ctx, chat_params.prompt, true, true);
+        std::vector<llama_token> new_tokens;
+        {
+            std::lock_guard<std::mutex> lock(*session->ctx_mutex);
+            new_tokens = common_tokenize(ctx, chat_params.prompt, true, true);
+        }
         const int n_new = (int)new_tokens.size();
 
         // Per-session context limit: cap at the model's training context, not the
         // KV pool size (which may be much larger for multi-session capacity).
         const int n_ctx_train = (int)llama_model_n_ctx_train(session->model);
-        const int n_ctx_pool  = (int)llama_n_ctx(ctx);
+        int n_ctx_pool = 0;
+        {
+            std::lock_guard<std::mutex> lock(*session->ctx_mutex);
+            n_ctx_pool = (int)llama_n_ctx(ctx);
+        }
         const int n_ctx = std::min(n_ctx_train, n_ctx_pool);
 
         // -1 = no limit (generate until EOS or context full), matching llama.cpp
@@ -475,124 +502,16 @@ const char * aci_session_chat(
             return heap_strdup(err.dump());
         }
 
-        const int n_batch = (int)llama_n_batch(ctx);
+        int n_batch = 0;
+        {
+            std::lock_guard<std::mutex> lock(*session->ctx_mutex);
+            n_batch = (int)llama_n_batch(ctx);
+        }
         const llama_seq_id sid = session->seq_id;
         bool use_mtp = session->spec && session->ctx_mtp && n_new > 1 && max_tokens > 1 && !logprobs;
         int n_prompt_tokens_cache = 0;
 
-        auto decode_prompt_normal = [&]() -> const char * {
-            /* ---- 5. KV cache reuse ---- */
-            size_t n_common = 0;
-            {
-                size_t n_min = std::min(session->cached_tokens.size(), new_tokens.size());
-                while (n_common < n_min && session->cached_tokens[n_common] == new_tokens[n_common]) {
-                    n_common++;
-                }
-            }
-
-            if (n_common < session->cached_tokens.size()) {
-                // Try partial truncation. For hybrid/recurrent models (e.g. qwen3.5),
-                // partial seq_rm can fail because recurrent state can't be partially
-                // erased. Fall back to a full clear, matching the llama.cpp server.
-                if (!llama_memory_seq_rm(llama_get_memory(ctx), session->seq_id, (llama_pos)n_common, -1)) {
-                    llama_memory_seq_rm(llama_get_memory(ctx), session->seq_id, -1, -1);
-                    n_common = 0;
-                }
-                session->cached_tokens.resize(n_common);
-            }
-
-            /* ---- 6. Decode new tokens ---- */
-            n_prompt_tokens_cache = (int)n_common;
-            const int n_to_decode = n_new - (int)n_common;
-
-            if (n_to_decode > 0) {
-                llama_batch batch = llama_batch_init(n_batch, 0, 1);
-                for (int i = 0; i < n_to_decode; i += n_batch) {
-                    int n_tokens = std::min(n_batch, n_to_decode - i);
-                    batch.n_tokens = 0;
-                    for (int j = 0; j < n_tokens; j++) {
-                        int idx = batch.n_tokens;
-                        batch.token   [idx] = new_tokens[n_common + i + j];
-                        batch.pos     [idx] = (llama_pos)(n_common + i + j);
-                        batch.n_seq_id[idx] = 1;
-                        batch.seq_id  [idx][0] = sid;
-                        batch.logits  [idx] = (j == n_tokens - 1);
-                        batch.n_tokens++;
-                    }
-                    int rc = llama_decode(ctx, batch);
-                    if (rc != 0) {
-                        llama_batch_free(batch);
-                        json err; err["error"] = "llama_decode failed (rc=" + std::to_string(rc) + ")";
-                        return heap_strdup(err.dump());
-                    }
-                }
-                llama_batch_free(batch);
-            }
-
-            session->cached_tokens = new_tokens;
-            return nullptr;
-        };
-
-        auto decode_prompt_mtp = [&]() -> const char * {
-            auto * mem = llama_get_memory(ctx);
-            if (mem) llama_memory_seq_rm(mem, sid, -1, -1);
-            auto * mem_mtp = llama_get_memory(session->ctx_mtp);
-            if (mem_mtp) llama_memory_seq_rm(mem_mtp, sid, -1, -1);
-
-            n_prompt_tokens_cache = 0;
-            session->cached_tokens.assign(new_tokens.begin(), new_tokens.end() - 1);
-            const int n_to_decode = (int)session->cached_tokens.size();
-
-            if (n_to_decode > 0) {
-                llama_batch batch = llama_batch_init(n_batch, 0, 1);
-                for (int i = 0; i < n_to_decode; i += n_batch) {
-                    int n_tokens = std::min(n_batch, n_to_decode - i);
-                    batch.n_tokens = 0;
-                    for (int j = 0; j < n_tokens; j++) {
-                        int idx = batch.n_tokens;
-                        batch.token   [idx] = session->cached_tokens[i + j];
-                        batch.pos     [idx] = (llama_pos)(i + j);
-                        batch.n_seq_id[idx] = 1;
-                        batch.seq_id  [idx][0] = sid;
-                        batch.logits  [idx] = true;
-                        batch.n_tokens++;
-                    }
-                    int rc = llama_decode(ctx, batch);
-                    if (rc != 0) {
-                        llama_batch_free(batch);
-                        json err; err["error"] = "llama_decode failed (rc=" + std::to_string(rc) + ")";
-                        return heap_strdup(err.dump());
-                    }
-                    if (!common_speculative_process(session->spec, batch)) {
-                        llama_batch_free(batch);
-                        json err; err["error"] = "MTP speculative prompt processing failed";
-                        return heap_strdup(err.dump());
-                    }
-                }
-                llama_batch_free(batch);
-            }
-
-            common_speculative_begin(session->spec, sid, session->cached_tokens);
-            return nullptr;
-        };
-
-        const char * decode_error = use_mtp ? decode_prompt_mtp() : decode_prompt_normal();
-        if (decode_error && use_mtp) {
-            LOG_WRN("%s: %s; falling back to non-MTP decoding\n", __func__, decode_error);
-            aci_str_free(decode_error);
-            aci_session_clear(session);
-            use_mtp = false;
-            decode_error = decode_prompt_normal();
-        }
-        if (decode_error) {
-            return decode_error;
-        }
-
-        if (use_mtp) {
-            LOG_DBG("%s: using automatic MTP speculative decoding for request\n", __func__);
-        }
-
-        /* ---- 7. Sampler ---- */
+        /* ---- 5. Sampler ---- */
         common_params_sampling sampling;
         sampling.temp  = temperature;
         sampling.top_p = top_p;
@@ -633,6 +552,180 @@ const char * aci_session_chat(
         if (!smpl) {
             json err; err["error"] = "Failed to initialize sampler";
             return heap_strdup(err.dump());
+        }
+
+        llama_token sampled_next = LLAMA_TOKEN_NULL;
+        bool has_sampled_next = false;
+
+        auto decode_prompt_normal = [&]() -> const char * {
+            /* ---- 6. KV cache reuse ---- */
+            size_t n_common = 0;
+            {
+                size_t n_min = std::min(session->cached_tokens.size(), new_tokens.size());
+                while (n_common < n_min && session->cached_tokens[n_common] == new_tokens[n_common]) {
+                    n_common++;
+                }
+            }
+
+            if (n_common < session->cached_tokens.size()) {
+                // Try partial truncation. For hybrid/recurrent models (e.g. qwen3.5),
+                // partial seq_rm can fail because recurrent state can't be partially
+                // erased. Fall back to a full clear, matching the llama.cpp server.
+                bool partial_trim_ok = false;
+                {
+                    std::lock_guard<std::mutex> lock(*session->ctx_mutex);
+                    partial_trim_ok = llama_memory_seq_rm(llama_get_memory(ctx), session->seq_id, (llama_pos)n_common, -1);
+                    if (!partial_trim_ok) {
+                        llama_memory_seq_rm(llama_get_memory(ctx), session->seq_id, -1, -1);
+                    }
+                }
+                if (!partial_trim_ok) {
+                    n_common = 0;
+                }
+                session->cached_tokens.resize(n_common);
+            }
+
+            /* ---- 6. Decode new tokens ---- */
+            n_prompt_tokens_cache = (int)n_common;
+            int n_to_decode = n_new - (int)n_common;
+
+            // A full KV hit still needs fresh logits for this sequence. The
+            // llama_context logits buffer is shared across sessions, so another
+            // concurrent session may have overwritten it since this slot's last
+            // turn. Recompute the final prompt token under the context lock.
+            if (n_to_decode == 0 && n_new > 0) {
+                n_common = (size_t)n_new - 1;
+                bool partial_trim_ok = false;
+                {
+                    std::lock_guard<std::mutex> lock(*session->ctx_mutex);
+                    partial_trim_ok = llama_memory_seq_rm(llama_get_memory(ctx), session->seq_id, (llama_pos)n_common, -1);
+                    if (!partial_trim_ok) {
+                        llama_memory_seq_rm(llama_get_memory(ctx), session->seq_id, -1, -1);
+                    }
+                }
+                if (!partial_trim_ok) {
+                    n_common = 0;
+                }
+                session->cached_tokens.resize(n_common);
+                n_prompt_tokens_cache = (int)n_common;
+                n_to_decode = n_new - (int)n_common;
+            }
+
+            if (n_to_decode > 0) {
+                llama_batch batch = llama_batch_init(n_batch, 0, 1);
+                for (int i = 0; i < n_to_decode; i += n_batch) {
+                    int n_tokens = std::min(n_batch, n_to_decode - i);
+                    batch.n_tokens = 0;
+                    for (int j = 0; j < n_tokens; j++) {
+                        int idx = batch.n_tokens;
+                        batch.token   [idx] = new_tokens[n_common + i + j];
+                        batch.pos     [idx] = (llama_pos)(n_common + i + j);
+                        batch.n_seq_id[idx] = 1;
+                        batch.seq_id  [idx][0] = sid;
+                        batch.logits  [idx] = (j == n_tokens - 1);
+                        batch.n_tokens++;
+                    }
+                    int rc = 0;
+                    const bool final_prompt_batch = i + n_tokens >= n_to_decode;
+                    {
+                        std::lock_guard<std::mutex> lock(*session->ctx_mutex);
+                        rc = llama_decode(ctx, batch);
+                        if (rc == 0 && final_prompt_batch) {
+                            sampled_next = common_sampler_sample(smpl, ctx, -1);
+                            common_sampler_accept(smpl, sampled_next, true);
+                            has_sampled_next = true;
+                        }
+                    }
+                    if (rc != 0) {
+                        llama_batch_free(batch);
+                        json err; err["error"] = "llama_decode failed (rc=" + std::to_string(rc) + ")";
+                        return heap_strdup(err.dump());
+                    }
+                }
+                llama_batch_free(batch);
+            } else {
+                std::lock_guard<std::mutex> lock(*session->ctx_mutex);
+                sampled_next = common_sampler_sample(smpl, ctx, -1);
+                common_sampler_accept(smpl, sampled_next, true);
+                has_sampled_next = true;
+            }
+
+            session->cached_tokens = new_tokens;
+            return nullptr;
+        };
+
+        auto decode_prompt_mtp = [&]() -> const char * {
+            {
+                std::lock_guard<std::mutex> lock(*session->ctx_mutex);
+                auto * mem = llama_get_memory(ctx);
+                if (mem) llama_memory_seq_rm(mem, sid, -1, -1);
+                auto * mem_mtp = llama_get_memory(session->ctx_mtp);
+                if (mem_mtp) llama_memory_seq_rm(mem_mtp, sid, -1, -1);
+            }
+
+            n_prompt_tokens_cache = 0;
+            session->cached_tokens.assign(new_tokens.begin(), new_tokens.end() - 1);
+            const int n_to_decode = (int)session->cached_tokens.size();
+
+            if (n_to_decode > 0) {
+                llama_batch batch = llama_batch_init(n_batch, 0, 1);
+                for (int i = 0; i < n_to_decode; i += n_batch) {
+                    int n_tokens = std::min(n_batch, n_to_decode - i);
+                    batch.n_tokens = 0;
+                    for (int j = 0; j < n_tokens; j++) {
+                        int idx = batch.n_tokens;
+                        batch.token   [idx] = session->cached_tokens[i + j];
+                        batch.pos     [idx] = (llama_pos)(i + j);
+                        batch.n_seq_id[idx] = 1;
+                        batch.seq_id  [idx][0] = sid;
+                        batch.logits  [idx] = true;
+                        batch.n_tokens++;
+                    }
+                    int rc = 0;
+                    bool spec_ok = true;
+                    {
+                        std::lock_guard<std::mutex> lock(*session->ctx_mutex);
+                        rc = llama_decode(ctx, batch);
+                        if (rc == 0) {
+                            spec_ok = common_speculative_process(session->spec, batch);
+                        }
+                    }
+                    if (rc != 0) {
+                        llama_batch_free(batch);
+                        json err; err["error"] = "llama_decode failed (rc=" + std::to_string(rc) + ")";
+                        return heap_strdup(err.dump());
+                    }
+                    if (!spec_ok) {
+                        llama_batch_free(batch);
+                        json err; err["error"] = "MTP speculative prompt processing failed";
+                        return heap_strdup(err.dump());
+                    }
+                }
+                llama_batch_free(batch);
+            }
+
+            {
+                std::lock_guard<std::mutex> lock(*session->ctx_mutex);
+                common_speculative_begin(session->spec, sid, session->cached_tokens);
+            }
+            return nullptr;
+        };
+
+        const char * decode_error = use_mtp ? decode_prompt_mtp() : decode_prompt_normal();
+        if (decode_error && use_mtp) {
+            LOG_WRN("%s: %s; falling back to non-MTP decoding\n", __func__, decode_error);
+            aci_str_free(decode_error);
+            aci_session_clear(session);
+            use_mtp = false;
+            decode_error = decode_prompt_normal();
+        }
+        if (decode_error) {
+            common_sampler_free(smpl);
+            return decode_error;
+        }
+
+        if (use_mtp) {
+            LOG_DBG("%s: using automatic MTP speculative decoding for request\n", __func__);
         }
 
         /* ---- 8. Set up parser for incremental streaming ---- */
@@ -694,7 +787,11 @@ const char * aci_session_chat(
 
         auto emit_token = [&](llama_token new_token, bool update_cache) -> bool {
             if (llama_vocab_is_eog(vocab, new_token)) return false;
-            std::string piece = common_token_to_piece(ctx, new_token, true);
+            std::string piece;
+            {
+                std::lock_guard<std::mutex> lock(*session->ctx_mutex);
+                piece = common_token_to_piece(ctx, new_token, true);
+            }
             generated_text += piece;
             n_generated++;
 
@@ -704,25 +801,28 @@ const char * aci_session_chat(
                 tlp.tok  = new_token;
                 tlp.text = piece;
 
-                const auto * cur_p = common_sampler_get_candidates(smpl, true);
-                // Find sampled token's probability
-                tlp.logprob = -100.0f;
-                for (size_t j = 0; j < cur_p->size; j++) {
-                    if (cur_p->data[j].id == new_token) {
-                        tlp.logprob = cur_p->data[j].p > 0 ? logf(cur_p->data[j].p) : -100.0f;
-                        break;
+                {
+                    std::lock_guard<std::mutex> lock(*session->ctx_mutex);
+                    const auto * cur_p = common_sampler_get_candidates(smpl, true);
+                    // Find sampled token's probability
+                    tlp.logprob = -100.0f;
+                    for (size_t j = 0; j < cur_p->size; j++) {
+                        if (cur_p->data[j].id == new_token) {
+                            tlp.logprob = cur_p->data[j].p > 0 ? logf(cur_p->data[j].p) : -100.0f;
+                            break;
+                        }
                     }
-                }
 
-                // Top N candidates
-                int n_top = std::min((int)cur_p->size, std::max(1, top_logprobs));
-                for (int j = 0; j < n_top; j++) {
-                    float lp = cur_p->data[j].p > 0 ? logf(cur_p->data[j].p) : -100.0f;
-                    tlp.top.emplace_back(
-                        cur_p->data[j].id,
-                        common_token_to_piece(ctx, cur_p->data[j].id, true),
-                        lp
-                    );
+                    // Top N candidates
+                    int n_top = std::min((int)cur_p->size, std::max(1, top_logprobs));
+                    for (int j = 0; j < n_top; j++) {
+                        float lp = cur_p->data[j].p > 0 ? logf(cur_p->data[j].p) : -100.0f;
+                        tlp.top.emplace_back(
+                            cur_p->data[j].id,
+                            common_token_to_piece(ctx, cur_p->data[j].id, true),
+                            lp
+                        );
+                    }
                 }
 
                 token_logprobs.push_back(std::move(tlp));
@@ -827,8 +927,13 @@ const char * aci_session_chat(
 
         if (!use_mtp) {
             for (int i = 0; i < max_tokens; i++) {
-                llama_token new_token = common_sampler_sample(smpl, ctx, -1);
-                common_sampler_accept(smpl, new_token, true);
+                if (!has_sampled_next) {
+                    common_sampler_free(smpl);
+                    json err; err["error"] = "sampler did not produce a token";
+                    return heap_strdup(err.dump());
+                }
+                llama_token new_token = sampled_next;
+                has_sampled_next = false;
 
                 if (!emit_token(new_token, true)) break;
 
@@ -839,7 +944,16 @@ const char * aci_session_chat(
                 gen_batch.n_seq_id[0] = 1;
                 gen_batch.seq_id  [0][0] = sid;
                 gen_batch.logits  [0] = true;
-                int rc = llama_decode(ctx, gen_batch);
+                int rc = 0;
+                {
+                    std::lock_guard<std::mutex> lock(*session->ctx_mutex);
+                    rc = llama_decode(ctx, gen_batch);
+                    if (rc == 0 && i + 1 < max_tokens) {
+                        sampled_next = common_sampler_sample(smpl, ctx, -1);
+                        common_sampler_accept(smpl, sampled_next, true);
+                        has_sampled_next = true;
+                    }
+                }
                 llama_batch_free(gen_batch);
                 if (rc != 0) {
                     common_sampler_free(smpl);
@@ -856,6 +970,7 @@ const char * aci_session_chat(
             bool mtp_done = false;
 
             auto trim_mtp_contexts = [&](llama_pos pos) -> bool {
+                std::lock_guard<std::mutex> lock(*session->ctx_mutex);
                 auto * mem_tgt = llama_get_memory(ctx);
                 auto * mem_dft = llama_get_memory(session->ctx_mtp);
                 const bool ok_tgt = !mem_tgt || llama_memory_seq_rm(mem_tgt, sid, pos, -1);
@@ -864,6 +979,7 @@ const char * aci_session_chat(
             };
 
             auto trim_mtp_draft_context = [&](llama_pos pos) -> bool {
+                std::lock_guard<std::mutex> lock(*session->ctx_mutex);
                 auto * mem_dft = llama_get_memory(session->ctx_mtp);
                 return !mem_dft || llama_memory_seq_rm(mem_dft, sid, pos, -1);
             };
@@ -890,7 +1006,10 @@ const char * aci_session_chat(
                         /* .prompt   = */ &mtp_prompt,
                         /* .result   = */ &draft,
                     };
-                    common_speculative_draft(session->spec);
+                    {
+                        std::lock_guard<std::mutex> lock(*session->ctx_mutex);
+                        common_speculative_draft(session->spec);
+                    }
                     if ((int)draft.size() > n_draft_max) {
                         draft.resize(n_draft_max);
                     }
@@ -909,7 +1028,15 @@ const char * aci_session_chat(
                     common_batch_add(batch, draft[i], n_past + 1 + (llama_pos)i, { sid }, true);
                 }
 
-                int rc = llama_decode(ctx, batch);
+                int rc = 0;
+                bool spec_ok = true;
+                {
+                    std::lock_guard<std::mutex> lock(*session->ctx_mutex);
+                    rc = llama_decode(ctx, batch);
+                    if (rc == 0) {
+                        spec_ok = common_speculative_process(session->spec, batch);
+                    }
+                }
                 if (rc != 0) {
                     llama_batch_free(batch);
                     common_sampler_free(smpl);
@@ -917,7 +1044,7 @@ const char * aci_session_chat(
                     json err; err["error"] = "llama_decode failed during MTP generation";
                     return heap_strdup(err.dump());
                 }
-                if (!common_speculative_process(session->spec, batch)) {
+                if (!spec_ok) {
                     llama_batch_free(batch);
                     common_sampler_free(smpl);
                     aci_session_clear(session);
@@ -925,7 +1052,11 @@ const char * aci_session_chat(
                     return heap_strdup(err.dump());
                 }
 
-                auto ids = common_sampler_sample_and_accept_n(smpl, ctx, draft);
+                llama_tokens ids;
+                {
+                    std::lock_guard<std::mutex> lock(*session->ctx_mutex);
+                    ids = common_sampler_sample_and_accept_n(smpl, ctx, draft);
+                }
                 if (ids.empty()) {
                     llama_batch_free(batch);
                     common_sampler_free(smpl);
@@ -935,6 +1066,7 @@ const char * aci_session_chat(
                 }
 
                 if (!draft.empty()) {
+                    std::lock_guard<std::mutex> lock(*session->ctx_mutex);
                     common_speculative_accept(session->spec, sid, (uint16_t)(ids.size() - 1));
                 }
 
