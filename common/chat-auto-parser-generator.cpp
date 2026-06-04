@@ -129,6 +129,8 @@ common_peg_arena autoparser::build_parser(const generation_params & inputs, cons
         bool has_tools           = inputs.tools.is_array() && !inputs.tools.empty();
         bool has_response_format = inputs.json_schema.is_object() && !inputs.json_schema.empty();
         bool pure_content        = reasoning.mode == reasoning_mode::NONE;
+        bool require_tool_calls  = has_tools && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED &&
+                                  jinja_caps.supports_tool_calls;
 
         if (has_response_format) {
             auto response_format = p.rule("response-format", p.content(p.schema(p.json(), "response-format-schema", inputs.json_schema)));
@@ -139,9 +141,19 @@ common_peg_arena autoparser::build_parser(const generation_params & inputs, cons
             pure_content = false;
         } else if (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE && jinja_caps.supports_tool_calls) {
             parser = tools.build_parser(ctx);
+            if (require_tool_calls && ctx.extracting_reasoning && !reasoning.start.empty() && !reasoning.end.empty()) {
+                const auto start_pos = generation_prompt.rfind(reasoning.start);
+                const auto end_pos   = generation_prompt.rfind(reasoning.end);
+                if (start_pos != std::string::npos && (end_pos == std::string::npos || end_pos < start_pos)) {
+                    parser = p.optspace(reasoning.end) + parser;
+                }
+            }
             pure_content = false;
         } else {
             parser = content.build_parser(ctx);
+        }
+        if (require_tool_calls) {
+            return p.literal(generation_prompt) << parser;
         }
         return pure_content ? p.prefix(generation_prompt, reasoning.start) + parser : p.prefix(generation_prompt, reasoning.start) << parser;
     });
@@ -235,6 +247,9 @@ common_peg_parser analyze_tools::build_tool_parser_json_native(parser_build_cont
 
     // Handle content wrappers if present
     if (ctx.content && ctx.content->is_always_wrapped()) {
+        if (inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED) {
+            return tools_parser + p.end();
+        }
         auto wrapped_content = ctx.content->build_optional_wrapped(ctx);
         return ctx.reasoning_parser + wrapped_content + tools_parser + p.end();
     }
@@ -246,6 +261,9 @@ common_peg_parser analyze_tools::build_tool_parser_json_native(parser_build_cont
         tool_start = format.per_call_start;
     }
 
+    if (inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED) {
+        return tools_parser + p.end();
+    }
     return ctx.reasoning_parser + p.optional(p.content(p.until(tool_start))) + tools_parser + p.end();
 }
 
@@ -351,6 +369,10 @@ common_peg_parser analyze_tools::build_tool_parser_tag_json(parser_build_context
 
     if (!require_calls) {
         tool_calls = p.optional(tool_calls);
+    }
+
+    if (require_calls) {
+        return tool_calls + p.end();
     }
 
     std::string trigger_marker       = !format.section_start.empty() ? format.section_start : format.per_call_start;
@@ -482,6 +504,10 @@ common_peg_parser analyze_tools::build_tool_parser_tag_tagged(parser_build_conte
 
     if (!require_tools) {
         tool_calls = p.optional(tool_calls);
+    }
+
+    if (require_tools) {
+        return tool_calls + p.end();
     }
 
     std::string trigger_marker       = !format.section_start.empty() ? format.section_start : format.per_call_start;

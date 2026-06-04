@@ -1016,6 +1016,10 @@ static common_chat_params common_chat_params_init_ministral_3(const common_chat_
             auto max_calls  = inputs.parallel_tool_calls ? -1 : 1;
             auto tool_calls = p.trigger_rule("tool-call", p.repeat("[TOOL_CALLS]" + tool_choice, min_calls, max_calls));
 
+            if (inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED) {
+                return generation_prompt + tool_calls;
+            }
+
             return generation_prompt + (reasoning << p.content(p.until("[TOOL_CALLS]")) << tool_calls);
         }
 
@@ -1176,7 +1180,7 @@ static common_chat_params common_chat_params_init_gpt_oss(const common_chat_temp
             auto tool_call  = p.trigger_rule("tool-call", tool_choice);
 
             if (inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED) {
-                return p.zero_or_more(start + any) + start + tool_call;
+                return start + tool_call;
             }
 
             return p.zero_or_more(start + any) + start + (tool_call | final_msg);
@@ -1340,6 +1344,9 @@ static common_chat_params common_chat_params_init_gemma4(const common_chat_templ
             auto scan_to_toolcall = p.rule("scan-to-toolcall", p.until("<|tool_call>"));
             auto content = p.rule("content", p.content(p.until_one_of({"<|channel>", "<channel|>", "<|tool_call>"})));
             auto message = p.rule("message", thought + content);
+            if (inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED) {
+                return start + tool_call;
+            }
             return start + p.zero_or_more(message) + scan_to_toolcall + tool_call;
         }
 
@@ -1439,9 +1446,9 @@ static common_chat_params common_chat_params_init_functionary_v3_2(const common_
         auto ret = p.eps();
         if (inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED) {
             if (inputs.parallel_tool_calls) {
-                ret = p.choice({ content_and_tools, tools_only }) + p.end();
+                ret = tools_only + p.end();
             } else {
-                ret = p.choice({ content_until_tool + tool_choice, tools_only }) + p.end();
+                ret = tool_choice + p.end();
             }
         } else if (inputs.parallel_tool_calls) {
             ret = p.choice({ content_and_tools, content_only, tools_only }) + p.end();
@@ -1583,6 +1590,9 @@ static common_chat_params common_chat_params_init_kimi_k2(const common_chat_temp
         );
 
         auto content_before_tools = p.content(p.until_one_of({ SECTION_BEGIN, CALL_BEGIN }));
+        if (inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED) {
+            return generation_prompt + tool_calls + end;
+        }
 
         return generation_prompt + reasoning + content_before_tools + tool_calls + end;
     });
@@ -1676,6 +1686,9 @@ static common_chat_params common_chat_params_init_lfm2(const common_chat_templat
         );
 
         auto content = p.content(p.until(TOOL_CALL_START));
+        if (inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED) {
+            return generation_prompt + tool_calls + end;
+        }
 
         return generation_prompt + reasoning + content + tool_calls + end;
     });
@@ -1764,6 +1777,9 @@ static common_chat_params common_chat_params_init_lfm2_5(const common_chat_templ
 
         auto content = p.content(p.until_one_of({"<|tool_call_start|>", "["}));
         auto maybe_start = p.optional(p.literal("<|tool_call_start|>"));
+        if (inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED) {
+            return generation_prompt + maybe_start + tool_calls + end;
+        }
         return generation_prompt + reasoning + content + maybe_start + tool_calls + end;
     });
 
@@ -1837,7 +1853,11 @@ static common_chat_params common_chat_params_init_gigachat_v3(
             auto tool_call = p.rule("tool-call", p.literal(tool_call_start_prefix) + tool_choice);
             auto tool_calls = p.trigger_rule("tool-call-root", p.repeat(tool_call, /* min = */ min_calls, /* max = */ max_calls));
 
-            ret = p.content(p.until("<|message_sep|>\n\n")) << tool_calls;
+            if (inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED) {
+                ret = tool_calls;
+            } else {
+                ret = p.content(p.until("<|message_sep|>\n\n")) << tool_calls;
+            }
         } else {
             // Content only parser
             include_grammar = false;
@@ -2020,6 +2040,9 @@ static common_chat_params common_chat_params_init_deepseek_v3_2(const common_cha
         }
 
         auto content_before_tools = p.content(p.until(FC_START));
+        if (require_tools) {
+            return generation_prompt + tool_calls + end;
+        }
         return generation_prompt + reasoning + content_before_tools + tool_calls + end;
     });
 
