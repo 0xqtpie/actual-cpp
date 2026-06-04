@@ -7,6 +7,8 @@
 
 #pragma once
 
+#include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include "llama.h"
 
@@ -15,6 +17,37 @@ extern "C" {
 #endif
 
 typedef struct aci_session aci_session;
+typedef struct aci_batcher aci_batcher;
+
+enum aci_rpc_topology {
+    ACI_RPC_TOPOLOGY_HUB  = 0,
+    ACI_RPC_TOPOLOGY_RING = 1,
+};
+
+typedef struct aci_batcher_params {
+    const char * model_path;
+    const char * rpc_servers;
+    int32_t n_gpu_layers;
+    int32_t n_ctx;
+    int32_t n_batch;
+    int32_t n_ubatch;
+    int32_t n_threads;
+    int32_t n_threads_batch;
+    int32_t n_parallel;
+    int32_t n_rs_seq;
+    int32_t cache_type_k;
+    int32_t cache_type_v;
+    size_t memory_margin_bytes;
+    enum aci_rpc_topology rpc_topology;
+    bool fit_params;
+    bool use_mmap;
+    bool use_mlock;
+    bool check_tensors;
+    bool flash_attn;
+    bool kv_unified;
+    bool swa_full;
+    bool cont_batching;
+} aci_batcher_params;
 
 /** Streaming delta types. */
 enum aci_delta_type {
@@ -81,6 +114,49 @@ LLAMA_API const char * aci_session_chat_with_abort(
     aci_abort_callback abort_callback,
     void * abort_user_data
 );
+
+/**
+ * Default continuous-batching runtime parameters.
+ */
+LLAMA_API aci_batcher_params aci_batcher_default_params(void);
+
+/**
+ * Create an embedded llama.cpp server scheduler with continuous batching.
+ *
+ * The batcher owns its model, context, slots, and scheduler thread.
+ */
+LLAMA_API aci_batcher * aci_batcher_init(const aci_batcher_params * params);
+
+/**
+ * Run a chat/responses request through the embedded continuous batcher.
+ *
+ * `request_json` is OpenAI-compatible request JSON. If `callback` is not NULL,
+ * the request is forced into streaming mode and callback receives raw
+ * OpenAI-compatible stream JSON events via ACI_DELTA_JSON_EVENT.
+ *
+ * Returns heap-allocated JSON response. Caller frees with aci_str_free().
+ */
+LLAMA_API const char * aci_batcher_chat(
+    aci_batcher * batcher,
+    const char * request_json,
+    aci_stream_callback callback,
+    void * user_data
+);
+
+/** Actual shared context length of the embedded batcher. */
+LLAMA_API uint32_t aci_batcher_context_length(const aci_batcher * batcher);
+
+/** Whether the loaded model/chat template supports reasoning. */
+LLAMA_API bool aci_batcher_supports_reasoning(const aci_batcher * batcher);
+
+/** Count tokens for plain text with the loaded model vocabulary. */
+LLAMA_API int32_t aci_batcher_count_text_tokens(aci_batcher * batcher, const char * text);
+
+/** Last initialization/runtime error, or NULL. Do not free. */
+LLAMA_API const char * aci_batcher_last_error(const aci_batcher * batcher);
+
+/** Free the embedded batcher, terminating the scheduler thread. */
+LLAMA_API void aci_batcher_free(aci_batcher * batcher);
 
 /** Reset this session's KV cache pool. */
 LLAMA_API void aci_session_clear(aci_session * session);
