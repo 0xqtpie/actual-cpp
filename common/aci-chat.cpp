@@ -42,7 +42,7 @@ static char * heap_strdup(const std::string & s) {
     return buf;
 }
 
-static constexpr int32_t ACI_MTP_DRAFT_TOKENS = 16;
+static constexpr int32_t ACI_MTP_MAX_DRAFT_TOKENS = 16;
 
 static std::mutex g_aci_context_mutexes_mu;
 static std::unordered_map<llama_context *, std::weak_ptr<std::mutex>> g_aci_context_mutexes;
@@ -269,10 +269,20 @@ struct aci_session {
     std::shared_ptr<std::mutex>  ctx_mutex;
     std::vector<llama_token>     cached_tokens;
     llama_seq_id                 seq_id;
+    int32_t                      mtp_draft_tokens;
 };
 
 static void aci_session_init_mtp(aci_session * session) {
     if (!session || !model_supports_mtp(session->model)) {
+        return;
+    }
+
+    const uint32_t target_rs_seq = llama_n_rs_seq(session->ctx);
+    const int32_t n_draft = target_rs_seq > 0
+        ? std::min<int32_t>(ACI_MTP_MAX_DRAFT_TOKENS, (int32_t) target_rs_seq)
+        : ACI_MTP_MAX_DRAFT_TOKENS;
+    if (n_draft <= 0) {
+        LOG_WRN("%s: target context has no MTP draft capacity; continuing without MTP\n", __func__);
         return;
     }
 
@@ -281,7 +291,9 @@ static void aci_session_init_mtp(aci_session * session) {
     cparams.n_batch         = llama_n_batch(session->ctx);
     cparams.n_ubatch        = llama_n_ubatch(session->ctx);
     cparams.n_seq_max       = llama_n_seq_max(session->ctx);
-    cparams.n_rs_seq        = ACI_MTP_DRAFT_TOKENS;
+    // The draft phase decodes id_last at n_past and then removes that transient
+    // position plus the drafted tokens before target verification.
+    cparams.n_rs_seq        = target_rs_seq > 0 ? (uint32_t) n_draft + 1 : 0;
     cparams.n_threads       = llama_n_threads(session->ctx);
     cparams.n_threads_batch = llama_n_threads_batch(session->ctx);
     cparams.ctx_type        = LLAMA_CONTEXT_TYPE_MTP;
@@ -297,7 +309,7 @@ static void aci_session_init_mtp(aci_session * session) {
 
     common_params_speculative params;
     params.types = { COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
-    params.draft.n_max   = ACI_MTP_DRAFT_TOKENS;
+    params.draft.n_max   = n_draft;
     params.draft.n_min   = 0;
     params.draft.ctx_tgt = session->ctx;
     params.draft.ctx_dft = ctx_mtp;
@@ -319,8 +331,9 @@ static void aci_session_init_mtp(aci_session * session) {
 
     session->ctx_mtp = ctx_mtp;
     session->spec    = spec;
-    LOG_INF("%s: enabled automatic MTP speculative decoding (draft tokens: %d)\n",
-            __func__, ACI_MTP_DRAFT_TOKENS);
+    session->mtp_draft_tokens = n_draft;
+    LOG_INF("%s: enabled automatic MTP speculative decoding (draft tokens: %d, target n_rs_seq: %u, draft n_rs_seq: %u)\n",
+            __func__, n_draft, target_rs_seq, cparams.n_rs_seq);
 }
 
 aci_session * aci_session_init(llama_model * model, llama_context * ctx, int32_t seq_id) {
@@ -340,6 +353,7 @@ aci_session * aci_session_init(llama_model * model, llama_context * ctx, int32_t
         session->tmpls  = tmpls;
         session->ctx_mutex = aci_context_mutex(ctx);
         session->seq_id = seq_id;
+        session->mtp_draft_tokens = 0;
 
         aci_session_init_mtp(session);
 
@@ -1040,7 +1054,7 @@ const char * aci_session_chat_with_abort(
             llama_tokens mtp_prompt = session->cached_tokens;
             llama_token id_last = new_tokens.back();
             int n_past = (int)mtp_prompt.size();
-            const int n_mtp_batch = std::max(1, std::min(n_batch, ACI_MTP_DRAFT_TOKENS + 1));
+            const int n_mtp_batch = std::max(1, std::min(n_batch, session->mtp_draft_tokens + 1));
             llama_batch batch = llama_batch_init(n_mtp_batch, 0, 1);
             bool mtp_done = false;
 
@@ -1062,7 +1076,7 @@ const char * aci_session_chat_with_abort(
             while (n_generated < max_tokens && !cancelled && !hit_stop && !mtp_done) {
                 if (should_cancel()) break;
                 const int remaining = max_tokens - n_generated;
-                int n_draft_max = std::min(ACI_MTP_DRAFT_TOKENS, n_mtp_batch - 1);
+                int n_draft_max = std::min(session->mtp_draft_tokens, n_mtp_batch - 1);
                 n_draft_max = std::min(n_draft_max, remaining - 1);
                 n_draft_max = std::min(n_draft_max, n_ctx - n_past - 1);
                 n_draft_max = std::max(0, n_draft_max);
