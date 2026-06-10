@@ -33,6 +33,10 @@ struct common_oaicompat_responses_params {
     std::string model;
     std::time_t created = 0;
     common_oaicompat_usage usage;
+    // Generation stopped at the output-token limit rather than a natural
+    // stop; the response reports status "incomplete" per the OpenResponses
+    // spec instead of pretending it finished.
+    bool limit_stop = false;
 };
 
 struct common_oaicompat_chat_stream_state {
@@ -53,6 +57,9 @@ struct common_oaicompat_response_stream_state {
     bool reasoning_started = false;
     bool text_started = false;
     bool tool_calls_enabled = false;
+    // See common_oaicompat_responses_params::limit_stop; the terminal event
+    // becomes "response.incomplete" instead of "response.completed".
+    bool limit_stop = false;
 };
 
 json common_oaicompat_usage_json_chat(const common_oaicompat_usage & usage);

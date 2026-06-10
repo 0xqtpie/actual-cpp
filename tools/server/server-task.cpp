@@ -920,10 +920,11 @@ json server_task_result_cmpl_final::to_json_oaicompat_resp() {
     }
 
     common_oaicompat_responses_params params;
-    params.id      = oai_resp_id;
-    params.model   = oaicompat_model;
-    params.created = std::time(0);
-    params.usage   = { n_prompt_tokens, n_decoded, n_prompt_tokens_cache };
+    params.id         = oai_resp_id;
+    params.model      = oaicompat_model;
+    params.created    = std::time(0);
+    params.usage      = { n_prompt_tokens, n_decoded, n_prompt_tokens_cache };
+    params.limit_stop = stop == STOP_TYPE_LIMIT;
     return common_oaicompat_build_responses_response(params, msg, random_string);
 }
 
@@ -936,6 +937,7 @@ json server_task_result_cmpl_final::to_json_oaicompat_resp_stream() {
     state.created             = std::time(0);
     state.text_started        = oai_resp_text_block_started;
     state.tool_calls_enabled  = true;
+    state.limit_stop          = stop == STOP_TYPE_LIMIT;
 
     return common_oaicompat_build_response_final_events(
             state,

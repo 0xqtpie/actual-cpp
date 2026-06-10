@@ -435,16 +435,20 @@ json common_oaicompat_build_responses_response(
     }
 
     const std::time_t created = params.created == 0 ? std::time(nullptr) : params.created;
-    return json {
+    json response = json {
         {"completed_at", created},
         {"created_at",   created},
         {"id",           params.id},
         {"model",        params.model},
         {"object",       "response"},
         {"output",       output},
-        {"status",       "completed"},
+        {"status",       params.limit_stop ? "incomplete" : "completed"},
         {"usage",        common_oaicompat_usage_json_responses(params.usage)},
     };
+    if (params.limit_stop) {
+        response["incomplete_details"] = json { {"reason", "max_output_tokens"} };
+    }
+    return response;
 }
 
 json common_oaicompat_build_chat_stream_chunk(
@@ -684,17 +688,21 @@ std::vector<json> common_oaicompat_build_response_final_events(
         output.push_back(output_item);
     }
 
-    events.push_back(common_oaicompat_response_sse("response.completed", json {
-        {"response", json {
-            {"id",         state.response_id},
-            {"object",     "response"},
-            {"created_at", state.created},
-            {"status",     "completed"},
-            {"model",      state.model},
-            {"output",     output},
-            {"usage",      common_oaicompat_usage_json_responses(usage)},
-        }},
-    }));
+    json response = json {
+        {"id",         state.response_id},
+        {"object",     "response"},
+        {"created_at", state.created},
+        {"status",     state.limit_stop ? "incomplete" : "completed"},
+        {"model",      state.model},
+        {"output",     output},
+        {"usage",      common_oaicompat_usage_json_responses(usage)},
+    };
+    if (state.limit_stop) {
+        response["incomplete_details"] = json { {"reason", "max_output_tokens"} };
+    }
+    events.push_back(common_oaicompat_response_sse(
+        state.limit_stop ? "response.incomplete" : "response.completed",
+        json { {"response", response} }));
 
     return events;
 }
