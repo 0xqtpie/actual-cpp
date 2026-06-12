@@ -1,5 +1,6 @@
 #include "testing.h"
 
+#include "server-common.h"
 #include "server-task.h"
 
 #include <stdexcept>
@@ -153,9 +154,66 @@ static void test_responses_stream_backfills_message_start_when_text_was_deferred
     t.assert_true("deferred text responses should still complete with text output", contains_event(events, "response.output_text.done"));
 }
 
+// Build chat parse options with image input enabled and remote media fetch
+// DISABLED — the embedded ACI engine posture (data: URLs only).
+static server_chat_params chat_params_remote_media_disabled() {
+    server_chat_params opt;
+    opt.use_jinja          = false;
+    opt.prefill_assistant  = false;
+    opt.reasoning_format   = COMMON_REASONING_FORMAT_NONE;
+    opt.tmpls              = common_chat_templates_init(nullptr, "chatml");
+    opt.allow_image        = true;
+    opt.allow_audio        = false;
+    opt.allow_remote_media = false;
+    return opt;
+}
+
+static json image_chat_body(const std::string & url) {
+    return json{
+        {"model", "test-model"},
+        {"messages", json::array({
+            json{
+                {"role", "user"},
+                {"content", json::array({
+                    json{{"type", "text"}, {"text", "what is in this image?"}},
+                    json{{"type", "image_url"}, {"image_url", json{{"url", url}}}},
+                })},
+            },
+        })},
+    };
+}
+
+static void test_remote_media_urls_rejected_when_fetch_disabled(testing & t) {
+    const server_chat_params opt = chat_params_remote_media_disabled();
+
+    json body = image_chat_body("http://example.com/cat.png");
+    std::vector<raw_buffer> out_files;
+    try {
+        oaicompat_chat_params_parse(body, opt, out_files);
+        t.assert_true("http(s) media URL must be rejected when remote fetch is disabled", false);
+    } catch (const std::invalid_argument & e) {
+        t.assert_true(
+            "rejection must point at the data: URL remedy",
+            std::string(e.what()).find("data: URL") != std::string::npos);
+    }
+    t.assert_equal("no media buffered on rejection", size_t(0), out_files.size());
+}
+
+static void test_data_urls_still_accepted_when_remote_fetch_disabled(testing & t) {
+    const server_chat_params opt = chat_params_remote_media_disabled();
+
+    json body = image_chat_body("data:image/png;base64,aGVsbG8=");
+    std::vector<raw_buffer> out_files;
+    oaicompat_chat_params_parse(body, opt, out_files);
+
+    t.assert_equal("inline data: URL decodes into one media buffer", size_t(1), out_files.size());
+}
+
 int main() {
     testing t;
 
+    t.test("remote media URLs rejected when fetch disabled", test_remote_media_urls_rejected_when_fetch_disabled);
+    t.test("data: URLs accepted when remote fetch disabled", test_data_urls_still_accepted_when_remote_fetch_disabled);
     t.test("responses non-stream canonicalizes mixed tool turn", test_responses_nonstream_omits_message_output_for_tool_calls);
     t.test("responses non-stream preserves reasoning output", test_responses_nonstream_preserves_reasoning_output);
     t.test("responses stream preserves reasoning output", test_responses_stream_preserves_reasoning_output);

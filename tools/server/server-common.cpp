@@ -849,13 +849,18 @@ json oaicompat_completion_params_parse(const json & body) {
     return llama_params;
 }
 
-// media_path always end with '/', see arg.cpp
+// opt.media_path always ends with '/', see arg.cpp
 static void handle_media(
         std::vector<raw_buffer> & out_files,
         json & media_obj,
-        const std::string & media_path) {
+        const server_chat_params & opt) {
     std::string url = json_value(media_obj, "url", std::string());
     if (string_starts_with(url, "http")) {
+        if (!opt.allow_remote_media) {
+            // Embedded/private deployments must not dial out for media:
+            // request-controlled URLs are an SSRF + privacy surface.
+            throw std::invalid_argument("remote media URLs are disabled on this server - send media as a base64 data: URL instead");
+        }
         // download remote image
         // TODO @ngxson : maybe make these params configurable
         common_remote_params params;
@@ -873,7 +878,7 @@ static void handle_media(
         }
 
     } else if (string_starts_with(url, "file://")) {
-        if (media_path.empty()) {
+        if (opt.media_path.empty()) {
             throw std::invalid_argument("file:// URLs are not allowed unless --media-path is specified");
         }
         // load local image file
@@ -882,8 +887,8 @@ static void handle_media(
         if (!fs_validate_filename(file_path, true)) {
             throw std::invalid_argument("file path is not allowed: " + file_path);
         }
-        SRV_INF("loading image from local file '%s'\n", (media_path + file_path).c_str());
-        std::ifstream file(media_path + file_path, std::ios::binary);
+        SRV_INF("loading image from local file '%s'\n", (opt.media_path + file_path).c_str());
+        std::ifstream file(opt.media_path + file_path, std::ios::binary);
         if (!file) {
             throw std::invalid_argument("file does not exist or cannot be opened: " + file_path);
         }
@@ -996,7 +1001,7 @@ json oaicompat_chat_params_parse(
                 }
 
                 json image_url = json_value(p, "image_url", json::object());
-                handle_media(out_files, image_url, opt.media_path);
+                handle_media(out_files, image_url, opt);
 
                 p["type"] = "media_marker";
                 p["text"] = get_media_marker();

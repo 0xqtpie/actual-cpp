@@ -1235,6 +1235,7 @@ private:
                 /* reasoning_budget      */ params_base.sampling.reasoning_budget_tokens,
                 /* reasoning_budget_msg  */ params_base.sampling.reasoning_budget_message,
                 /* media_path            */ params_base.media_path,
+                /* allow_remote_media    */ params_base.media_remote_fetch,
                 /* force_pure_content    */ params_base.force_pure_content_parser
             };
         }
