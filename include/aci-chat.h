@@ -26,6 +26,9 @@ enum aci_rpc_topology {
 
 typedef struct aci_batcher_params {
     const char * model_path;
+    /** Optional multimodal projector (mmproj) GGUF enabling image/audio input.
+     *  NULL or empty disables multimodal support. */
+    const char * mmproj_path;
     const char * rpc_servers;
     int32_t n_gpu_layers;
     int32_t n_ctx;
@@ -47,6 +50,8 @@ typedef struct aci_batcher_params {
     bool kv_unified;
     bool swa_full;
     bool cont_batching;
+    /** Run the multimodal projector on GPU (matches llama-server default). */
+    bool mmproj_use_gpu;
 } aci_batcher_params;
 
 /** Streaming delta types. */
@@ -148,6 +153,12 @@ LLAMA_API uint32_t aci_batcher_context_length(const aci_batcher * batcher);
 
 /** Whether the loaded model/chat template supports reasoning. */
 LLAMA_API bool aci_batcher_supports_reasoning(const aci_batcher * batcher);
+
+/** Whether the loaded model+mmproj accepts image (vision) input. */
+LLAMA_API bool aci_batcher_supports_vision(const aci_batcher * batcher);
+
+/** Whether the loaded model+mmproj accepts audio input. */
+LLAMA_API bool aci_batcher_supports_audio(const aci_batcher * batcher);
 
 /** Count tokens for plain text with the loaded model vocabulary. */
 LLAMA_API int32_t aci_batcher_count_text_tokens(aci_batcher * batcher, const char * text);

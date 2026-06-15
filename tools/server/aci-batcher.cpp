@@ -36,6 +36,8 @@ struct aci_batcher {
     std::string last_error;
     uint32_t context_length = 0;
     bool supports_reasoning = false;
+    bool supports_vision = false;
+    bool supports_audio = false;
 };
 
 static char * aci_strdup(const std::string & value) {
@@ -255,6 +257,12 @@ static common_params common_params_from_aci(const aci_batcher_params & input) {
             params.model_alias.insert(model_alias);
         }
     }
+    params.mmproj.path = input.mmproj_path ? input.mmproj_path : "";
+    params.mmproj_use_gpu = input.mmproj_use_gpu;
+    // The embedded engine must never dial out for request-referenced media:
+    // a remote image URL would make the node fetch attacker-chosen addresses
+    // (SSRF + privacy leak). Inline base64 data: URLs only.
+    params.media_remote_fetch = false;
     params.rpc_servers = input.rpc_servers ? input.rpc_servers : "";
     params.rpc_topology = input.rpc_topology == ACI_RPC_TOPOLOGY_RING ? RPC_TOPOLOGY_RING : RPC_TOPOLOGY_HUB;
     params.n_gpu_layers = input.n_gpu_layers;
@@ -356,6 +364,7 @@ static bool emit_sse_events(
 aci_batcher_params aci_batcher_default_params(void) {
     aci_batcher_params params {};
     params.model_path = nullptr;
+    params.mmproj_path = nullptr;
     params.rpc_servers = nullptr;
     params.n_gpu_layers = -1;
     params.n_ctx = 0;
@@ -377,6 +386,7 @@ aci_batcher_params aci_batcher_default_params(void) {
     params.kv_unified = true;
     params.swa_full = false;
     params.cont_batching = true;
+    params.mmproj_use_gpu = true;
     return params;
 }
 
@@ -423,6 +433,8 @@ aci_batcher * aci_batcher_init(const aci_batcher_params * params_in) {
     batcher->context_length = llama_n_ctx(ctx);
     const auto meta = batcher->ctx_server.get_meta();
     batcher->supports_reasoning = meta.chat_params.enable_thinking;
+    batcher->supports_vision = meta.has_inp_image;
+    batcher->supports_audio = meta.has_inp_audio;
     batcher->routes = std::make_unique<server_routes>(batcher->params, batcher->ctx_server);
     batcher->routes->update_meta(batcher->ctx_server);
     batcher->loop_thread = std::thread([ptr = batcher.get()]() {
@@ -518,6 +530,14 @@ uint32_t aci_batcher_context_length(const aci_batcher * batcher) {
 
 bool aci_batcher_supports_reasoning(const aci_batcher * batcher) {
     return batcher ? batcher->supports_reasoning : false;
+}
+
+bool aci_batcher_supports_vision(const aci_batcher * batcher) {
+    return batcher ? batcher->supports_vision : false;
+}
+
+bool aci_batcher_supports_audio(const aci_batcher * batcher) {
+    return batcher ? batcher->supports_audio : false;
 }
 
 int32_t aci_batcher_count_text_tokens(aci_batcher * batcher, const char * text) {
