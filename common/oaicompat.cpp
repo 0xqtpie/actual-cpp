@@ -429,7 +429,7 @@ json common_oaicompat_build_responses_response(
             {"status",    "completed"},
             {"id",        "fc_" + id},
             {"arguments", tool_call.arguments},
-            {"call_id",   "fc_" + id},
+            {"call_id",   "call_" + id},
             {"name",      tool_call.name},
         });
     }
@@ -579,7 +579,7 @@ std::vector<json> common_oaicompat_build_response_partial_events(
                 {"item", json {
                     {"id",        "fc_" + state.current_function_id},
                     {"arguments", ""},
-                    {"call_id",   "fc_" + state.current_function_id},
+                    {"call_id",   "call_" + state.current_function_id},
                     {"name",      diff.tool_call_delta.name},
                     {"type",      "function_call"},
                     {"status",    "in_progress"},
@@ -679,7 +679,7 @@ std::vector<json> common_oaicompat_build_response_final_events(
             {"status",    "completed"},
             {"id",        "fc_" + id},
             {"arguments", tool_call.arguments},
-            {"call_id",   "fc_" + id},
+            {"call_id",   "call_" + id},
             {"name",      tool_call.name},
         };
         events.push_back(common_oaicompat_response_sse("response.output_item.done", json {
