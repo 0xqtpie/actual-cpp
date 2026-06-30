@@ -1822,6 +1822,44 @@ static void test_convert_responses_to_chatcmpl() {
         assert_equals(100, result.at("max_tokens").get<int>());
     }
 
+    // Test multimodal audio input conversion
+    {
+        json input = json::parse(R"({
+            "input": [
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "input_text",
+                            "text": "Transcribe this audio."
+                        },
+                        {
+                            "type": "input_audio",
+                            "input_audio": {
+                                "data": "UklGRiQAAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YQAAAAA=",
+                                "format": "wav"
+                            }
+                        }
+                    ]
+                }
+            ],
+            "model": "test-model"
+        })");
+
+        json result = server_chat_convert_responses_to_chatcmpl(input);
+
+        assert_equals((size_t)1, result.at("messages").size());
+        const auto & content = result.at("messages")[0].at("content");
+        assert_equals((size_t)2, content.size());
+        assert_equals(std::string("text"), content[0].at("type").get<std::string>());
+        assert_equals(std::string("Transcribe this audio."), content[0].at("text").get<std::string>());
+        assert_equals(std::string("input_audio"), content[1].at("type").get<std::string>());
+        assert_equals(std::string("wav"), content[1].at("input_audio").at("format").get<std::string>());
+        assert_equals(std::string("UklGRiQAAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YQAAAAA="),
+                      content[1].at("input_audio").at("data").get<std::string>());
+    }
+
     // Test mixed Responses tools: convert only function tools
     {
         json input = json::parse(R"({

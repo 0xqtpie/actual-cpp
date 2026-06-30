@@ -111,10 +111,18 @@ json common_oaicompat_responses_to_chat_completions(const json & response_body) 
                             }},
                             {"type", "image_url"},
                         });
+                    } else if (type == "input_audio") {
+                        if (!input_item.contains("input_audio")) {
+                            throw std::invalid_argument("'input_audio' is required");
+                        }
+                        chatcmpl_content.push_back({
+                            {"input_audio", input_item.at("input_audio")},
+                            {"type", "input_audio"},
+                        });
                     } else if (type == "input_file") {
                         throw std::invalid_argument("'input_file' is not supported by llamacpp at this moment");
                     } else {
-                        throw std::invalid_argument("'type' must be one of 'input_text', 'input_image', or 'input_file'");
+                        throw std::invalid_argument("'type' must be one of 'input_text', 'input_image', 'input_audio', or 'input_file'");
                     }
                 }
 
