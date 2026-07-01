@@ -29,6 +29,9 @@ typedef struct aci_batcher_params {
     /** Optional multimodal projector (mmproj) GGUF enabling image/audio input.
      *  NULL or empty disables multimodal support. */
     const char * mmproj_path;
+    /** Optional MTP draft model GGUF enabling speculative decoding.
+     *  NULL or empty disables sidecar MTP support. */
+    const char * mtp_draft_path;
     const char * rpc_servers;
     int32_t n_gpu_layers;
     int32_t n_ctx;

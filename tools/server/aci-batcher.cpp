@@ -195,14 +195,22 @@ static bool model_path_layer_count(const std::string & path, uint32_t & n_layers
     return ok;
 }
 
-static void configure_mtp_if_supported(common_params & params, int32_t n_rs_seq) {
-    if (!model_path_has_mtp_head(params.model.path)) {
+static void configure_mtp_if_supported(common_params & params, const char * mtp_draft_path, int32_t n_rs_seq) {
+    const int32_t n_draft = std::max(1, n_rs_seq);
+
+    if (mtp_draft_path != nullptr && mtp_draft_path[0] != '\0') {
+        params.speculative.draft.mparams.path = mtp_draft_path;
+        params.speculative.types = { COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
+        params.speculative.draft.n_max = n_draft;
+        params.speculative.draft.n_min = 0;
         return;
     }
 
-    params.speculative.types = { COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
-    params.speculative.draft.n_max = std::max(1, n_rs_seq);
-    params.speculative.draft.n_min = 0;
+    if (model_path_has_mtp_head(params.model.path)) {
+        params.speculative.types = { COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
+        params.speculative.draft.n_max = n_draft;
+        params.speculative.draft.n_min = 0;
+    }
 }
 
 static bool register_rpc_servers_for_batcher(const common_params & params, std::string & error) {
@@ -294,7 +302,7 @@ static common_params common_params_from_aci(const aci_batcher_params & input) {
     params.sleep_idle_seconds = -1;
     params.endpoint_slots = true;
     params.endpoint_metrics = false;
-    configure_mtp_if_supported(params, input.n_rs_seq);
+    configure_mtp_if_supported(params, input.mtp_draft_path, input.n_rs_seq);
     return params;
 }
 
@@ -365,6 +373,7 @@ aci_batcher_params aci_batcher_default_params(void) {
     aci_batcher_params params {};
     params.model_path = nullptr;
     params.mmproj_path = nullptr;
+    params.mtp_draft_path = nullptr;
     params.rpc_servers = nullptr;
     params.n_gpu_layers = -1;
     params.n_ctx = 0;
