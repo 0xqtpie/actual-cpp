@@ -79,7 +79,7 @@ jobs:
         if: ${{ (!matrix.disabled_on_pr || !github.event.pull_request) }}
         run: |
           cmake -B build -DGGML_SCHED_NO_REALLOC=ON
-          cmake --build build --config ${{ matrix.build_type }} -j $(sysctl -n hw.logicalcpu) --target llama-server
+          cmake --build build --config ${{ matrix.build_type }} -j $(sysctl -n hw.logicalcpu) --target aci-server
 
       - name: Tests
         id: server_integration_tests
@@ -90,4 +90,7 @@ jobs:
           source venv/bin/activate
           pip install -r requirements.txt
           export ${{ matrix.extra_args }}
+          # The fork's server binary is aci-server; the test harness defaults
+          # to upstream's llama-server path unless overridden.
+          export LLAMA_SERVER_BIN_PATH="$GITHUB_WORKSPACE/build/bin/aci-server"
           pytest -v -x -m "not slow"
