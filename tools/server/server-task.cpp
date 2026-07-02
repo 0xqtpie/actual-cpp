@@ -836,7 +836,11 @@ void server_task_result_cmpl_partial::update(task_result_state & state) {
         return; // begin marker only flushes headers, skip parsing
     }
     state.update_chat_msg(content, true, oaicompat_msg_diffs);
-    oai_resp_tool_calls_enabled = res_type == TASK_RESPONSE_TYPE_OAI_RESP && state.chat_parser_params.parse_tool_calls;
+    // Key the text-delta deferral on tools being present in the REQUEST.
+    // chat_parser_params.parse_tool_calls defaults to true (the parser should
+    // always recognize tool syntax), so gating on it suppressed visible text
+    // deltas for every tool-less /v1/responses stream.
+    oai_resp_tool_calls_enabled = res_type == TASK_RESPONSE_TYPE_OAI_RESP && state.tools_in_request;
 
     // Copy current state for use in to_json_*() (reflects state BEFORE this chunk)
     thinking_block_started = state.thinking_block_started;

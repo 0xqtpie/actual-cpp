@@ -89,6 +89,13 @@ struct task_params {
     // per-request parameters for chat parsing
     common_chat_parser_params chat_parser_params;
 
+    // whether the REQUEST declared usable tools (tools present and
+    // tool_choice != none). Distinct from chat_parser_params.parse_tool_calls,
+    // which defaults to true so the parser can always recognize tool syntax:
+    // response-shaping decisions (e.g. deferring text deltas in the Responses
+    // stream) must key on the request, not the parser default.
+    bool tools_in_request = false;
+
     // message spans for checkpointing
     common_chat_msg_spans message_spans;
 
@@ -104,6 +111,7 @@ struct task_result_state {
     // tracking diffs for partial tool calls
     std::vector<common_chat_msg_diff> diffs;
     common_chat_parser_params chat_parser_params;
+    bool tools_in_request = false; // see server_task_params::tools_in_request
     common_chat_msg chat_msg;
     std::string generated_text; // append new chunks of generated text here
     std::vector<std::string> generated_tool_call_ids;
@@ -244,7 +252,9 @@ struct server_task {
     // the task will be moved into queue, then onto slots
     // however, the state must be kept by caller (e.g., HTTP thread)
     task_result_state create_state() const {
-        return task_result_state(params.chat_parser_params);
+        task_result_state state(params.chat_parser_params);
+        state.tools_in_request = params.tools_in_request;
+        return state;
     }
 
     bool is_parent() const {

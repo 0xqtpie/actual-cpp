@@ -1072,6 +1072,7 @@ json oaicompat_chat_params_parse(
             throw std::invalid_argument("Cannot use custom grammar constraints with tools.");
         }
         llama_params["parse_tool_calls"] = true;
+        llama_params["tools_in_request"] = true;
     }
 
     // merge the template args provided from command line with the args provided in the user request
