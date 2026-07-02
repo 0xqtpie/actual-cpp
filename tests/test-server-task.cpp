@@ -137,6 +137,100 @@ static void test_responses_stream_partial_suppresses_text_deltas_when_tools_enab
     t.assert_true("tool-capable responses stream should still emit the function call item", saw_function_call_add);
 }
 
+// regression: chat_parser_params.parse_tool_calls defaults to true so the
+// parser can always recognize tool syntax. update() must key the Responses
+// text-delta deferral on the REQUEST having tools, never on the parser default —
+// otherwise every tool-less /v1/responses stream ships with zero
+// response.output_text.delta events and the visible answer only appears at done.
+static void test_responses_stream_update_keys_deferral_on_request_tools(testing & t) {
+    common_chat_parser_params parser_params; // parse_tool_calls defaults to true
+    t.assert_true("precondition: parser default must be tool-parsing enabled", parser_params.parse_tool_calls);
+
+    {
+        task_result_state state(parser_params); // tools_in_request defaults to false
+        server_task_result_cmpl_partial result;
+        result.res_type = TASK_RESPONSE_TYPE_OAI_RESP;
+        result.content  = "hi";
+        result.update(state);
+        t.assert_true("tool-less request must not defer text deltas despite parser default",
+                !result.oai_resp_tool_calls_enabled);
+    }
+
+    {
+        task_result_state state(parser_params);
+        state.tools_in_request = true;
+        server_task_result_cmpl_partial result;
+        result.res_type = TASK_RESPONSE_TYPE_OAI_RESP;
+        result.content  = "hi";
+        result.update(state);
+        t.assert_true("tools-in-request must keep the text-delta deferral",
+                result.oai_resp_tool_calls_enabled);
+    }
+}
+
+static void test_responses_stream_partial_emits_text_deltas_without_tools(testing & t) {
+    server_task_result_cmpl_partial result;
+    result.n_decoded = 1;
+    result.oai_resp_id = "resp_test";
+    result.oai_resp_reasoning_id = "rs_test";
+    result.oai_resp_message_id = "msg_test";
+    result.oai_resp_tool_calls_enabled = false; // what update() derives for tool-less requests
+
+    common_chat_msg_diff reasoning_diff;
+    reasoning_diff.reasoning_content_delta = "let me think";
+
+    common_chat_msg_diff text_diff_a;
+    text_diff_a.content_delta = "hel";
+    common_chat_msg_diff text_diff_b;
+    text_diff_b.content_delta = "lo";
+
+    result.oaicompat_msg_diffs = { reasoning_diff, text_diff_a, text_diff_b };
+
+    const json events = result.to_json_oaicompat_resp();
+
+    t.assert_true("tool-less responses stream should emit reasoning deltas",
+            contains_event(events, "response.reasoning_text.delta"));
+
+    std::string gathered;
+    bool saw_message_item_added = false;
+    bool saw_content_part_added = false;
+    for (const auto & event : events) {
+        if (event.at("event") == "response.output_text.delta") {
+            gathered += event.at("data").at("delta").get<std::string>();
+        }
+        if (event.at("event") == "response.output_item.added" &&
+                event.at("data").at("item").at("type") == "message") {
+            saw_message_item_added = true;
+        }
+        if (event.at("event") == "response.content_part.added") {
+            saw_content_part_added = true;
+        }
+    }
+    t.assert_true("tool-less responses stream must open the message output item", saw_message_item_added);
+    t.assert_true("tool-less responses stream must open the text content part", saw_content_part_added);
+    t.assert_equal("accumulated text deltas must equal the generated content", std::string("hello"), gathered);
+}
+
+static void test_responses_stream_partial_reasoning_only_emits_no_text_deltas(testing & t) {
+    server_task_result_cmpl_partial result;
+    result.n_decoded = 1;
+    result.oai_resp_id = "resp_test";
+    result.oai_resp_reasoning_id = "rs_test";
+    result.oai_resp_message_id = "msg_test";
+    result.oai_resp_tool_calls_enabled = false;
+
+    common_chat_msg_diff reasoning_diff;
+    reasoning_diff.reasoning_content_delta = "still thinking";
+    result.oaicompat_msg_diffs = { reasoning_diff };
+
+    const json events = result.to_json_oaicompat_resp();
+
+    t.assert_true("reasoning-only chunk emits reasoning deltas",
+            contains_event(events, "response.reasoning_text.delta"));
+    t.assert_true("reasoning-only chunk emits no text deltas",
+            !contains_event(events, "response.output_text.delta"));
+}
+
 static void test_responses_stream_backfills_message_start_when_text_was_deferred(testing & t) {
     server_task_result_cmpl_final result;
     result.oai_resp_id = "resp_test";
@@ -218,6 +312,9 @@ int main() {
     t.test("responses non-stream preserves reasoning output", test_responses_nonstream_preserves_reasoning_output);
     t.test("responses stream preserves reasoning output", test_responses_stream_preserves_reasoning_output);
     t.test("responses stream suppresses text before tool calls", test_responses_stream_partial_suppresses_text_deltas_when_tools_enabled);
+    t.test("responses stream keys text deferral on request tools", test_responses_stream_update_keys_deferral_on_request_tools);
+    t.test("responses stream emits text deltas without tools", test_responses_stream_partial_emits_text_deltas_without_tools);
+    t.test("responses stream reasoning-only emits no text deltas", test_responses_stream_partial_reasoning_only_emits_no_text_deltas);
     t.test("responses stream backfills deferred message start", test_responses_stream_backfills_message_start_when_text_was_deferred);
 
     if (t.failures > 0) {

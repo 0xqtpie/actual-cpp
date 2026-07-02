@@ -309,6 +309,9 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
     add((new field_bool("parse_tool_calls", params.chat_parser_params.parse_tool_calls))
         ->set_desc("Whether to parse tool calls from the generated output"));
 
+    add((new field_bool("tools_in_request", params.tools_in_request))
+        ->set_desc("Whether the request declared usable tools (set internally by the chat/responses handlers)"));
+
     add((new field_str("chat_parser"))
         ->set_desc("Chat parser configuration string")
         ->set_handler([&](field_eval_context & ctx, const json & data) {
