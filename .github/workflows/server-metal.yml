@@ -69,8 +69,10 @@ jobs:
         uses: actions/setup-node@v6
         with:
           node-version: "24"
-          cache: "npm"
-          cache-dependency-path: "tools/ui/package-lock.json"
+          # npm cache probing disabled: npm >= 11.16 on the self-hosted runners
+          # protects `npm config get cache`, which setup-node's cache feature
+          # calls - it has failed every server-metal run since 2026-06-30.
+          package-manager-cache: false
 
       - name: Build
         id: cmake_build
