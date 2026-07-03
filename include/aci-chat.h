@@ -163,6 +163,11 @@ LLAMA_API bool aci_batcher_supports_vision(const aci_batcher * batcher);
 /** Whether the loaded model+mmproj accepts audio input. */
 LLAMA_API bool aci_batcher_supports_audio(const aci_batcher * batcher);
 
+/** Whether the loaded model+mmproj accepts video input (frame sampling).
+ *  Reflects the engine build and model only; decoding additionally requires
+ *  ffmpeg/ffprobe on the host at request time. */
+LLAMA_API bool aci_batcher_supports_video(const aci_batcher * batcher);
+
 /** Count tokens for plain text with the loaded model vocabulary. */
 LLAMA_API int32_t aci_batcher_count_text_tokens(aci_batcher * batcher, const char * text);
 

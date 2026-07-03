@@ -38,6 +38,7 @@ struct aci_batcher {
     bool supports_reasoning = false;
     bool supports_vision = false;
     bool supports_audio = false;
+    bool supports_video = false;
 };
 
 static char * aci_strdup(const std::string & value) {
@@ -444,6 +445,7 @@ aci_batcher * aci_batcher_init(const aci_batcher_params * params_in) {
     batcher->supports_reasoning = meta.chat_params.enable_thinking;
     batcher->supports_vision = meta.has_inp_image;
     batcher->supports_audio = meta.has_inp_audio;
+    batcher->supports_video = meta.has_inp_video;
     batcher->routes = std::make_unique<server_routes>(batcher->params, batcher->ctx_server);
     batcher->routes->update_meta(batcher->ctx_server);
     batcher->loop_thread = std::thread([ptr = batcher.get()]() {
@@ -547,6 +549,10 @@ bool aci_batcher_supports_vision(const aci_batcher * batcher) {
 
 bool aci_batcher_supports_audio(const aci_batcher * batcher) {
     return batcher ? batcher->supports_audio : false;
+}
+
+bool aci_batcher_supports_video(const aci_batcher * batcher) {
+    return batcher ? batcher->supports_video : false;
 }
 
 int32_t aci_batcher_count_text_tokens(aci_batcher * batcher, const char * text) {
