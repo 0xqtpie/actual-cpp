@@ -707,7 +707,7 @@ struct mtmd_helper_video {
         return !input_buf.empty();
     }
 
-    bool probe(float fps_target_arg) {
+    bool probe(float fps_target_arg, int32_t max_frames) {
         const char * input_arg = is_buf_input() ? "pipe:0" : path.c_str();
         const char * cmd[] = {
             ffprobe_bin.c_str(),
@@ -777,6 +777,12 @@ struct mtmd_helper_video {
         }
 
         fps_target = fps_target_arg > 0.0f ? fps_target_arg : orig_fps;
+        if (max_frames > 0 && duration > 0.0f && duration * fps_target > (float)max_frames) {
+            const float adjusted = (float)max_frames / duration;
+            LOG_INF("%s: %.2f fps over %.2fs would exceed max_frames=%d; lowering to %.3f fps for uniform full-duration sampling\n",
+                    __func__, fps_target, duration, max_frames, adjusted);
+            fps_target = adjusted;
+        }
         info.width    = width;
         info.height   = height;
         info.fps      = fps_target;
@@ -946,6 +952,7 @@ mtmd_helper_video_init_params mtmd_helper_video_init_params_default() {
         /* fps_target             */ 4.0f,
         /* ffmpeg_bin_dir         */ nullptr,
         /* timestamp_interval_ms  */ 5000,
+        /* max_frames             */ 32,
     };
 }
 
@@ -982,7 +989,7 @@ mtmd_helper_video * mtmd_helper_video_init(
     ctx->ffprobe_bin          = video_resolve_bin(params.ffmpeg_bin_dir, "ffprobe");
     ctx->timestamp_interval_ms = params.timestamp_interval_ms;
 
-    if (!ctx->probe(params.fps_target)) {
+    if (!ctx->probe(params.fps_target, params.max_frames)) {
         LOG_ERR("%s: ffprobe failed for '%s' (is ffprobe in PATH?)\n", __func__, path);
         delete ctx;
         return nullptr;
@@ -1014,7 +1021,7 @@ mtmd_helper_video * mtmd_helper_video_init_from_buf(
     ctx->ffprobe_bin           = video_resolve_bin(params.ffmpeg_bin_dir, "ffprobe");
     ctx->timestamp_interval_ms = params.timestamp_interval_ms;
 
-    if (!ctx->probe(params.fps_target)) {
+    if (!ctx->probe(params.fps_target, params.max_frames)) {
         LOG_ERR("%s: ffprobe failed on buffer (is ffprobe in PATH?)\n", __func__);
         delete ctx;
         return nullptr;
