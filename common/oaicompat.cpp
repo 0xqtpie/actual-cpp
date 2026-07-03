@@ -119,10 +119,18 @@ json common_oaicompat_responses_to_chat_completions(const json & response_body) 
                             {"input_audio", input_item.at("input_audio")},
                             {"type", "input_audio"},
                         });
+                    } else if (type == "input_video") {
+                        if (!input_item.contains("input_video")) {
+                            throw std::invalid_argument("'input_video' is required");
+                        }
+                        chatcmpl_content.push_back({
+                            {"input_video", input_item.at("input_video")},
+                            {"type", "input_video"},
+                        });
                     } else if (type == "input_file") {
                         throw std::invalid_argument("'input_file' is not supported by llamacpp at this moment");
                     } else {
-                        throw std::invalid_argument("'type' must be one of 'input_text', 'input_image', 'input_audio', or 'input_file'");
+                        throw std::invalid_argument("'type' must be one of 'input_text', 'input_image', 'input_audio', 'input_video', or 'input_file'");
                     }
                 }
 

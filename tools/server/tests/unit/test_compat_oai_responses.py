@@ -71,3 +71,42 @@ def test_responses_stream_with_openai_library():
             assert r.response.output[0].id.startswith("msg_")
             assert gathered_text == r.response.output_text
             assert match_regex("(Suddenly)+", r.response.output_text)
+
+# raw base64 of an MP4 ftyp box header — stands in for video bytes; the test
+# model is text-only so the request must fail at the modality gate, not at the
+# Responses conversion whitelist (which previously rejected input_video with 400)
+FAKE_VIDEO_B64 = "AAAAIGZ0eXBpc29tAAAAAGlzb21pc28yYXZjMW1wNDE="
+
+def test_responses_input_video_passes_conversion_fails_modality_gate():
+    """input_video must survive the Responses->chat conversion; on a text-only
+    model it fails at the media gate with a video-specific error, proving the
+    part reached the parser instead of dying at the type whitelist."""
+    global server
+    server.start()
+    res = server.make_request("POST", "/v1/responses", data={
+        "model": "gpt-4.1",
+        "max_output_tokens": 8,
+        "input": [
+            {"role": "user", "content": [
+                {"type": "input_text", "text": "Describe this video."},
+                {"type": "input_video", "input_video": {"data": FAKE_VIDEO_B64, "format": "mp4"}},
+            ]},
+        ],
+    })
+    body = str(res.body)
+    assert "must be one of" not in body  # the old whitelist rejection
+    assert "video input is not supported" in body
+
+def test_responses_input_video_missing_payload_rejected():
+    global server
+    server.start()
+    res = server.make_request("POST", "/v1/responses", data={
+        "model": "gpt-4.1",
+        "max_output_tokens": 8,
+        "input": [
+            {"role": "user", "content": [
+                {"type": "input_video", "data": FAKE_VIDEO_B64},
+            ]},
+        ],
+    })
+    assert "'input_video' is required" in str(res.body)
