@@ -2,6 +2,7 @@ import pytest
 from utils import *
 import base64
 import requests
+import shutil
 
 server: ServerProcess
 
@@ -178,3 +179,48 @@ def test_vision_embeddings(prompt, image_data, success):
         assert content[0]['embedding'] != content[2]['embedding']
     else:
         assert res.status_code != 200
+
+
+@pytest.mark.skipif(
+    shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None,
+    reason="video decoding requires ffmpeg/ffprobe on the host",
+)
+def test_video_chat_completion(tmp_path):
+    """End-to-end video: input_video raw base64 through /chat/completions must
+    decode frames (via ffmpeg) and produce a completion, on both the chat and
+    Responses routes. Guards the whole frame-sampling pipeline."""
+    global server
+    server.n_ctx = 8192  # 2s at 4 fps = 8 frames x 256 tokens for tinygemma3
+    server.start()
+    clip = tmp_path / "clip.mp4"
+    subprocess.run([
+        "ffmpeg", "-y", "-f", "lavfi", "-i", "color=c=red:s=64x64:d=2",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+        str(clip),
+    ], check=True, capture_output=True)
+    video_b64 = base64.b64encode(clip.read_bytes()).decode("utf-8")
+    res = server.make_request("POST", "/chat/completions", data={
+        "temperature": 0.0,
+        "top_k": 1,
+        "messages": [
+            {"role": "user", "content": [
+                {"type": "text", "text": "What is in this video:"},
+                {"type": "input_video", "input_video": {"data": video_b64, "format": "mp4"}},
+            ]},
+        ],
+    })
+    assert res.status_code == 200
+    choice = res.body["choices"][0]
+    assert choice["message"]["content"]
+
+    res = server.make_request("POST", "/v1/responses", data={
+        "max_output_tokens": 32,
+        "input": [
+            {"role": "user", "content": [
+                {"type": "input_text", "text": "What is in this video:"},
+                {"type": "input_video", "input_video": {"data": video_b64, "format": "mp4"}},
+            ]},
+        ],
+    })
+    assert res.status_code == 200
+    assert res.body.get("error") is None

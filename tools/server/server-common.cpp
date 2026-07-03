@@ -694,7 +694,7 @@ server_tokens process_mtmd_prompt(mtmd_context * mctx, const std::string & promp
     for (auto & file : files) {
         auto out = mtmd_helper_bitmap_init_from_buf(mctx, file.data(), file.size(), is_placeholder);
         if (!out.bitmap) {
-            throw std::runtime_error("Failed to load image or audio file");
+            throw std::runtime_error("Failed to load media file (image, audio, or video) - hint: video decoding requires ffmpeg/ffprobe installed on the server host, and MP4s must have the moov atom at the start (ffmpeg -movflags +faststart)");
         }
         bitmaps.entries.emplace_back(out.bitmap);
         if (out.video_ctx) {
