@@ -646,6 +646,7 @@ struct mtmd_helper_video {
     std::string ffmpeg_bin;
     std::string ffprobe_bin;
     float fps_target = 0.0f;
+    int32_t max_frames = 0;
     mtmd_helper_video_info info = {};
 
     // RAII wrapper for managing subprocess
@@ -712,7 +713,7 @@ struct mtmd_helper_video {
         const char * cmd[] = {
             ffprobe_bin.c_str(),
             "-v", "quiet",
-            "-show_entries", "stream=width,height,r_frame_rate,nb_frames,duration",
+            "-show_entries", "stream=width,height,r_frame_rate,nb_frames,duration:format=duration",
             "-select_streams", "v:0",
             "-of", "default=noprint_wrappers=1",
             input_arg,
@@ -772,7 +773,7 @@ struct mtmd_helper_video {
             return false;
         }
 
-        if (duration < 0.0f && n_frames_orig > 0) {
+        if (duration <= 0.0f && n_frames_orig > 0) {
             duration = (float)n_frames_orig / orig_fps;
         }
 
@@ -786,9 +787,9 @@ struct mtmd_helper_video {
         info.width    = width;
         info.height   = height;
         info.fps      = fps_target;
+        info.n_frames = duration > 0.0f ? (int32_t)(duration * fps_target + 0.5f) : -1;
         LOG_DBG("%s: %ux%u fps=%.2f duration=%.2fs n_frames=%d\n",
                 __func__, width, height, fps_target, duration, info.n_frames);
-        info.n_frames = duration > 0.0f ? (int32_t)(duration * fps_target + 0.5f) : -1;
         frame_buf.resize((size_t)width * height * 3);
         return true;
     }
@@ -904,6 +905,16 @@ struct mtmd_helper_video {
             return (current_frame == 0) ? -2 : -1;
         }
 
+        // hard backstop for streams whose metadata duration was unknown or
+        // misreported: the fps pre-adjustment in probe() cannot bound those,
+        // so stop decoding at the cap instead of ingesting unbounded frames
+        if (max_frames > 0 && current_frame >= max_frames) {
+            LOG_WRN("%s: reached max_frames=%d before end of stream (unknown or misreported duration); dropping remaining frames\n",
+                    __func__, max_frames);
+            stop_ffmpeg();
+            return -1;
+        }
+
         if (!start_emitted) {
             start_emitted = true;
             if (!prompt_start.empty()) {
@@ -988,6 +999,7 @@ mtmd_helper_video * mtmd_helper_video_init(
     ctx->ffmpeg_bin           = video_resolve_bin(params.ffmpeg_bin_dir, "ffmpeg");
     ctx->ffprobe_bin          = video_resolve_bin(params.ffmpeg_bin_dir, "ffprobe");
     ctx->timestamp_interval_ms = params.timestamp_interval_ms;
+    ctx->max_frames            = params.max_frames;
 
     if (!ctx->probe(params.fps_target, params.max_frames)) {
         LOG_ERR("%s: ffprobe failed for '%s' (is ffprobe in PATH?)\n", __func__, path);
@@ -1020,6 +1032,7 @@ mtmd_helper_video * mtmd_helper_video_init_from_buf(
     ctx->ffmpeg_bin            = video_resolve_bin(params.ffmpeg_bin_dir, "ffmpeg");
     ctx->ffprobe_bin           = video_resolve_bin(params.ffmpeg_bin_dir, "ffprobe");
     ctx->timestamp_interval_ms = params.timestamp_interval_ms;
+    ctx->max_frames            = params.max_frames;
 
     if (!ctx->probe(params.fps_target, params.max_frames)) {
         LOG_ERR("%s: ffprobe failed on buffer (is ffprobe in PATH?)\n", __func__);

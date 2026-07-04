@@ -120,8 +120,14 @@ json common_oaicompat_responses_to_chat_completions(const json & response_body) 
                             {"type", "input_audio"},
                         });
                     } else if (type == "input_video") {
-                        if (!input_item.contains("input_video")) {
-                            throw std::invalid_argument("'input_video' is required");
+                        if (!input_item.contains("input_video") || !input_item.at("input_video").is_object()) {
+                            throw std::invalid_argument("'input_video' (object) is required");
+                        }
+                        const json & input_video = input_item.at("input_video");
+                        const bool has_data = input_video.contains("data") && input_video.at("data").is_string();
+                        const bool has_url  = input_video.contains("url")  && input_video.at("url").is_string();
+                        if (!has_data && !has_url) {
+                            throw std::invalid_argument("'input_video' requires a string 'data' (raw base64) or 'url'");
                         }
                         chatcmpl_content.push_back({
                             {"input_video", input_item.at("input_video")},

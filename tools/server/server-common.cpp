@@ -845,7 +845,7 @@ static void handle_media(
         if (!opt.allow_remote_media) {
             // Embedded/private deployments must not dial out for media:
             // request-controlled URLs are an SSRF + privacy surface.
-            throw std::invalid_argument("remote media URLs are disabled on this server - send media as a base64 data: URL instead");
+            throw std::invalid_argument("remote media URLs are disabled on this server - send images as a base64 data: URL, and audio/video as raw base64 in the 'data' field");
         }
         // download remote image
         // TODO @ngxson : maybe make these params configurable
@@ -898,6 +898,11 @@ static void handle_media(
 
     } else {
         // try as raw base64 string
+        if (string_starts_with(url, "data:")) {
+            // base64_decode would silently mangle the "data" prefix into
+            // garbage bytes and fail much later with a misleading decode error
+            throw std::invalid_argument("this media type expects raw base64 in 'data' (or a plain URL in 'url'); 'data:' URIs are only accepted for image_url parts");
+        }
         auto decoded_data = base64_decode(url);
         if (decoded_data.empty()) {
             throw std::runtime_error("Invalid base64 value");
