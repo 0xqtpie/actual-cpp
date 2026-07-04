@@ -95,7 +95,12 @@ def test_responses_input_video_passes_conversion_fails_modality_gate():
     })
     body = str(res.body)
     assert "must be one of" not in body  # the old whitelist rejection
-    assert "video input is not supported" in body
+    # two valid gates can reject this depending on the surface under test:
+    # the engine parser ("video input is not supported - hint: ...") or the
+    # daemon's request-side capability gate (code unsupported_feature,
+    # "...does not report video support")
+    assert "video" in body
+    assert "not supported" in body or "unsupported" in body or "video support" in body
 
 def test_responses_input_video_missing_payload_rejected():
     global server
