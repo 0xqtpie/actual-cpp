@@ -94,10 +94,16 @@ jobs:
           "$PYTHON_BIN" -m venv venv
           source venv/bin/activate
           pip install -r requirements.txt
-          # The video pytests skip without ffmpeg; provision it so the
-          # frame-sampling pipeline keeps real CI coverage instead of a
-          # silently-skipped detector.
-          command -v ffmpeg >/dev/null 2>&1 && command -v ffprobe >/dev/null 2>&1 || brew install ffmpeg
+          # The video pytests skip without ffmpeg. Try to provision it,
+          # but degrade to a visible warning rather than failing the job: the
+          # self-hosted runner's user does not own /opt/homebrew, so brew
+          # installs need one-time runner provisioning.
+          for d in /opt/homebrew/bin /usr/local/bin; do
+            [ -x "$d/ffmpeg" ] && [ -x "$d/ffprobe" ] && export PATH="$d:$PATH"
+          done
+          if ! command -v ffmpeg >/dev/null 2>&1 || ! command -v ffprobe >/dev/null 2>&1; then
+            brew install ffmpeg 2>/dev/null || echo "::warning title=ffmpeg unavailable::video e2e pytests will skip on this runner; provision ffmpeg (brew ownership) to restore coverage"
+          fi
           export ${{ matrix.extra_args }}
           # The fork's server binary is aci-server; the test harness defaults
           # to upstream's llama-server path unless overridden.
