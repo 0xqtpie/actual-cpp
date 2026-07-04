@@ -1860,6 +1860,71 @@ static void test_convert_responses_to_chatcmpl() {
                       content[1].at("input_audio").at("data").get<std::string>());
     }
 
+    // Test multimodal video input conversion
+    {
+        json input = json::parse(R"({
+            "input": [
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "input_text",
+                            "text": "Describe this video."
+                        },
+                        {
+                            "type": "input_video",
+                            "input_video": {
+                                "data": "AAAAIGZ0eXBpc29tAAAAAGlzb21pc28yYXZjMW1wNDE=",
+                                "format": "mp4"
+                            }
+                        }
+                    ]
+                }
+            ],
+            "model": "test-model"
+        })");
+
+        json result = server_chat_convert_responses_to_chatcmpl(input);
+
+        assert_equals((size_t)1, result.at("messages").size());
+        const auto & content = result.at("messages")[0].at("content");
+        assert_equals((size_t)2, content.size());
+        assert_equals(std::string("text"), content[0].at("type").get<std::string>());
+        assert_equals(std::string("Describe this video."), content[0].at("text").get<std::string>());
+        assert_equals(std::string("input_video"), content[1].at("type").get<std::string>());
+        assert_equals(std::string("mp4"), content[1].at("input_video").at("format").get<std::string>());
+        assert_equals(std::string("AAAAIGZ0eXBpc29tAAAAAGlzb21pc28yYXZjMW1wNDE="),
+                      content[1].at("input_video").at("data").get<std::string>());
+    }
+
+    // Test that input_video without the 'input_video' payload is rejected
+    {
+        json input = json::parse(R"({
+            "input": [
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "input_video",
+                            "data": "AAAAIGZ0eXBpc29tAAAAAGlzb21pc28yYXZjMW1wNDE="
+                        }
+                    ]
+                }
+            ],
+            "model": "test-model"
+        })");
+
+        bool threw = false;
+        try {
+            server_chat_convert_responses_to_chatcmpl(input);
+        } catch (const std::invalid_argument &) {
+            threw = true;
+        }
+        assert_equals(true, threw);
+    }
+
     // Test mixed Responses tools: convert only function tools
     {
         json input = json::parse(R"({

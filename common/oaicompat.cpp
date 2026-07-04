@@ -119,10 +119,24 @@ json common_oaicompat_responses_to_chat_completions(const json & response_body) 
                             {"input_audio", input_item.at("input_audio")},
                             {"type", "input_audio"},
                         });
+                    } else if (type == "input_video") {
+                        if (!input_item.contains("input_video") || !input_item.at("input_video").is_object()) {
+                            throw std::invalid_argument("'input_video' (object) is required");
+                        }
+                        const json & input_video = input_item.at("input_video");
+                        const bool has_data = input_video.contains("data") && input_video.at("data").is_string();
+                        const bool has_url  = input_video.contains("url")  && input_video.at("url").is_string();
+                        if (!has_data && !has_url) {
+                            throw std::invalid_argument("'input_video' requires a string 'data' (raw base64) or 'url'");
+                        }
+                        chatcmpl_content.push_back({
+                            {"input_video", input_item.at("input_video")},
+                            {"type", "input_video"},
+                        });
                     } else if (type == "input_file") {
                         throw std::invalid_argument("'input_file' is not supported by llamacpp at this moment");
                     } else {
-                        throw std::invalid_argument("'type' must be one of 'input_text', 'input_image', 'input_audio', or 'input_file'");
+                        throw std::invalid_argument("'type' must be one of 'input_text', 'input_image', 'input_audio', 'input_video', or 'input_file'");
                     }
                 }
 
