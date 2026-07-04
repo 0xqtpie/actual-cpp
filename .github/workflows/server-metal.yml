@@ -86,7 +86,12 @@ jobs:
         if: ${{ (!matrix.disabled_on_pr || !github.event.pull_request) }}
         run: |
           cd tools/server/tests
-          python3 -m venv venv
+          # The repo requires Python >= 3.10 (pyproject requires-python); the
+          # runner's bare python3 can resolve to Xcode's 3.9, which breaks the
+          # test harness at import time (PEP 604 annotations).
+          PYTHON_BIN="$(command -v python3.13 || command -v python3.12 || command -v python3.11 || command -v python3.10 || command -v python3)"
+          "$PYTHON_BIN" --version
+          "$PYTHON_BIN" -m venv venv
           source venv/bin/activate
           pip install -r requirements.txt
           export ${{ matrix.extra_args }}
