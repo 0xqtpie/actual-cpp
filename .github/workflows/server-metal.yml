@@ -94,6 +94,10 @@ jobs:
           "$PYTHON_BIN" -m venv venv
           source venv/bin/activate
           pip install -r requirements.txt
+          # The video pytests skip without ffmpeg; provision it so the
+          # frame-sampling pipeline keeps real CI coverage instead of a
+          # silently-skipped detector.
+          command -v ffmpeg >/dev/null 2>&1 && command -v ffprobe >/dev/null 2>&1 || brew install ffmpeg
           export ${{ matrix.extra_args }}
           # The fork's server binary is aci-server; the test harness defaults
           # to upstream's llama-server path unless overridden.

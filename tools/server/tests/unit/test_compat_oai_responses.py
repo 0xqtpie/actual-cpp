@@ -109,4 +109,18 @@ def test_responses_input_video_missing_payload_rejected():
             ]},
         ],
     })
-    assert "'input_video' is required" in str(res.body)
+    assert "'input_video' (object) is required" in str(res.body)
+
+def test_responses_input_video_without_data_or_url_rejected():
+    global server
+    server.start()
+    res = server.make_request("POST", "/v1/responses", data={
+        "model": "gpt-4.1",
+        "max_output_tokens": 8,
+        "input": [
+            {"role": "user", "content": [
+                {"type": "input_video", "input_video": {"format": "mp4"}},
+            ]},
+        ],
+    })
+    assert "'input_video' requires a string 'data' (raw base64) or 'url'" in str(res.body)
