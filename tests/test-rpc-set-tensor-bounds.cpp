@@ -402,7 +402,7 @@ static void test_oob_offset_wrap(int port) {
 
     // The server should reject the request and close the connection.
     // Detect closure: try to recv — should get 0 (EOF) or error, not data.
-    uint8_t dummy;
+    char dummy;
     recv_size n = recv(s, &dummy, 1, 0);
     (void)n;
     TEST_CHECK(n <= 0 && "server did NOT close connection after OOB SET_TENSOR — possible OOB write!");
@@ -441,7 +441,7 @@ static void test_oob_offset_large(int port) {
     TEST_CHECK(sent && "failed to send SET_TENSOR packet");
     (void)sent;
 
-    uint8_t dummy;
+    char dummy;
     recv_size n = recv(s, &dummy, 1, 0);
     (void)n;
     TEST_CHECK(n <= 0 && "server did NOT close connection after large OOB offset");

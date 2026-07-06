@@ -1568,12 +1568,15 @@ static bool validate_tensor_bounds(const ggml_tensor* tensor,
         return false;
     }
 
-    // belt-and-braces: data_ptr + offset must not wrap and must stay in-range
-    uint64_t write_start = 0;
-    if (__builtin_add_overflow(data_ptr, offset, &write_start)) {
+    // belt-and-braces: [data_ptr+offset, data_ptr+offset+size) must not wrap and
+    // must stay within [buffer_base, buffer_end). Use a portable overflow check
+    // (MSVC has no __builtin_add_overflow). The write_start > buffer_end guard
+    // must precede the subtraction so buffer_end - write_start cannot underflow.
+    if (data_ptr > UINT64_MAX - offset) {
         return false;
     }
-    if (write_start < buffer_base || write_start + size > buffer_end) {
+    const uint64_t write_start = data_ptr + offset;
+    if (write_start < buffer_base || write_start > buffer_end || size > buffer_end - write_start) {
         return false;
     }
 
