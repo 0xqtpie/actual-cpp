@@ -255,6 +255,11 @@ if (GGML_RPC)
     add_executable(test-rpc-ring test-rpc-ring.cpp)
     target_link_libraries(test-rpc-ring PRIVATE ggml)
     add_test(NAME test-rpc-ring COMMAND test-rpc-ring)
+
+    # RPC SET_TENSOR bounds security test — negative test for offset-overflow OOB write
+    add_executable(test-rpc-set-tensor-bounds test-rpc-set-tensor-bounds.cpp)
+    target_link_libraries(test-rpc-set-tensor-bounds PRIVATE ggml)
+    llama_test(test-rpc-set-tensor-bounds)
 endif()
 
 llama_build_and_test(test-model-load-cancel.cpp LABEL "model")

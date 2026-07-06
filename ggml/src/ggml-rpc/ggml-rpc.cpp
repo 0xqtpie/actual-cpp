@@ -1532,25 +1532,51 @@ static void consume_remaining_data(const socket_ptr & sock, size_t size) {
     }
 }
 
-// Helper function to validate tensor bounds before writing
-static bool validate_tensor_bounds(const ggml_tensor* tensor, 
-                                  uint64_t data_ptr, 
-                                  uint64_t offset, 
-                                  size_t size) {
+// Helper function to validate tensor bounds before writing.
+//
+// SECURITY: `offset` is attacker-controlled (read straight off the wire) and
+// `data_ptr` comes from the serialized rpc_tensor.  The old formulation
+// `data_ptr + offset + size > buffer_end` can integer-overflow (wrap to a
+// small value) and pass the check, allowing an out-of-bounds heap write in the
+// streaming SET_TENSOR path.  Rearrange so that no addition of two attacker-
+// influenced values can wrap:
+//   1. The base pointer must already lie within [buffer_base, buffer_end).
+//   2. offset must be < buffer_size (offset alone, no addition with data_ptr).
+//   3. size must be <= buffer_size - offset (subtraction is safe because (2)
+//      guarantees offset < buffer_size, so buffer_size - offset is in-range).
+// As belt-and-braces we also reject if data_ptr + offset itself would wrap.
+static bool validate_tensor_bounds(const ggml_tensor* tensor,
+                                   uint64_t data_ptr,
+                                   uint64_t offset,
+                                   size_t size) {
     const size_t buffer_base = (size_t)ggml_backend_buffer_get_base(tensor->buffer);
     const size_t buffer_size = ggml_backend_buffer_get_size(tensor->buffer);
-    const size_t buffer_end = buffer_base + buffer_size;
-    
-    // Check if tensor data pointer is within buffer bounds
+    const size_t buffer_end   = buffer_base + buffer_size; // buffer_base+size is trusted (server-allocated)
+
+    // (1) base pointer must be within the buffer
     if (data_ptr < buffer_base || data_ptr >= buffer_end) {
         return false;
     }
-    
-    // Check if write would exceed buffer bounds
-    if (data_ptr + offset + size > buffer_end) {
+
+    // (2) offset alone must fit within the buffer (prevents data_ptr+offset wrap)
+    if (offset >= buffer_size) {
         return false;
     }
-    
+
+    // (3) the remaining space after offset must hold the write
+    if (size > buffer_size - offset) {
+        return false;
+    }
+
+    // belt-and-braces: data_ptr + offset must not wrap and must stay in-range
+    uint64_t write_start = 0;
+    if (__builtin_add_overflow(data_ptr, offset, &write_start)) {
+        return false;
+    }
+    if (write_start < buffer_base || write_start + size > buffer_end) {
+        return false;
+    }
+
     return true;
 }
 
@@ -1570,7 +1596,7 @@ public:
     bool buffer_get_base(const rpc_msg_buffer_get_base_req & request, rpc_msg_buffer_get_base_rsp & response);
     bool free_buffer(const rpc_msg_free_buffer_req & request);
     bool buffer_clear(const rpc_msg_buffer_clear_req & request);
-    bool set_tensor(const std::vector<uint8_t> & input);
+    // set_tensor(const std::vector<uint8_t>&) removed — see note near get_cached_file
     bool set_tensor_hash(const rpc_msg_set_tensor_hash_req & request, rpc_msg_set_tensor_hash_rsp & response);
     bool get_tensor(const rpc_msg_get_tensor_req & request, std::vector<uint8_t> & response);
     bool copy_tensor(const rpc_msg_copy_tensor_req & request, rpc_msg_copy_tensor_rsp & response);
@@ -1823,59 +1849,13 @@ ggml_tensor * rpc_server::deserialize_tensor(struct ggml_context * ctx, const rp
     return result;
 }
 
-
-bool rpc_server::set_tensor(const std::vector<uint8_t> & input) {
-    // serialization format: | rpc_tensor | offset (8 bytes) | data (size bytes) |
-    if (input.size() < sizeof(rpc_tensor) + sizeof(uint64_t)) {
-        return false;
-    }
-    const rpc_tensor * in_tensor = (const rpc_tensor *)input.data();
-    uint64_t offset;
-    memcpy(&offset, input.data() + sizeof(rpc_tensor), sizeof(offset));
-    const size_t size = input.size() - sizeof(rpc_tensor) - sizeof(offset);
-
-    struct ggml_init_params params {
-        /*.mem_size   =*/ ggml_tensor_overhead(),
-        /*.mem_buffer =*/ NULL,
-        /*.no_alloc   =*/ true,
-    };
-    ggml_context_ptr ctx_ptr { ggml_init(params) };
-    GGML_ASSERT(ctx_ptr != nullptr);
-    ggml_context * ctx = ctx_ptr.get();
-    ggml_tensor * tensor = deserialize_tensor(ctx, in_tensor);
-    if (tensor == nullptr || tensor->buffer == nullptr) {
-        GGML_LOG_ERROR("[%s] error deserializing tensor\n", __func__);
-        return false;
-    }
-    LOG_DBG("[%s] buffer: %p, data: %p, offset: %" PRIu64 ", size: %zu\n", __func__, (void*)tensor->buffer, tensor->data, offset, size);
-
-    // sanitize tensor->data
-    {
-        const size_t p0 = (size_t) ggml_backend_buffer_get_base(tensor->buffer);
-        const size_t p1 = p0 + ggml_backend_buffer_get_size(tensor->buffer);
-
-        if (in_tensor->data + offset < p0 || in_tensor->data + offset >= p1 || size > (p1 - in_tensor->data - offset)) {
-            GGML_LOG_ERROR("[%s] tensor data region (data=0x%" PRIx64 ", offset=%" PRIu64 ", size=%zu) out of buffer bounds [0x%zx, 0x%zx)\n",
-                           __func__, in_tensor->data, offset, size, p0, p1);
-            return false;
-        }
-    }
-
-    const void * data = input.data() + sizeof(rpc_tensor) + sizeof(offset);
-    const size_t hash_threshold = get_hash_threshold();
-    if (cache_dir && size > hash_threshold) {
-        uint64_t hash = fnv_hash((const uint8_t*)data, size);
-        char hash_str[17];
-        snprintf(hash_str, sizeof(hash_str), "%016" PRIx64, hash);
-        // save to cache_dir/hash_str
-        fs::path cache_file = fs::path(cache_dir) / hash_str;
-        std::ofstream ofs(cache_file, std::ios::binary);
-        ofs.write((const char *)data, size);
-        GGML_LOG_INFO("[%s] saved to '%s'\n", __func__, cache_file.string().c_str());
-    }
-    ggml_backend_tensor_set(tensor, data, offset, size);
-    return true;
-}
+// NOTE: the upstream-derived rpc_server::set_tensor(const std::vector<uint8_t>&)
+// member was removed.  It was dead code — the live SET_TENSOR dispatch path
+// inlines a streaming implementation and never called it — and leaving two
+// divergent bounds checks in the file was a security liability (the dead
+// member had the correct overflow-safe check while the live path used the
+// vulnerable validate_tensor_bounds).  Bounds validation now lives in one
+// place: validate_tensor_bounds(), which has been made overflow-safe.
 
 bool rpc_server::get_cached_file(uint64_t hash, std::vector<uint8_t> & data) {
     if (!cache_dir) {
