@@ -257,7 +257,7 @@ static bool register_rpc_ring_for_batcher(const common_params & params, uint32_t
         return true;
     }
 
-#ifdef GGML_USE_RPC
+#if defined(GGML_USE_RPC) && defined(ACI_RPC_RING)
     if (!ggml_backend_rpc_init_ring(params.rpc_servers.c_str(), n_layers)) {
         error = "failed to initialize RPC ring topology";
         return false;
@@ -265,7 +265,11 @@ static bool register_rpc_ring_for_batcher(const common_params & params, uint32_t
     return true;
 #else
     (void) n_layers;
+#  ifndef GGML_USE_RPC
     error = "RPC ring topology requested but RPC backend is not available";
+#  else
+    error = "RPC ring topology requested but this build was compiled without ring support (rebuild with -DACI_RPC_RING=ON)";
+#  endif
     return false;
 #endif
 }
