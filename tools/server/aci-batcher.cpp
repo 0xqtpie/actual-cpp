@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
@@ -34,6 +35,23 @@ struct aci_batcher {
     std::atomic<bool> stopping { false };
     std::mutex error_mu;
     std::string last_error;
+    // Drain for teardown vs in-flight chat calls.
+    //
+    // aci_batcher_chat registers itself in `in_flight` (under drain_mu) before
+    // touching routes/ctx_server and deregisters when it returns. aci_batcher_free
+    // sets `shutting_down`, joins the loop thread, then waits under drain_mu until
+    // in_flight == 0 — i.e. every in-flight chat call has returned — before
+    // destroying routes/ctx_server. This closes a use-after-free where free()
+    // joins the loop and `delete`s the batcher while a chat thread is still
+    // blocked in routes->post_chat_completions() / rd.next(should_stop).
+    //
+    // Contract: the caller must not start NEW aci_batcher_chat calls after
+    // aci_batcher_free has been invoked; in-flight calls initiated before free
+    // are drained safely and may return an abort/error string.
+    std::mutex drain_mu;
+    std::condition_variable drain_cv;
+    int in_flight = 0;
+    bool shutting_down = false;
     uint32_t context_length = 0;
     bool supports_reasoning = false;
     bool supports_vision = false;
@@ -467,6 +485,32 @@ const char * aci_batcher_chat(
         return aci_strdup("{\"error\":\"request_json is null\"}");
     }
 
+    // Register this call with the teardown drain. If free() has already started
+    // tearing down, reject the call without touching routes/ctx_server. Otherwise
+    // bump in_flight so free() will wait for us to return before it destroys the
+    // batcher internals.
+    {
+        std::lock_guard<std::mutex> lk(batcher->drain_mu);
+        if (batcher->shutting_down) {
+            return aci_strdup("{\"error\":\"aci_batcher is shutting down\"}");
+        }
+        ++batcher->in_flight;
+    }
+
+    // RAII deregister: decrement in_flight on every exit path and wake free()
+    // if we were the last in-flight call. This runs after the try/catch below
+    // returns, so it covers normal return, exceptions, and early aborts.
+    struct flight_guard {
+        aci_batcher * b;
+        ~flight_guard() {
+            std::lock_guard<std::mutex> lk(b->drain_mu);
+            if (--b->in_flight == 0) {
+                b->drain_cv.notify_all();
+            }
+        }
+    } guard { batcher };
+    (void) guard;
+
     try {
         json body = json::parse(request_json);
         if (callback != nullptr) {
@@ -582,10 +626,24 @@ void aci_batcher_free(aci_batcher * batcher) {
     if (!batcher) {
         return;
     }
+    // Signal in-flight chat calls to abort their generation ASAP. The should_stop
+    // closure in aci_batcher_chat checks batcher->stopping every HTTP_POLLING_SECONDS
+    // (1s), so this makes the drain below bounded rather than waiting for the full
+    // generation to finish.
     batcher->stopping.store(true, std::memory_order_seq_cst);
     batcher->ctx_server.terminate();
     if (batcher->loop_thread.joinable()) {
         batcher->loop_thread.join();
+    }
+    // Drain in-flight aci_batcher_chat calls before destroying routes/ctx_server.
+    // Set shutting_down so NEW chat calls reject themselves without touching the
+    // internals, then wait until every already-running chat call has deregistered.
+    // Without this, a chat thread still blocked in routes->post_chat_completions()
+    // / rd.next() would touch freed routes/ctx_server once `delete batcher` runs.
+    {
+        std::unique_lock<std::mutex> lk(batcher->drain_mu);
+        batcher->shutting_down = true;
+        batcher->drain_cv.wait(lk, [&]() { return batcher->in_flight == 0; });
     }
     delete batcher;
 }
