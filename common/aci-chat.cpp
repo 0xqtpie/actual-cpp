@@ -202,11 +202,13 @@ static json aci_build_oaicompat_responses_response(
         const common_chat_msg & msg,
         int n_prompt_tokens,
         int n_decoded,
-        int n_prompt_tokens_cache) {
+        int n_prompt_tokens_cache,
+        bool limit_stop = false) {
     common_oaicompat_responses_params params;
-    params.id      = body.value("__aci_response_id", std::string("resp_") + aci_random_suffix());
-    params.model   = body.value("model", std::string("unknown"));
-    params.usage   = aci_usage(n_prompt_tokens, n_decoded, n_prompt_tokens_cache);
+    params.id         = body.value("__aci_response_id", std::string("resp_") + aci_random_suffix());
+    params.model      = body.value("model", std::string("unknown"));
+    params.usage      = aci_usage(n_prompt_tokens, n_decoded, n_prompt_tokens_cache);
+    params.limit_stop = limit_stop;
     return common_oaicompat_build_responses_response(params, msg, []() {
         return aci_random_suffix();
     });
@@ -907,6 +909,25 @@ const char * aci_session_chat_with_abort(
                 session->cached_tokens.push_back(new_token);
             }
 
+            // Check stop sequences BEFORE streaming so streaming and non-streaming
+            // clients see the same (truncated) text. Only search the tail region
+            // where a stop sequence could have been completed by this token — any
+            // occurrence fully inside the previous text was already caught earlier.
+            {
+                const size_t prev_size = generated_text.size() - piece.size();
+                for (const auto & stop : stop_sequences) {
+                    if (!stop.empty() && generated_text.size() >= stop.size()) {
+                        const size_t search_start = (prev_size >= stop.size()) ? (prev_size - stop.size() + 1) : 0;
+                        const size_t pos = generated_text.find(stop, search_start);
+                        if (pos != std::string::npos) {
+                            generated_text.resize(pos);
+                            hit_stop = true;
+                            break;
+                        }
+                    }
+                }
+            }
+
             // Incremental parse + streaming diffs
             if (callback) {
                 common_chat_msg msg_new = common_chat_parse(generated_text, true, parser_params);
@@ -992,16 +1013,6 @@ const char * aci_session_chat_with_abort(
                 if (cancelled) return false;
             }
 
-            for (const auto & stop : stop_sequences) {
-                if (!stop.empty() && generated_text.size() >= stop.size()) {
-                    size_t pos = generated_text.rfind(stop);
-                    if (pos != std::string::npos) {
-                        generated_text = generated_text.substr(0, pos);
-                        hit_stop = true;
-                        break;
-                    }
-                }
-            }
             if (hit_stop) return false;
 
             return true;
@@ -1229,6 +1240,7 @@ const char * aci_session_chat_with_abort(
                                 common_oaicompat_usage_json_chat(aci_usage(n_new, n_generated, n_prompt_tokens_cache))));
                 }
             } else if (response_format == "responses") {
+                stream_state.response.limit_stop = (finish_reason == "length");
                 for (const json & event : common_oaicompat_build_response_final_events(
                             stream_state.response,
                             parsed,
@@ -1259,13 +1271,13 @@ const char * aci_session_chat_with_abort(
             }
             json logprobs_json = {{"content", std::move(lp_content)}};
             json response = response_format == "responses"
-                ? aci_build_oaicompat_responses_response(body, parsed, n_new, n_generated, n_prompt_tokens_cache)
+                ? aci_build_oaicompat_responses_response(body, parsed, n_new, n_generated, n_prompt_tokens_cache, finish_reason == "length")
                 : aci_build_oaicompat_chat_response(body, parsed, finish_reason, logprobs_json, n_new, n_generated, n_prompt_tokens_cache);
             return heap_strdup(response.dump());
         } else {
             json logprobs_json = nullptr;
             json response = response_format == "responses"
-                ? aci_build_oaicompat_responses_response(body, parsed, n_new, n_generated, n_prompt_tokens_cache)
+                ? aci_build_oaicompat_responses_response(body, parsed, n_new, n_generated, n_prompt_tokens_cache, finish_reason == "length")
                 : aci_build_oaicompat_chat_response(body, parsed, finish_reason, logprobs_json, n_new, n_generated, n_prompt_tokens_cache);
             return heap_strdup(response.dump());
         }

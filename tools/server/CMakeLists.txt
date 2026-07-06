@@ -67,3 +67,14 @@ install(TARGETS ${TARGET} RUNTIME)
 
 target_link_libraries(${TARGET} PRIVATE llama-server-impl)
 target_compile_features(${TARGET} PRIVATE cxx_std_17)
+
+# aci-batcher-teardown-stress: UAF drain stress harness (off by default).
+# Enable with -DACI_BUILD_BATCHER_STRESS=ON to build a small program that
+# races aci_batcher_free against N in-flight aci_batcher_chat threads.
+if(ACI_BUILD_BATCHER_STRESS)
+    set(TARGET aci-batcher-teardown-stress)
+    add_executable(${TARGET} aci-batcher-teardown-stress.cpp)
+    target_link_libraries(${TARGET} PRIVATE server-context llama-common)
+    target_compile_features(${TARGET} PRIVATE cxx_std_17)
+    install(TARGETS ${TARGET} RUNTIME)
+endif()

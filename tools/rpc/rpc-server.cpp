@@ -364,6 +364,7 @@ int main(int argc, char * argv[]) {
         printf("[Ring] Rank: %u, World: %u\n", params.ring_rank, params.ring_n_world);
         printf("[Ring] Next peer: %s\n", params.ring_next_peer.c_str());
 
+#ifdef ACI_RPC_RING
         // Try to get the ring server function
         auto start_ring_server_fn = (decltype(ggml_backend_rpc_start_ring_server)*)
             ggml_backend_reg_get_proc_address(reg, "ggml_backend_rpc_start_ring_server");
@@ -382,6 +383,11 @@ int main(int argc, char * argv[]) {
             start_server_fn(endpoint.c_str(), cache_dir, params.n_threads,
                            devices.size(), devices.data());
         }
+#else
+        fprintf(stderr, "[Ring] This build was compiled without ring support (rebuild with -DACI_RPC_RING=ON); falling back to hub mode\n");
+        start_server_fn(endpoint.c_str(), cache_dir, params.n_threads,
+                       devices.size(), devices.data());
+#endif
     } else {
         start_server_fn(endpoint.c_str(), cache_dir, params.n_threads,
                        devices.size(), devices.data());

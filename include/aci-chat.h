@@ -142,6 +142,16 @@ LLAMA_API aci_batcher * aci_batcher_init(const aci_batcher_params * params);
  * the request is forced into streaming mode and callback receives raw
  * OpenAI-compatible stream JSON events via ACI_DELTA_JSON_EVENT.
  *
+ * Thread-safety: safe to call concurrently from multiple threads on the same
+ * `batcher`. Safe to call concurrently with `aci_batcher_free` for calls that
+ * were initiated BEFORE `aci_batcher_free` started: such in-flight calls are
+ * aborted (generation stops promptly via the batcher's stop flag) and
+ * `aci_batcher_free` blocks until every in-flight call has returned before
+ * destroying the batcher's routes/context. A chat call that begins AFTER
+ * `aci_batcher_free` has started will be rejected and returns
+ * `{"error":"aci_batcher is shutting down"}`. The caller MUST NOT start new
+ * `aci_batcher_chat` calls after invoking `aci_batcher_free`.
+ *
  * Returns heap-allocated JSON response. Caller frees with aci_str_free().
  */
 LLAMA_API const char * aci_batcher_chat(
@@ -174,7 +184,22 @@ LLAMA_API int32_t aci_batcher_count_text_tokens(aci_batcher * batcher, const cha
 /** Last initialization/runtime error, or NULL. Do not free. */
 LLAMA_API const char * aci_batcher_last_error(const aci_batcher * batcher);
 
-/** Free the embedded batcher, terminating the scheduler thread. */
+/**
+ * Free the embedded batcher, terminating the scheduler thread.
+ *
+ * Thread-safety: safe to call concurrently with `aci_batcher_chat` on the same
+ * `batcher`. This function first signals in-flight chat calls to abort, then
+ * blocks until every in-flight `aci_batcher_chat` call has returned before
+ * destroying the batcher's routes/context. After `aci_batcher_free` returns,
+ * the `batcher` pointer is invalid and must not be used by any thread.
+ *
+ * The caller MUST NOT call `aci_batcher_free` twice on the same `batcher`, and
+ * MUST NOT call any other `aci_batcher_*` function on it after `aci_batcher_free`
+ * returns. (The other read-only accessors — `aci_batcher_context_length`,
+ * `aci_batcher_supports_*`, `aci_batcher_last_error`, `aci_batcher_count_text_tokens`
+ * — are not drained by `aci_batcher_free`; the caller must ensure they are not
+ * called concurrently with or after `aci_batcher_free`.)
+ */
 LLAMA_API void aci_batcher_free(aci_batcher * batcher);
 
 /** Reset this session's KV cache pool. */
