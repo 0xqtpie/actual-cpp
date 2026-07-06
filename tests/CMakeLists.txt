@@ -250,11 +250,16 @@ endif()
 llama_build_and_test(test-gguf.cpp)
 llama_build_and_test(test-backend-ops.cpp)
 
-# RPC ring topology test - validates layer assignment and struct layouts
 if (GGML_RPC)
-    add_executable(test-rpc-ring test-rpc-ring.cpp)
-    target_link_libraries(test-rpc-ring PRIVATE ggml)
-    add_test(NAME test-rpc-ring COMMAND test-rpc-ring)
+    # RPC ring topology test - validates layer assignment and struct layouts.
+    # The ring symbols it references (rpc_ring_config, rpc_msg_ring_forward_header,
+    # ...) are declared behind ACI_RPC_RING in ggml-rpc.h, so only build this test
+    # when ring support is actually compiled (ACI_RPC_RING defaults OFF).
+    if (ACI_RPC_RING)
+        add_executable(test-rpc-ring test-rpc-ring.cpp)
+        target_link_libraries(test-rpc-ring PRIVATE ggml)
+        add_test(NAME test-rpc-ring COMMAND test-rpc-ring)
+    endif()
 
     # RPC SET_TENSOR bounds security test — negative test for offset-overflow OOB write
     add_executable(test-rpc-set-tensor-bounds test-rpc-set-tensor-bounds.cpp)
