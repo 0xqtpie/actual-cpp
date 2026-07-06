@@ -49,11 +49,15 @@ See [docs/build.md](docs/build.md) for full build instructions.
 | **AMD** | HIP support |
 | **Quantization** | 1.5-bit to 8-bit integer quantization |
 | **Hybrid** | CPU+GPU inference for large models |
-| **Distributed** | Ring topology for multi-node pipeline parallelism |
+| **Distributed** | Ring topology for multi-node pipeline parallelism (EXPERIMENTAL, OFF by default) |
 
 > The [ggml](https://github.com/ggml-org/ggml) tensor library powers the core compute.
 
-### Distributed Inference (Ring Topology)
+### Distributed Inference (Ring Topology) - EXPERIMENTAL
+
+> **Warning**: Ring topology is EXPERIMENTAL and known-incomplete. The ring
+> compute path does not reliably return correct output. It is OFF by default;
+> opt in at build time with `-DACI_RPC_RING=ON`. Do not use in production.
 
 aci-cpp adds **ring topology** for distributed inference across multiple nodes. Unlike hub-and-spoke where the master becomes a bottleneck, ring mode forms a pipeline:
 
