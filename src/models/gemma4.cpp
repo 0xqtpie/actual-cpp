@@ -156,8 +156,12 @@ public:
     virtual ~llm_graph_input_logits_bias() = default;
 
     void set_input(const llama_ubatch * /*ubatch*/) override {
+        if (uploaded) {
+            return;
+        }
         const int64_t n_vocab = arr.size();
         ggml_backend_tensor_set(logits_bias, arr.data(), 0, n_vocab*ggml_element_size(logits_bias));
+        uploaded = true;
     }
 
     bool can_reuse(const llm_graph_params & /*params*/) override {
@@ -167,6 +171,7 @@ public:
     ggml_tensor * logits_bias = nullptr; // F32 [n_vocab]
 
     std::vector<float> arr;
+    bool uploaded = false;
 };
 
 llama_model_gemma4::graph::graph(const llama_model & model, const llm_graph_params & params) :
