@@ -60,6 +60,8 @@ struct common_oaicompat_response_stream_state {
     // See common_oaicompat_responses_params::limit_stop; the terminal event
     // becomes "response.incomplete" instead of "response.completed".
     bool limit_stop = false;
+    bool oai_resp_created = false;
+    bool is_progress      = false;
 };
 
 json common_oaicompat_usage_json_chat(const common_oaicompat_usage & usage);

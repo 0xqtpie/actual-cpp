@@ -552,10 +552,16 @@ json server_task_result_cmpl_final::to_json_oaicompat_resp_stream() {
     state.tool_calls_enabled  = true;
     state.limit_stop          = stop == STOP_TYPE_LIMIT;
 
-    return common_oaicompat_build_response_final_events(
+    auto events = common_oaicompat_build_response_final_events(
             state,
             oaicompat_msg,
             { n_prompt_tokens, n_decoded, n_prompt_tokens_cache });
+
+    if (timings.prompt_n >= 0) {
+        events.back().at("data").push_back({"timings", timings.to_json()});
+    }
+
+    return events;
 }
 
 json server_task_result_cmpl_final::to_json_oaicompat_asr() {
@@ -846,6 +852,7 @@ void server_task_result_cmpl_partial::update(task_result_state & state) {
     thinking_block_started = state.thinking_block_started;
     text_block_started     = state.text_block_started;
 
+    oai_resp_created       = state.oai_resp_created;
     oai_resp_id            = state.oai_resp_id;
     oai_resp_reasoning_id  = state.oai_resp_reasoning_id;
     oai_resp_message_id    = state.oai_resp_message_id;
@@ -853,6 +860,10 @@ void server_task_result_cmpl_partial::update(task_result_state & state) {
 
     // track if the accumulated message has any reasoning content
     anthropic_has_reasoning = !state.chat_msg.reasoning_content.empty();
+
+    if (res_type == TASK_RESPONSE_TYPE_OAI_RESP && !state.oai_resp_created && (is_progress || n_decoded == 1)) {
+        state.oai_resp_created = true;
+    }
 
     // Pre-compute state updates based on diffs (for next chunk)
     for (const common_chat_msg_diff & diff : oaicompat_msg_diffs) {
@@ -1010,11 +1021,31 @@ json server_task_result_cmpl_partial::to_json_oaicompat_resp() {
     state.reasoning_started   = thinking_block_started;
     state.text_started        = text_block_started;
     state.tool_calls_enabled  = oai_resp_tool_calls_enabled;
+    state.oai_resp_created    = oai_resp_created;
+    state.is_progress         = is_progress;
 
-    return common_oaicompat_build_response_partial_events(
+    auto events = common_oaicompat_build_response_partial_events(
             state,
             n_decoded,
             oaicompat_msg_diffs);
+
+    // persist flags the helper flipped back to member fields
+    oai_resp_created     = state.oai_resp_created;
+    thinking_block_started = state.reasoning_started;
+    text_block_started     = state.text_started;
+    oai_resp_fc_id         = state.current_function_id;
+
+    if (!events.empty()) {
+        json & data = events.back().at("data");
+        if (timings.prompt_n >= 0) {
+            data.push_back({"timings", timings.to_json()});
+        }
+        if (is_progress) {
+            data.push_back({"prompt_progress", progress.to_json()});
+        }
+    }
+
+    return events;
 }
 
 json server_task_result_cmpl_partial::to_json_oaicompat_asr() {
@@ -1343,7 +1374,22 @@ server_prompt * server_prompt_cache::alloc(const server_prompt & prompt, size_t 
         }
     }
 
-    // next, remove any cached prompts that are fully contained in the current prompt
+    // calculate checkpoints size to see if it will fit with the prompt
+    size_t checkpoints_size = 0;
+    for (const auto & ckpt : prompt.checkpoints) {
+        checkpoints_size += ckpt.size();
+    }
+
+    const size_t state_size_new = state_size_tgt + state_size_dft + checkpoints_size;
+
+    // skip over-limit entries to avoid disturbing the cache
+    if (limit_size > 0 && state_size_new > limit_size) {
+        SRV_WRN(" - prompt state size %.3f MiB exceeds cache size limit %.3f MiB, skipping\n",
+                state_size_new / (1024.0 * 1024.0), limit_size / (1024.0 * 1024.0));
+        return nullptr;
+    }
+
+    // remove any cached prompts that are fully contained in the current prompt
     for (auto it = states.begin(); it != states.end();) {
         const int len = it->tokens.get_common_prefix(prompt.tokens);
 
@@ -1353,6 +1399,16 @@ server_prompt * server_prompt_cache::alloc(const server_prompt & prompt, size_t 
             it = states.erase(it);
         } else {
             ++it;
+        }
+    }
+
+    if (limit_size > 0) {
+        // make room before allocating the new vectors to avoid breaching the limit
+        while (!states.empty() && size() + state_size_new > limit_size) {
+            SRV_WRN(" - making room for prompt cache entry, removing oldest entry (size = %.3f MiB)\n",
+                    states.front().size() / (1024.0 * 1024.0));
+
+            states.pop_front();
         }
     }
 
@@ -1464,12 +1520,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
 
 void server_prompt_cache::update() {
     if (limit_size > 0) {
-        // always keep at least one state, regardless of the limits
-        while (states.size() > 1 && size() > limit_size) {
-            if (states.empty()) {
-                break;
-            }
-
+        while (!states.empty() && size() > limit_size) {
             SRV_WRN(" - cache size limit reached, removing oldest entry (size = %.3f MiB)\n", states.front().size() / (1024.0 * 1024.0));
 
             states.pop_front();
@@ -1483,11 +1534,7 @@ void server_prompt_cache::update() {
     const size_t limit_tokens_cur = limit_size > 0 ? std::max<size_t>(limit_tokens, limit_size/size_per_token) : limit_tokens;
 
     if (limit_tokens > 0) {
-        while (states.size() > 1 && n_tokens() > limit_tokens_cur) {
-            if (states.empty()) {
-                break;
-            }
-
+        while (!states.empty() && n_tokens() > limit_tokens_cur) {
             SRV_WRN(" - cache token limit (%zu, est: %zu) reached, removing oldest entry (size = %.3f MiB)\n",
                     limit_tokens, limit_tokens_cur, states.front().size() / (1024.0 * 1024.0));
 

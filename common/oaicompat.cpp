@@ -529,7 +529,7 @@ std::vector<json> common_oaicompat_build_response_partial_events(
         const std::vector<common_chat_msg_diff> & diffs) {
     std::vector<json> events;
 
-    if (n_decoded == 1) {
+    if (!state.oai_resp_created) {
         events.push_back(common_oaicompat_response_sse("response.created", json {
             {"response", json {
                 {"id",     state.response_id},
@@ -544,7 +544,18 @@ std::vector<json> common_oaicompat_build_response_partial_events(
                 {"status", "in_progress"},
             }},
         }));
+        state.oai_resp_created = true;
+    } else if (state.is_progress) {
+        events.push_back(common_oaicompat_response_sse("response.in_progress", json {
+            {"response", json {
+                {"id",     state.response_id},
+                {"object", "response"},
+                {"status", "in_progress"},
+            }},
+        }));
     }
+
+    (void) n_decoded;
 
     for (const common_chat_msg_diff & diff : diffs) {
         if (!diff.reasoning_content_delta.empty()) {
