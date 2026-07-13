@@ -27,6 +27,8 @@ static bool contains_event(const json & events, const std::string & name) {
 
 struct expected_function_call_event {
     std::string item_id;
+    std::string call_id;
+    std::string name;
     std::string arguments;
 };
 
@@ -70,6 +72,10 @@ static void assert_function_call_final_events(testing &                         
             const json & item = next_event.at("data").at("item");
             t.assert_equal("output item completion must match the argument completion item id", expected_event.item_id,
                            item.at("id").get<std::string>());
+            t.assert_equal("output item completion must preserve the function call id", expected_event.call_id,
+                           item.at("call_id").get<std::string>());
+            t.assert_equal("output item completion must preserve the function name", expected_event.name,
+                           item.at("name").get<std::string>());
             t.assert_equal("output item completion must preserve the canonical final arguments",
                            expected_event.arguments, item.at("arguments").get<std::string>());
         }
@@ -83,6 +89,20 @@ static void assert_function_call_final_events(testing &                         
                    output_item_done_count);
     t.assert_true("the response completion must follow all function-call events",
                   !events.empty() && events.back().at("event") == "response.completed");
+
+    const json & output = events.back().at("data").at("response").at("output");
+    t.assert_equal("completed response must contain every function call", expected.size(), output.size());
+    for (size_t i = 0; i < expected.size() && i < output.size(); ++i) {
+        const json & item = output.at(i);
+        t.assert_equal("completed response must preserve the function-call item id", expected.at(i).item_id,
+                       item.at("id").get<std::string>());
+        t.assert_equal("completed response must preserve the function call id", expected.at(i).call_id,
+                       item.at("call_id").get<std::string>());
+        t.assert_equal("completed response must preserve the function name", expected.at(i).name,
+                       item.at("name").get<std::string>());
+        t.assert_equal("completed response must preserve canonical arguments", expected.at(i).arguments,
+                       item.at("arguments").get<std::string>());
+    }
 }
 
 static std::vector<json> build_function_call_final_events(const std::vector<common_chat_tool_call> & tool_calls) {
@@ -115,7 +135,7 @@ static void test_responses_stream_completes_single_function_call_arguments(testi
 
     assert_function_call_final_events(t, events,
                                       {
-                                          { "fc_weather-1", arguments }
+                                          { "fc_weather-1", "call_weather-1", "lookup_weather", arguments }
     });
 }
 
@@ -129,9 +149,106 @@ static void test_responses_stream_completes_parallel_function_call_arguments(tes
 
     assert_function_call_final_events(t, events,
                                       {
-                                          { "fc_weather-1", weather_arguments },
-                                          { "fc_time-2",    time_arguments    },
+                                          { "fc_weather-1", "call_weather-1", "lookup_weather", weather_arguments },
+                                          { "fc_time-2",    "call_time-2",    "lookup_time",    time_arguments    },
     });
+}
+
+static void test_responses_stream_done_arguments_match_fragmented_deltas(testing & t) {
+    common_oaicompat_response_stream_state state;
+    state.model              = "test-model";
+    state.response_id        = "resp_test";
+    state.tool_calls_enabled = true;
+
+    std::vector<json> events;
+    const std::vector<std::string> fragments = {
+        R"({"location")",
+        R"(:"NYC","units")",
+        R"(:"celsius"})",
+    };
+    for (size_t i = 0; i < fragments.size(); ++i) {
+        common_chat_msg_diff diff;
+        diff.tool_call_index           = 0;
+        diff.tool_call_delta.arguments = fragments.at(i);
+        if (i == 0) {
+            diff.tool_call_delta.id   = "weather-1";
+            diff.tool_call_delta.name = "lookup_weather";
+        }
+        const std::vector<json> partial = common_oaicompat_build_response_partial_events(state, i + 1, { diff });
+        events.insert(events.end(), partial.begin(), partial.end());
+    }
+
+    const std::string arguments = R"({"location":"NYC","units":"celsius"})";
+    common_chat_msg msg;
+    msg.role = "assistant";
+    msg.tool_calls.push_back(make_tool_call("weather-1", "lookup_weather", arguments));
+    const std::vector<json> final = common_oaicompat_build_response_final_events(state, msg, {});
+    events.insert(events.end(), final.begin(), final.end());
+
+    std::string reconstructed;
+    std::string completed_arguments;
+    size_t done_count = 0;
+    for (const json & event : events) {
+        if (event.at("event") == "response.function_call_arguments.delta") {
+            t.assert_equal("every argument fragment must retain its function-call item id", std::string("fc_weather-1"),
+                           event.at("data").at("item_id").get<std::string>());
+            reconstructed += event.at("data").at("delta").get<std::string>();
+        } else if (event.at("event") == "response.function_call_arguments.done") {
+            ++done_count;
+            completed_arguments = event.at("data").at("arguments").get<std::string>();
+        }
+    }
+
+    t.assert_equal("fragmented arguments must reconstruct the parser's canonical arguments", arguments, reconstructed);
+    t.assert_equal("exactly one argument completion must follow fragmented deltas", size_t(1), done_count);
+    t.assert_equal("argument completion must match reconstructed fragments", reconstructed, completed_arguments);
+}
+
+static void test_responses_stream_incomplete_tool_call_emits_no_done_events(testing & t) {
+    common_oaicompat_response_stream_state state;
+    state.model       = "test-model";
+    state.response_id = "resp_test";
+    state.limit_stop  = true;
+
+    common_chat_msg msg;
+    msg.role = "assistant";
+    msg.tool_calls.push_back(make_tool_call("weather-1", "lookup_weather", R"({"location":"NYC"})"));
+    const std::vector<json> events = common_oaicompat_build_response_final_events(state, msg, {});
+
+    t.assert_true("token-limited tool calls must not emit arguments done",
+                  !contains_event(events, "response.function_call_arguments.done"));
+    t.assert_true("token-limited tool calls must not emit output item done",
+                  !contains_event(events, "response.output_item.done"));
+    t.assert_equal("token-limited streams must terminate as incomplete", std::string("response.incomplete"),
+                   events.back().at("event").get<std::string>());
+    const json & response = events.back().at("data").at("response");
+    t.assert_equal("token-limited response status must be incomplete", std::string("incomplete"),
+                   response.at("status").get<std::string>());
+    t.assert_equal("unfinished function-call output must remain incomplete", std::string("incomplete"),
+                   response.at("output").at(0).at("status").get<std::string>());
+}
+
+static void test_responses_stream_malformed_tool_call_fails_without_done_events(testing & t) {
+    common_oaicompat_response_stream_state state;
+    state.model       = "test-model";
+    state.response_id = "resp_test";
+
+    common_chat_msg msg;
+    msg.role = "assistant";
+    msg.tool_calls.push_back(make_tool_call("weather-1", "lookup_weather", R"({"location":)"));
+    const std::vector<json> events = common_oaicompat_build_response_final_events(state, msg, {});
+
+    t.assert_true("malformed tool calls must not emit arguments done",
+                  !contains_event(events, "response.function_call_arguments.done"));
+    t.assert_true("malformed tool calls must not emit output item done",
+                  !contains_event(events, "response.output_item.done"));
+    t.assert_equal("malformed tool-call streams must terminate as failed", std::string("response.failed"),
+                   events.back().at("event").get<std::string>());
+    const json & response = events.back().at("data").at("response");
+    t.assert_equal("malformed tool-call response status must be failed", std::string("failed"),
+                   response.at("status").get<std::string>());
+    t.assert_equal("malformed tool-call failure must be explicit", std::string("invalid_tool_call"),
+                   response.at("error").at("code").get<std::string>());
 }
 
 static void test_responses_nonstream_omits_message_output_for_tool_calls(testing & t) {
@@ -430,6 +547,12 @@ int main() {
            test_responses_stream_completes_single_function_call_arguments);
     t.test("responses stream completes parallel function call arguments",
            test_responses_stream_completes_parallel_function_call_arguments);
+    t.test("responses stream reconstructs fragmented function call arguments",
+           test_responses_stream_done_arguments_match_fragmented_deltas);
+    t.test("responses stream leaves token-limited function calls incomplete",
+           test_responses_stream_incomplete_tool_call_emits_no_done_events);
+    t.test("responses stream fails malformed function call arguments",
+           test_responses_stream_malformed_tool_call_fails_without_done_events);
 
     if (t.failures > 0) {
         return 1;
