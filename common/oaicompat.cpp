@@ -638,6 +638,15 @@ std::vector<json> common_oaicompat_build_response_final_events(
     std::vector<json> events;
     std::vector<json> output;
     const bool emit_text_output = common_oaicompat_response_should_emit_text_output(msg);
+    bool malformed_tool_call = false;
+    for (const common_chat_tool_call & tool_call : msg.tool_calls) {
+        const json arguments = json::parse(tool_call.arguments, nullptr, false);
+        if (tool_call.name.empty() || arguments.is_discarded() || !arguments.is_object()) {
+            malformed_tool_call = true;
+            break;
+        }
+    }
+    const bool complete_tool_calls = !state.limit_stop && !malformed_tool_call;
 
     if (!msg.reasoning_content.empty()) {
         const json output_item = json {
@@ -709,32 +718,46 @@ std::vector<json> common_oaicompat_build_response_final_events(
         const std::string id = tool_call.id.empty() ? state.current_function_id : tool_call.id;
         const json output_item = json {
             {"type",      "function_call"},
-            {"status",    "completed"},
+            {"status",    complete_tool_calls ? "completed" : "incomplete"},
             {"id",        "fc_" + id},
             {"arguments", tool_call.arguments},
             {"call_id",   "call_" + id},
             {"name",      tool_call.name},
         };
-        events.push_back(common_oaicompat_response_sse("response.output_item.done", json {
-            {"item", output_item},
-        }));
+        if (complete_tool_calls) {
+            events.push_back(common_oaicompat_response_sse("response.function_call_arguments.done",
+                                                           json{
+                                                               { "item_id",   "fc_" + id          },
+                                                               { "arguments", tool_call.arguments },
+            }));
+            events.push_back(common_oaicompat_response_sse("response.output_item.done", json {
+                {"item", output_item},
+            }));
+        }
         output.push_back(output_item);
     }
 
+    const char * response_status = malformed_tool_call ? "failed" : state.limit_stop ? "incomplete" : "completed";
     json response = json {
         {"id",         state.response_id},
         {"object",     "response"},
         {"created_at", state.created},
-        {"status",     state.limit_stop ? "incomplete" : "completed"},
+        {"status",     response_status},
         {"model",      state.model},
         {"output",     output},
         {"usage",      common_oaicompat_usage_json_responses(usage)},
     };
-    if (state.limit_stop) {
+    if (malformed_tool_call) {
+        response["error"] = json {
+            {"type",    "server_error"},
+            {"code",    "invalid_tool_call"},
+            {"message", "Model emitted malformed function-call arguments."},
+        };
+    } else if (state.limit_stop) {
         response["incomplete_details"] = json { {"reason", "max_output_tokens"} };
     }
     events.push_back(common_oaicompat_response_sse(
-        state.limit_stop ? "response.incomplete" : "response.completed",
+        malformed_tool_call ? "response.failed" : state.limit_stop ? "response.incomplete" : "response.completed",
         json { {"response", response} }));
 
     return events;
