@@ -704,6 +704,11 @@ std::vector<json> common_oaicompat_build_response_final_events(
             {"call_id",   "call_" + id},
             {"name",      tool_call.name},
         };
+        events.push_back(common_oaicompat_response_sse("response.function_call_arguments.done",
+                                                       json{
+                                                           { "item_id",   "fc_" + id          },
+                                                           { "arguments", tool_call.arguments },
+        }));
         events.push_back(common_oaicompat_response_sse("response.output_item.done", json {
             {"item", output_item},
         }));

@@ -1,5 +1,6 @@
 #include "testing.h"
 
+#include "oaicompat.h"
 #include "server-common.h"
 #include "server-task.h"
 
@@ -22,6 +23,115 @@ static bool contains_event(const json & events, const std::string & name) {
         }
     }
     return false;
+}
+
+struct expected_function_call_event {
+    std::string item_id;
+    std::string arguments;
+};
+
+static void assert_function_call_final_events(testing &                                         t,
+                                              const std::vector<json> &                         events,
+                                              const std::vector<expected_function_call_event> & expected) {
+    size_t arguments_done_count   = 0;
+    size_t output_item_done_count = 0;
+
+    for (size_t i = 0; i < events.size(); ++i) {
+        const json & event = events.at(i);
+        if (event.at("event") == "response.output_item.done" &&
+            event.at("data").at("item").at("type") == "function_call") {
+            ++output_item_done_count;
+        }
+        if (event.at("event") != "response.function_call_arguments.done") {
+            continue;
+        }
+
+        if (!t.assert_true("function-call argument completion must not exceed the expected tool-call count",
+                           arguments_done_count < expected.size())) {
+            continue;
+        }
+
+        const expected_function_call_event & expected_event = expected.at(arguments_done_count);
+        const json &                         data           = event.at("data");
+        t.assert_equal("argument completion must use the function-call item id", expected_event.item_id,
+                       data.at("item_id").get<std::string>());
+        t.assert_equal("argument completion must contain the canonical final arguments", expected_event.arguments,
+                       data.at("arguments").get<std::string>());
+
+        if (t.assert_true("argument completion must be followed by a matching output item completion",
+                          i + 1 < events.size())) {
+            const json & next_event = events.at(i + 1);
+            if (!t.assert_equal("argument completion must immediately precede output item completion",
+                                std::string("response.output_item.done"), next_event.at("event").get<std::string>())) {
+                ++arguments_done_count;
+                continue;
+            }
+
+            const json & item = next_event.at("data").at("item");
+            t.assert_equal("output item completion must match the argument completion item id", expected_event.item_id,
+                           item.at("id").get<std::string>());
+            t.assert_equal("output item completion must preserve the canonical final arguments",
+                           expected_event.arguments, item.at("arguments").get<std::string>());
+        }
+
+        ++arguments_done_count;
+    }
+
+    t.assert_equal("each function call must emit exactly one argument completion event", expected.size(),
+                   arguments_done_count);
+    t.assert_equal("each function call must emit exactly one output item completion event", expected.size(),
+                   output_item_done_count);
+    t.assert_true("the response completion must follow all function-call events",
+                  !events.empty() && events.back().at("event") == "response.completed");
+}
+
+static std::vector<json> build_function_call_final_events(const std::vector<common_chat_tool_call> & tool_calls) {
+    common_oaicompat_response_stream_state state;
+    state.model       = "test-model";
+    state.response_id = "resp_test";
+
+    common_chat_msg msg;
+    msg.role       = "assistant";
+    msg.tool_calls = tool_calls;
+
+    return common_oaicompat_build_response_final_events(state, msg, {});
+}
+
+static common_chat_tool_call make_tool_call(const std::string & id,
+                                            const std::string & name,
+                                            const std::string & arguments) {
+    common_chat_tool_call tool_call;
+    tool_call.id        = id;
+    tool_call.name      = name;
+    tool_call.arguments = arguments;
+    return tool_call;
+}
+
+static void test_responses_stream_completes_single_function_call_arguments(testing & t) {
+    const std::string       arguments = R"({"location":"NYC","units":"celsius"})";
+    const std::vector<json> events    = build_function_call_final_events({
+        make_tool_call("weather-1", "lookup_weather", arguments),
+    });
+
+    assert_function_call_final_events(t, events,
+                                      {
+                                          { "fc_weather-1", arguments }
+    });
+}
+
+static void test_responses_stream_completes_parallel_function_call_arguments(testing & t) {
+    const std::string       weather_arguments = R"({"location":"NYC"})";
+    const std::string       time_arguments    = R"({"timezone":"America/New_York"})";
+    const std::vector<json> events            = build_function_call_final_events({
+        make_tool_call("weather-1", "lookup_weather", weather_arguments),
+        make_tool_call("time-2", "lookup_time", time_arguments),
+    });
+
+    assert_function_call_final_events(t, events,
+                                      {
+                                          { "fc_weather-1", weather_arguments },
+                                          { "fc_time-2",    time_arguments    },
+    });
 }
 
 static void test_responses_nonstream_omits_message_output_for_tool_calls(testing & t) {
@@ -316,6 +426,10 @@ int main() {
     t.test("responses stream emits text deltas without tools", test_responses_stream_partial_emits_text_deltas_without_tools);
     t.test("responses stream reasoning-only emits no text deltas", test_responses_stream_partial_reasoning_only_emits_no_text_deltas);
     t.test("responses stream backfills deferred message start", test_responses_stream_backfills_message_start_when_text_was_deferred);
+    t.test("responses stream completes single function call arguments",
+           test_responses_stream_completes_single_function_call_arguments);
+    t.test("responses stream completes parallel function call arguments",
+           test_responses_stream_completes_parallel_function_call_arguments);
 
     if (t.failures > 0) {
         return 1;
