@@ -7,10 +7,96 @@
 #include <nlohmann/json_fwd.hpp>
 
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <set>
+#include <string>
+#include <vector>
 
 struct server_context_impl; // private implementation
+
+struct server_prompt_state_stats {
+    server_prompt_cache_stats prompt_cache;
+    uint64_t live_checkpoint_bytes = 0;
+    uint64_t kv_capacity_bytes = 0;
+};
+
+struct server_fit_memory_reservation {
+    ggml_backend_dev_t device;
+    size_t bytes;
+    bool host;
+};
+
+enum server_fit_host_memory_relation {
+    SERVER_FIT_HOST_MEMORY_SEPARATE,
+    SERVER_FIT_HOST_MEMORY_SHARED,
+    SERVER_FIT_HOST_MEMORY_UNKNOWN,
+};
+
+server_fit_host_memory_relation server_fit_classify_host_memory(
+        enum ggml_backend_dev_type device_type,
+        bool                       is_metal_backend,
+        bool                       is_rpc_backend);
+
+bool server_prompt_cache_resolve_limit(
+        const common_params & params,
+        bool &                enabled,
+        size_t &              limit_bytes,
+        std::string &         error);
+
+// Adds sidecar reservations to the margins consumed by common_fit_params.
+// Target devices must be in the exact order reported by the target model.
+// Host reservations are charged to shared_host_device when it identifies the
+// same physical memory pool. Otherwise they accumulate in host_reservation for
+// an independent host-memory proof. Ambiguous relationships fail closed.
+bool server_fit_reserve_memory(
+        const std::vector<ggml_backend_dev_t> &      target_devices,
+        const std::vector<server_fit_memory_reservation> & reservations,
+        ggml_backend_dev_t                           shared_host_device,
+        bool                                         host_mapping_ambiguous,
+        size_t &                                     host_reservation,
+        std::vector<size_t> &                        target_margins,
+        std::string &                                error);
+
+bool server_fit_reserve_prompt_cache(
+        const std::vector<ggml_backend_dev_t> & target_devices,
+        size_t                                  limit_bytes,
+        ggml_backend_dev_t                      shared_host_device,
+        bool                                    host_mapping_ambiguous,
+        size_t &                                host_reservation,
+        std::vector<size_t> &                   target_margins,
+        std::string &                           error);
+
+bool server_fit_update_reservations(
+        const std::vector<ggml_backend_dev_t> & fit_devices,
+        const std::vector<ggml_backend_dev_t> & measured_devices,
+        const std::vector<size_t> &             measured,
+        size_t                                  measured_host,
+        std::vector<size_t> &                   assumed,
+        size_t &                                assumed_host,
+        bool &                                  grew,
+        std::string &                           error);
+
+bool server_fit_verify_host_memory(
+        int64_t       host_free,
+        size_t        target_model,
+        size_t        target_context,
+        size_t        target_compute,
+        size_t        sidecar_host,
+        size_t        host_margin,
+        std::string & error);
+
+struct server_load_params_state {
+    common_params requested;
+    bool initialized = false;
+
+    common_params prepare(const common_params & params, bool is_resume);
+};
+
+llama_context_params server_speculative_fit_context_params(
+        const common_params & params,
+        bool                  spec_mtp,
+        llama_context *       ctx_tgt);
 
 struct server_context_meta {
     std::string build_info;
@@ -106,6 +192,10 @@ struct server_context {
     // get server metadata (read-only), can only be called after load_model()
     // not thread-safe, should only be used from the main thread
     server_context_meta get_meta() const;
+
+    // Thread-safe while the context is alive. Embedded callers keep context
+    // checkpoints disabled, so live_checkpoint_bytes is exactly zero.
+    server_prompt_state_stats get_prompt_state_stats() const;
 
     // note: must be set before load_model() is called
     void set_state_callback(server_state_callback_t callback);

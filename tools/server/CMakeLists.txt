@@ -6,6 +6,7 @@ set(TARGET server-context)
 
 add_library(${TARGET} STATIC
     aci-batcher.cpp
+    aci-batcher.h
     server-chat.cpp
     server-chat.h
     server-task.cpp

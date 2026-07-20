@@ -57,6 +57,41 @@ typedef struct aci_batcher_params {
     bool mmproj_use_gpu;
 } aci_batcher_params;
 
+#define ACI_BATCHER_PROMPT_STATE_OPTIONS_VERSION_1 1u
+
+/**
+ * Optional prompt-state controls for aci_batcher_init_with_options_v1().
+ *
+ * Set struct_size to sizeof(aci_batcher_prompt_state_options_v1) and version to
+ * ACI_BATCHER_PROMPT_STATE_OPTIONS_VERSION_1. A zero prompt-cache limit keeps
+ * the cache disabled. Context checkpoints are not yet supported by the
+ * embedded batcher and max_checkpoints_per_slot must remain zero.
+ */
+typedef struct aci_batcher_prompt_state_options_v1 {
+    uint32_t struct_size;
+    uint32_t version;
+    uint64_t prompt_cache_limit_bytes;
+    uint32_t cache_idle_slots;
+    uint32_t max_checkpoints_per_slot;
+} aci_batcher_prompt_state_options_v1;
+
+#define ACI_BATCHER_PROMPT_STATE_STATS_VERSION_1 1u
+
+/** Thread-safe prompt-state accounting snapshot. */
+typedef struct aci_batcher_prompt_state_stats_v1 {
+    uint32_t struct_size;
+    uint32_t version;
+    uint64_t prompt_cache_bytes; // conservative retained-capacity accounting
+    uint64_t prompt_cache_limit_bytes;
+    uint64_t live_checkpoint_bytes;
+    uint64_t prompt_cache_entries;
+    uint64_t prompt_cache_evictions;
+    uint64_t prompt_cache_oversized_rejections;
+    uint64_t prompt_cache_overflow_rejections;
+    uint64_t prompt_cache_allocation_failures;
+    uint64_t kv_capacity_bytes;
+} aci_batcher_prompt_state_stats_v1;
+
 /** Streaming delta types. */
 enum aci_delta_type {
     ACI_DELTA_TEXT       = 0,  // content text
@@ -128,12 +163,26 @@ LLAMA_API const char * aci_session_chat_with_abort(
  */
 LLAMA_API aci_batcher_params aci_batcher_default_params(void);
 
+/** Default embedded prompt-state options. Prompt cache and checkpoints are off. */
+LLAMA_API aci_batcher_prompt_state_options_v1 aci_batcher_default_prompt_state_options_v1(void);
+
 /**
  * Create an embedded llama.cpp server scheduler with continuous batching.
  *
  * The batcher owns its model, context, slots, and scheduler thread.
  */
 LLAMA_API aci_batcher * aci_batcher_init(const aci_batcher_params * params);
+
+/**
+ * Create an embedded batcher with versioned prompt-state controls.
+ *
+ * The legacy aci_batcher_init() delegates to this entrypoint with the default
+ * fail-safe options.
+ */
+LLAMA_API aci_batcher * aci_batcher_init_with_options_v1(
+    const aci_batcher_params * params,
+    const aci_batcher_prompt_state_options_v1 * options
+);
 
 /**
  * Run a chat/responses request through the embedded continuous batcher.
@@ -178,6 +227,16 @@ LLAMA_API bool aci_batcher_supports_audio(const aci_batcher * batcher);
  *  ffmpeg/ffprobe on the host at request time. */
 LLAMA_API bool aci_batcher_supports_video(const aci_batcher * batcher);
 
+/**
+ * Read a thread-safe prompt-state accounting snapshot.
+ *
+ * The caller must initialize stats->struct_size and stats->version for v1.
+ */
+LLAMA_API bool aci_batcher_get_prompt_state_stats_v1(
+    const aci_batcher * batcher,
+    aci_batcher_prompt_state_stats_v1 * stats
+);
+
 /** Count tokens for plain text with the loaded model vocabulary. */
 LLAMA_API int32_t aci_batcher_count_text_tokens(aci_batcher * batcher, const char * text);
 
@@ -196,9 +255,10 @@ LLAMA_API const char * aci_batcher_last_error(const aci_batcher * batcher);
  * The caller MUST NOT call `aci_batcher_free` twice on the same `batcher`, and
  * MUST NOT call any other `aci_batcher_*` function on it after `aci_batcher_free`
  * returns. (The other read-only accessors — `aci_batcher_context_length`,
- * `aci_batcher_supports_*`, `aci_batcher_last_error`, `aci_batcher_count_text_tokens`
- * — are not drained by `aci_batcher_free`; the caller must ensure they are not
- * called concurrently with or after `aci_batcher_free`.)
+ * `aci_batcher_supports_*`, `aci_batcher_last_error`,
+ * `aci_batcher_count_text_tokens`, `aci_batcher_get_prompt_state_stats_v1` — are
+ * not drained by `aci_batcher_free`; the caller must ensure they are not called
+ * concurrently with or after `aci_batcher_free`.)
  */
 LLAMA_API void aci_batcher_free(aci_batcher * batcher);
 
