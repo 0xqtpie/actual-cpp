@@ -205,6 +205,8 @@ public:
 
     size_t size() const { return tokens.size(); }
 
+    size_t capacity() const { return tokens.capacity(); }
+
     bool empty() const { return tokens.empty(); }
 
     // true if the sequence actually contains image/audio chunks.

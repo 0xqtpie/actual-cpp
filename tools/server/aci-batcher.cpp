@@ -1,4 +1,4 @@
-#include "aci-chat.h"
+#include "aci-batcher.h"
 
 #include "common.h"
 #include "gguf.h"
@@ -17,6 +17,7 @@
 #include <cstring>
 #include <exception>
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -274,7 +275,9 @@ static bool register_rpc_ring_for_batcher(const common_params & params, uint32_t
 #endif
 }
 
-static common_params common_params_from_aci(const aci_batcher_params & input) {
+common_params aci_batcher_common_params(
+        const aci_batcher_params & input,
+        const aci_batcher_prompt_state_options_v1 & options) {
     common_params params;
     params.model.path = input.model_path ? input.model_path : "";
     if (!params.model.path.empty()) {
@@ -304,8 +307,11 @@ static common_params common_params_from_aci(const aci_batcher_params & input) {
     params.cpuparams.n_threads = input.n_threads;
     params.cpuparams_batch.n_threads = input.n_threads_batch;
     params.fit_params = input.fit_params;
+    params.fit_params_strict = input.fit_params;
     params.fit_params_min_ctx = 2048;
     params.fit_params_target.assign(llama_max_devices(), input.memory_margin_bytes);
+    params.fit_params_host_target = input.memory_margin_bytes;
+    params.tensor_buft_overrides.assign(llama_max_tensor_buft_overrides(), {nullptr, nullptr});
     params.use_mmap = input.use_mmap;
     params.use_mlock = input.use_mlock;
     params.check_tensors = input.check_tensors;
@@ -319,14 +325,19 @@ static common_params common_params_from_aci(const aci_batcher_params & input) {
     params.cont_batching = input.cont_batching;
     params.no_perf = false;
     params.cache_prompt = true;
-    params.cache_idle_slots = true;
-    params.cache_ram_mib = 8192;
-    params.n_ctx_checkpoints = 32;
+    params.cache_idle_slots = options.cache_idle_slots != 0;
+    params.cache_ram_mib = 0;
+    params.cache_ram_bytes = static_cast<size_t>(options.prompt_cache_limit_bytes);
+    params.n_ctx_checkpoints = 0;
     params.sleep_idle_seconds = -1;
     params.endpoint_slots = true;
     params.endpoint_metrics = false;
     configure_mtp_if_supported(params, input.mtp_draft_path, input.n_rs_seq);
     return params;
+}
+
+common_params aci_batcher_common_params(const aci_batcher_params & input) {
+    return aci_batcher_common_params(input, aci_batcher_default_prompt_state_options_v1());
 }
 
 static bool emit_json_event(
@@ -422,15 +433,70 @@ aci_batcher_params aci_batcher_default_params(void) {
     return params;
 }
 
-aci_batcher * aci_batcher_init(const aci_batcher_params * params_in) {
+aci_batcher_prompt_state_options_v1 aci_batcher_default_prompt_state_options_v1(void) {
+    aci_batcher_prompt_state_options_v1 options {};
+    options.struct_size = sizeof(options);
+    options.version = ACI_BATCHER_PROMPT_STATE_OPTIONS_VERSION_1;
+    options.prompt_cache_limit_bytes = 0;
+    options.cache_idle_slots = 0;
+    options.max_checkpoints_per_slot = 0;
+    return options;
+}
+
+bool aci_batcher_validate_prompt_state_options(
+        const aci_batcher_prompt_state_options_v1 * options,
+        std::string & error) {
+    if (options == nullptr) {
+        error = "prompt-state options are null";
+        return false;
+    }
+    if (options->struct_size < sizeof(aci_batcher_prompt_state_options_v1)) {
+        error = "prompt-state options struct is too small";
+        return false;
+    }
+    if (options->version != ACI_BATCHER_PROMPT_STATE_OPTIONS_VERSION_1) {
+        error = "unsupported prompt-state options version";
+        return false;
+    }
+    if (options->cache_idle_slots > 1) {
+        error = "cache_idle_slots must be zero or one";
+        return false;
+    }
+    if (options->max_checkpoints_per_slot != 0) {
+        error = "embedded context checkpoints are not supported";
+        return false;
+    }
+    if ((options->cache_idle_slots == 0) != (options->prompt_cache_limit_bytes == 0)) {
+        error = "cache_idle_slots and prompt_cache_limit_bytes must be enabled or disabled together";
+        return false;
+    }
+    if constexpr (sizeof(size_t) < sizeof(uint64_t)) {
+        if (options->prompt_cache_limit_bytes > std::numeric_limits<size_t>::max()) {
+            error = "prompt-cache byte limit exceeds the platform size range";
+            return false;
+        }
+    }
+    error.clear();
+    return true;
+}
+
+aci_batcher * aci_batcher_init_with_options_v1(
+        const aci_batcher_params * params_in,
+        const aci_batcher_prompt_state_options_v1 * options) {
     if (params_in == nullptr || params_in->model_path == nullptr || params_in->model_path[0] == '\0') {
         return nullptr;
     }
 
     std::unique_ptr<aci_batcher> batcher(new aci_batcher());
-    batcher->params = common_params_from_aci(*params_in);
 
     std::string error;
+    if (!aci_batcher_validate_prompt_state_options(options, error)) {
+        aci_batcher_set_error(batcher.get(), error);
+        return batcher.release();
+    }
+
+    batcher->params = aci_batcher_common_params(*params_in, *options);
+
     if (!register_rpc_servers_for_batcher(batcher->params, error)) {
         aci_batcher_set_error(batcher.get(), error);
         return batcher.release();
@@ -475,6 +541,11 @@ aci_batcher * aci_batcher_init(const aci_batcher_params * params_in) {
     });
 
     return batcher.release();
+}
+
+aci_batcher * aci_batcher_init(const aci_batcher_params * params_in) {
+    const aci_batcher_prompt_state_options_v1 options = aci_batcher_default_prompt_state_options_v1();
+    return aci_batcher_init_with_options_v1(params_in, &options);
 }
 
 const char * aci_batcher_chat(
@@ -601,6 +672,37 @@ bool aci_batcher_supports_audio(const aci_batcher * batcher) {
 
 bool aci_batcher_supports_video(const aci_batcher * batcher) {
     return batcher ? batcher->supports_video : false;
+}
+
+bool aci_batcher_get_prompt_state_stats_v1(
+        const aci_batcher * batcher,
+        aci_batcher_prompt_state_stats_v1 * stats) {
+    if (stats == nullptr) {
+        return false;
+    }
+    if (stats->struct_size < sizeof(aci_batcher_prompt_state_stats_v1) ||
+            stats->version != ACI_BATCHER_PROMPT_STATE_STATS_VERSION_1) {
+        return false;
+    }
+    if (batcher == nullptr) {
+        return false;
+    }
+
+    const server_prompt_state_stats snapshot = batcher->ctx_server.get_prompt_state_stats();
+    aci_batcher_prompt_state_stats_v1 result {};
+    result.struct_size = sizeof(result);
+    result.version = ACI_BATCHER_PROMPT_STATE_STATS_VERSION_1;
+    result.prompt_cache_bytes = snapshot.prompt_cache.current_bytes;
+    result.prompt_cache_limit_bytes = snapshot.prompt_cache.limit_bytes;
+    result.live_checkpoint_bytes = snapshot.live_checkpoint_bytes;
+    result.prompt_cache_entries = snapshot.prompt_cache.entries;
+    result.prompt_cache_evictions = snapshot.prompt_cache.evictions;
+    result.prompt_cache_oversized_rejections = snapshot.prompt_cache.oversized_rejections;
+    result.prompt_cache_overflow_rejections = snapshot.prompt_cache.overflow_rejections;
+    result.prompt_cache_allocation_failures = snapshot.prompt_cache.allocation_failures;
+    result.kv_capacity_bytes = snapshot.kv_capacity_bytes;
+    *stats = result;
+    return true;
 }
 
 int32_t aci_batcher_count_text_tokens(aci_batcher * batcher, const char * text) {

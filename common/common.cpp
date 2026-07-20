@@ -22,6 +22,7 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <limits>
 #include <regex>
 #include <sstream>
 #include <string>
@@ -1222,12 +1223,18 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
     if (params.fit_params) {
         COM_TRC("%s", "fitting params to device memory ...\n");
         COM_TRC("%s", "(for bugs during this step try to reproduce them with -fit off, or provide --verbose logs if the bug only occurs with -fit on)\n");
-        common_fit_params(params.model.path.c_str(), &mparams, &cparams,
+        const common_params_fit_status fit_status = common_fit_params_with_shared_host(
+            params.model.path.c_str(), &mparams, &cparams,
             params.tensor_split,
             params.tensor_buft_overrides.data(),
             params.fit_params_target.data(),
             params.fit_params_min_ctx,
-            params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR);
+            params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR,
+            params.fit_params_shared_host_device);
+        if (params.fit_params_strict && fit_status != COMMON_PARAMS_FIT_STATUS_SUCCESS) {
+            COM_ERR("parameter fitting failed with status %d; refusing to load the model\n", (int) fit_status);
+            return;
+        }
     }
 
     llama_model * model = llama_model_load_from_file(params.model.path.c_str(), mparams);
@@ -2090,7 +2097,15 @@ bool common_prompt_batch_decode(
 }
 
 size_t common_prompt_checkpoint::size() const {
-    return data_tgt.size() + data_dft.size() + data_spec.size();
+    size_t result = data_tgt.size();
+    if (data_dft.size() > std::numeric_limits<size_t>::max() - result) {
+        return std::numeric_limits<size_t>::max();
+    }
+    result += data_dft.size();
+    if (data_spec.size() > std::numeric_limits<size_t>::max() - result) {
+        return std::numeric_limits<size_t>::max();
+    }
+    return result + data_spec.size();
 }
 
 bool common_prompt_checkpoint::empty() const {

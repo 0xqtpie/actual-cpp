@@ -4,10 +4,13 @@
 
 #include "../src/llama-ext.h"
 
+#include <algorithm>
 #include <array>
 #include <cassert>
 #include <stdexcept>
 #include <cinttypes>
+#include <iterator>
+#include <limits>
 #include <set>
 #include <string>
 #include <vector>
@@ -173,10 +176,69 @@ common_device_memory_data_vec common_get_device_memory_data(
     return ret;
 }
 
+bool common_fit_account_shared_host_memory(
+        const std::vector<ggml_backend_dev_t> & devices,
+        ggml_backend_dev_t                      shared_host_device,
+        common_device_memory_data_vec &         memory,
+        std::string &                           error) {
+    if (memory.size() != devices.size() + 1) {
+        error = "device memory data must include one host entry";
+        return false;
+    }
+    if (shared_host_device == nullptr || devices.empty()) {
+        error.clear();
+        return true;
+    }
+
+    const auto it = std::find(devices.begin(), devices.end(), shared_host_device);
+    if (it == devices.end()) {
+        error = "shared host device is absent from the fitted model device list";
+        return false;
+    }
+    if (std::find(std::next(it), devices.end(), shared_host_device) != devices.end()) {
+        error = "shared host device appears more than once in the fitted model device list";
+        return false;
+    }
+
+    const size_t index = std::distance(devices.begin(), it);
+    common_device_memory_data combined = memory[index];
+    const common_device_memory_data & host = memory.back();
+
+    auto add = [&](size_t & value, size_t addition) {
+        if (addition > std::numeric_limits<size_t>::max() - value) {
+            return false;
+        }
+        value += addition;
+        return true;
+    };
+    if (!add(combined.model, host.model) ||
+            !add(combined.context, host.context) ||
+            !add(combined.compute, host.compute)) {
+        error = "shared host memory accounting overflowed";
+        return false;
+    }
+
+    size_t used = combined.model;
+    if (!add(used, combined.context) || !add(used, combined.compute) ||
+            used > static_cast<size_t>(std::numeric_limits<int64_t>::max())) {
+        error = "shared host memory exceeds the fitting range";
+        return false;
+    }
+
+    memory[index] = combined;
+    error.clear();
+    return true;
+}
+
 static void common_params_fit_impl(
         const char * path_model, struct llama_model_params * mparams, struct llama_context_params * cparams,
         float * tensor_split, struct llama_model_tensor_buft_override * tensor_buft_overrides,
-        size_t * margins_s, uint32_t n_ctx_min, enum ggml_log_level log_level) {
+        size_t * margins_s, uint32_t n_ctx_min, enum ggml_log_level log_level,
+        ggml_backend_dev_t shared_host_device) {
+    if (path_model == nullptr || mparams == nullptr || cparams == nullptr ||
+            tensor_buft_overrides == nullptr || margins_s == nullptr) {
+        throw common_params_fit_exception("required fitting input or output buffer is null, abort");
+    }
     if (mparams->split_mode == LLAMA_SPLIT_MODE_TENSOR) {
         throw common_params_fit_exception("llama_params_fit is not implemented for SPLIT_MODE_TENSOR, abort");
     }
@@ -189,18 +251,50 @@ static void common_params_fit_impl(
     uint32_t hp_nct = 0; // hparams.n_ctx_train
     uint32_t hp_nex = 0; // hparams.n_expert
 
+    auto get_device_memory_data = [&](const llama_model_params * model_params,
+                                      const llama_context_params * context_params) {
+        dmds_t memory = common_get_device_memory_data_impl(
+            path_model, model_params, context_params, devs, hp_ngl, hp_nct, hp_nex, log_level);
+
+        common_device_memory_data_vec accounted(memory.size());
+        for (size_t i = 0; i < memory.size(); ++i) {
+            accounted[i].total   = memory[i].total;
+            accounted[i].free    = memory[i].free;
+            accounted[i].model   = memory[i].mb.model;
+            accounted[i].context = memory[i].mb.context;
+            accounted[i].compute = memory[i].mb.compute;
+        }
+
+        std::string error;
+        if (!common_fit_account_shared_host_memory(devs, shared_host_device, accounted, error)) {
+            throw common_params_fit_exception(error + ", abort");
+        }
+        for (size_t i = 0; i < devs.size(); ++i) {
+            memory[i].mb.model   = accounted[i].model;
+            memory[i].mb.context = accounted[i].context;
+            memory[i].mb.compute = accounted[i].compute;
+        }
+        return memory;
+    };
+
     // step 1: get data for default parameters and check whether any changes are necessary in the first place
 
     LOG_TRC("%s: getting device memory data for initial parameters:\n", __func__);
-    const dmds_t dmds_full = common_get_device_memory_data_impl(path_model, mparams, cparams, devs, hp_ngl, hp_nct, hp_nex, log_level);
+    const dmds_t dmds_full = get_device_memory_data(mparams, cparams);
     const size_t nd = devs.size(); // number of devices
 
     std::vector<int64_t> margins; // this function uses int64_t rather than size_t for memory sizes to more conveniently handle deficits
     margins.reserve(nd);
     if (nd == 0) {
+        if (margins_s[0] > static_cast<size_t>(std::numeric_limits<int64_t>::max())) {
+            throw common_params_fit_exception("host memory margin exceeds the fitting range, abort");
+        }
         margins.push_back(margins_s[0]);
     } else {
         for (size_t id = 0; id < nd; id++) {
+            if (margins_s[id] > static_cast<size_t>(std::numeric_limits<int64_t>::max())) {
+                throw common_params_fit_exception("device memory margin exceeds the fitting range, abort");
+            }
             margins.push_back(margins_s[id]);
         }
     }
@@ -327,7 +421,7 @@ static void common_params_fit_impl(
 
                     int64_t sum_projected_used_min_ctx = 0;
                     cparams->n_ctx = n_ctx_min;
-                    const dmds_t dmds_min_ctx = common_get_device_memory_data_impl(path_model, mparams, cparams, devs, hp_ngl, hp_nct, hp_nex, log_level);
+                    const dmds_t dmds_min_ctx = get_device_memory_data(mparams, cparams);
                     if (nd == 0) {
                         sum_projected_used_min_ctx = dmds_min_ctx.back().mb.total();
                     } else {
@@ -505,8 +599,7 @@ static void common_params_fit_impl(
         llama_model_params mparams_copy = *mparams;
         set_ngl_tensor_split_tbo(ngl_per_device, overflow_bufts, mparams_copy);
 
-        const dmds_t dmd_nl = common_get_device_memory_data_impl(
-            path_model, &mparams_copy, cparams, devs, hp_ngl, hp_nct, hp_nex, log_level);
+        const dmds_t dmd_nl = get_device_memory_data(&mparams_copy, cparams);
 
         LOG_TRC("%s: memory for test allocation by device:\n", func_name);
         for (size_t id = 0; id < nd; id++) {
@@ -533,8 +626,7 @@ static void common_params_fit_impl(
         mparams->tensor_buft_overrides = tensor_buft_overrides;
 
         LOG_TRC("%s: getting device memory data with all MoE tensors moved to system memory:\n", __func__);
-        const dmds_t dmds_cpu_moe = common_get_device_memory_data_impl(
-            path_model, mparams, cparams, devs, hp_ngl, hp_nct, hp_nex, log_level);
+        const dmds_t dmds_cpu_moe = get_device_memory_data(mparams, cparams);
 
         for (size_t id = 0; id < nd; id++) {
             global_surplus_cpu_moe += dmds_cpu_moe[id].free;
@@ -786,7 +878,7 @@ static void common_params_fit_impl(
     set_ngl_tensor_split_tbo(ngl_per_device, overflow_bufts, *mparams);
 }
 
-enum common_params_fit_status common_fit_params(
+static common_params_fit_status common_fit_params_run(
         const char * path_model,
         llama_model_params * mparams,
         llama_context_params * cparams,
@@ -794,11 +886,13 @@ enum common_params_fit_status common_fit_params(
         llama_model_tensor_buft_override * tensor_buft_overrides,
         size_t * margins,
         uint32_t n_ctx_min,
-        ggml_log_level log_level) {
+        ggml_log_level log_level,
+        ggml_backend_dev_t shared_host_device) {
     const int64_t t0_us = llama_time_us();
     common_params_fit_status status = COMMON_PARAMS_FIT_STATUS_SUCCESS;
     try {
-        common_params_fit_impl(path_model, mparams, cparams, tensor_split, tensor_buft_overrides, margins, n_ctx_min, log_level);
+        common_params_fit_impl(path_model, mparams, cparams, tensor_split, tensor_buft_overrides,
+                               margins, n_ctx_min, log_level, shared_host_device);
         LOG_TRC("%s: successfully fit params to free device memory\n", __func__);
     } catch (const common_params_fit_exception & e) {
         LOG_WRN("%s: failed to fit params to free device memory: %s\n", __func__, e.what());
@@ -810,6 +904,33 @@ enum common_params_fit_status common_fit_params(
     const int64_t t1_us = llama_time_us();
     LOG_TRC("%s: fitting params to free memory took %.2f seconds\n", __func__, (t1_us - t0_us) * 1e-6);
     return status;
+}
+
+enum common_params_fit_status common_fit_params(
+        const char * path_model,
+        llama_model_params * mparams,
+        llama_context_params * cparams,
+        float * tensor_split,
+        llama_model_tensor_buft_override * tensor_buft_overrides,
+        size_t * margins,
+        uint32_t n_ctx_min,
+        ggml_log_level log_level) {
+    return common_fit_params_run(path_model, mparams, cparams, tensor_split, tensor_buft_overrides,
+                                 margins, n_ctx_min, log_level, nullptr);
+}
+
+common_params_fit_status common_fit_params_with_shared_host(
+        const char * path_model,
+        llama_model_params * mparams,
+        llama_context_params * cparams,
+        float * tensor_split,
+        llama_model_tensor_buft_override * tensor_buft_overrides,
+        size_t * margins,
+        uint32_t n_ctx_min,
+        ggml_log_level log_level,
+        ggml_backend_dev_t shared_host_device) {
+    return common_fit_params_run(path_model, mparams, cparams, tensor_split, tensor_buft_overrides,
+                                 margins, n_ctx_min, log_level, shared_host_device);
 }
 
 void common_memory_breakdown_print(const struct llama_context * ctx) {

@@ -1,9 +1,14 @@
 #include "testing.h"
 
+#include "aci-batcher.h"
+#include "fit.h"
 #include "oaicompat.h"
 #include "server-common.h"
+#include "server-context.h"
 #include "server-task.h"
+#include "speculative.h"
 
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -23,6 +28,799 @@ static bool contains_event(const json & events, const std::string & name) {
         }
     }
     return false;
+}
+
+static server_prompt prompt_with_token(llama_token token) {
+    server_prompt prompt;
+    prompt.tokens.push_back(token);
+    return prompt;
+}
+
+constexpr size_t prompt_cache_test_limit = 1024 * 1024;
+
+struct prompt_cache_io_state {
+    server_prompt_cache * cache;
+    llama_context * ctx_tgt;
+    llama_context * ctx_dft;
+    int set_tgt = 0;
+    int set_dft = 0;
+    int clear_tgt = 0;
+    int clear_dft = 0;
+    bool target_present_during_draft = false;
+};
+
+static size_t prompt_cache_set_data(
+        void * user_data,
+        llama_context * ctx,
+        const uint8_t *,
+        size_t size,
+        llama_seq_id,
+        llama_state_seq_flags) {
+    auto & state = *static_cast<prompt_cache_io_state *>(user_data);
+    if (ctx == state.ctx_tgt) {
+        state.set_tgt++;
+        return size;
+    }
+
+    state.set_dft++;
+    state.target_present_during_draft = !state.cache->states.front().data.main.empty();
+    return size - 1;
+}
+
+static void prompt_cache_clear_seq(void * user_data, llama_context * ctx, llama_seq_id) {
+    auto & state = *static_cast<prompt_cache_io_state *>(user_data);
+    if (ctx == state.ctx_tgt) {
+        state.clear_tgt++;
+    } else if (ctx == state.ctx_dft) {
+        state.clear_dft++;
+    }
+}
+
+static void test_prompt_cache_evicts_before_allocating(testing & t) {
+    server_prompt_cache cache(prompt_cache_test_limit, 0);
+
+    server_prompt first = prompt_with_token(1);
+    t.assert_true("first cache entry must allocate", cache.alloc(first, 700 * 1024, 0) != nullptr);
+
+    server_prompt second = prompt_with_token(2);
+    t.assert_true("second cache entry must allocate", cache.alloc(second, 700 * 1024, 0) != nullptr);
+
+    t.assert_equal("cache must evict before returning the replacement", size_t(1), cache.states.size());
+    t.assert_true("cache allocation must never return above its byte limit", cache.size() <= prompt_cache_test_limit);
+    t.assert_equal("the replacement must be the retained cache entry", llama_token(2), cache.states.front().prompt.tokens[0]);
+}
+
+struct prompt_cache_reservation_observation {
+    server_prompt_cache * cache = nullptr;
+    bool called = false;
+    size_t reserved_bytes = 0;
+    size_t limit_bytes = 0;
+    size_t retained_entries = 0;
+};
+
+static void prompt_cache_on_reserved(void * user_data, size_t reserved_bytes, size_t limit_bytes) {
+    auto & observation = *static_cast<prompt_cache_reservation_observation *>(user_data);
+    observation.called = true;
+    observation.reserved_bytes = reserved_bytes;
+    observation.limit_bytes = limit_bytes;
+    observation.retained_entries = observation.cache->states.size();
+}
+
+static void test_prompt_cache_reserves_within_limit_before_allocation(testing & t) {
+    server_prompt_cache cache(prompt_cache_test_limit, 0);
+    t.assert_true("setup cache entry must allocate",
+                  cache.alloc(prompt_with_token(1), 700 * 1024, 0) != nullptr);
+
+    prompt_cache_reservation_observation observation { &cache };
+    server_prompt_cache_alloc_io io { &observation, prompt_cache_on_reserved };
+    t.assert_true("replacement cache entry must allocate",
+                  cache.alloc(prompt_with_token(2), 700 * 1024, 0, &io) != nullptr);
+
+    t.assert_true("allocation hook must observe the transient reservation", observation.called);
+    t.assert_equal("allocation must observe the configured byte limit",
+                   prompt_cache_test_limit, observation.limit_bytes);
+    t.assert_true("transient reservation must never exceed the byte limit",
+                  observation.reserved_bytes <= observation.limit_bytes);
+    t.assert_equal("the previous entry must be evicted before the replacement allocation",
+                   size_t(0), observation.retained_entries);
+    t.assert_true("the transient reservation must include retained allocation overhead",
+                  observation.reserved_bytes > 700 * 1024);
+    t.assert_true("the final retained capacity must fit within its transient reservation",
+                  cache.size() <= observation.reserved_bytes);
+}
+
+static void test_prompt_cache_rejects_size_overflow(testing & t) {
+    server_prompt_cache cache(prompt_cache_test_limit, 0);
+    server_prompt prompt = prompt_with_token(1);
+
+    t.assert_true("overflowing target and draft sizes must be rejected",
+                  cache.alloc(prompt, std::numeric_limits<size_t>::max(), 1) == nullptr);
+
+    const server_prompt_cache_stats stats = cache.get_stats();
+    t.assert_equal("overflow rejection must leave no retained bytes", uint64_t(0), stats.current_bytes);
+    t.assert_equal("overflow rejection must leave no entries", uint64_t(0), stats.entries);
+    t.assert_equal("overflow rejection must be observable", uint64_t(1), stats.overflow_rejections);
+}
+
+static void test_prompt_cache_catches_vector_length_failure(testing & t) {
+    server_prompt_cache cache(0, 0);
+    server_prompt prompt = prompt_with_token(1);
+    const size_t impossible_size = std::vector<uint8_t>().max_size() / 2 + 1;
+
+    t.assert_true("an impossible vector length must fail without escaping an exception",
+                  cache.alloc(prompt, impossible_size, 0) == nullptr);
+
+    const server_prompt_cache_stats stats = cache.get_stats();
+    t.assert_equal("failed allocation must release its transient reservation", uint64_t(0), stats.current_bytes);
+    t.assert_equal("failed allocation must leave no entries", uint64_t(0), stats.entries);
+    t.assert_equal("length failure must be observable", uint64_t(1), stats.allocation_failures);
+}
+
+static void test_prompt_cache_stats_track_limits_and_evictions(testing & t) {
+    constexpr size_t stats_limit = 512 * 1024;
+    constexpr size_t state_size = 256 * 1024;
+    server_prompt_cache cache(stats_limit, 0);
+    t.assert_true("first stats entry must allocate",
+                  cache.alloc(prompt_with_token(1), state_size, 0) != nullptr);
+    t.assert_true("replacement stats entry must allocate",
+                  cache.alloc(prompt_with_token(2), state_size, 0) != nullptr);
+    t.assert_true("oversized stats entry must be rejected",
+                  cache.alloc(prompt_with_token(3), stats_limit, 0) == nullptr);
+
+    const server_prompt_cache_stats stats = cache.get_stats();
+    t.assert_true("stats must include retained allocation capacity and overhead",
+                  stats.current_bytes > state_size);
+    t.assert_equal("stats must match the retained entry accounting",
+                   uint64_t(cache.states.front().accounted_size), stats.current_bytes);
+    t.assert_equal("stats must report the effective limit", uint64_t(stats_limit), stats.limit_bytes);
+    t.assert_equal("stats must report retained entries", uint64_t(1), stats.entries);
+    t.assert_equal("stats must count pre-allocation evictions", uint64_t(1), stats.evictions);
+    t.assert_equal("stats must count oversized rejections", uint64_t(1), stats.oversized_rejections);
+    t.assert_equal("stats must not invent overflow rejections", uint64_t(0), stats.overflow_rejections);
+    t.assert_equal("stats must not invent allocation failures", uint64_t(0), stats.allocation_failures);
+}
+
+static void test_prompt_cache_accounts_all_retained_allocations(testing & t) {
+    server_prompt_cache cache(prompt_cache_test_limit, 0);
+    server_prompt prompt = prompt_with_token(1);
+    for (llama_token token = 2; token < 130; ++token) {
+        prompt.tokens.push_back(token);
+    }
+
+    common_prompt_checkpoint checkpoint {};
+    checkpoint.data_tgt.resize(1024);
+    checkpoint.data_dft.resize(2048);
+    checkpoint.data_spec.resize(4096);
+    prompt.checkpoints.push_back(std::move(checkpoint));
+
+    t.assert_true("fully accounted cache entry must allocate",
+                  cache.alloc(prompt, 8192, 4096) != nullptr);
+
+    const server_prompt_cache_state & retained = cache.states.front();
+    const common_prompt_checkpoint & retained_checkpoint = retained.prompt.checkpoints.front();
+    const size_t retained_payload =
+        retained.data.main.capacity() +
+        retained.data.drft.capacity() +
+        retained.prompt.tokens.capacity() * sizeof(llama_token) +
+        retained_checkpoint.data_tgt.capacity() +
+        retained_checkpoint.data_dft.capacity() +
+        retained_checkpoint.data_spec.capacity();
+
+    t.assert_true("cache accounting must include every retained vector capacity",
+                  retained.accounted_size >= retained_payload);
+    t.assert_true("cache accounting must include list nodes and allocator overhead",
+                  retained.accounted_size > retained_payload);
+    t.assert_equal("published bytes must equal retained capacity accounting",
+                   retained.accounted_size, cache.size());
+    t.assert_true("fully accounted entry must remain under the configured cap",
+                  cache.size() <= prompt_cache_test_limit);
+}
+
+static void test_prompt_cache_rejects_unaccountable_media(testing & t) {
+    mtmd::input_chunks chunks(mtmd_test_create_input_chunks());
+    server_prompt prompt;
+    prompt.tokens = server_tokens(chunks, true);
+    t.assert_true("media test prompt must contain a cloned media payload",
+                  prompt.tokens.has_media());
+
+    server_prompt_cache cache(prompt_cache_test_limit, 0);
+    prompt_cache_reservation_observation observation { &cache };
+    server_prompt_cache_alloc_io io { &observation, prompt_cache_on_reserved };
+    t.assert_true("media prompt must be rejected before an unbounded clone",
+                  cache.alloc(prompt, 1024, 0, &io) == nullptr);
+    t.assert_true("media rejection must happen before reserving or allocating cache bytes",
+                  !observation.called);
+
+    const server_prompt_cache_stats stats = cache.get_stats();
+    t.assert_equal("media rejection must retain no cache bytes", uint64_t(0), stats.current_bytes);
+    t.assert_equal("media rejection must retain no cache entries", uint64_t(0), stats.entries);
+    t.assert_equal("media rejection must be observable", uint64_t(1), stats.oversized_rejections);
+}
+
+static void test_prompt_cache_rejects_oversized_entry(testing & t) {
+    server_prompt_cache cache(prompt_cache_test_limit, 0);
+
+    server_prompt retained = prompt_with_token(1);
+    t.assert_true("baseline cache entry must allocate", cache.alloc(retained, 128 * 1024, 0) != nullptr);
+
+    server_prompt oversized = prompt_with_token(2);
+    t.assert_true("oversized cache entry must be rejected before allocation",
+                  cache.alloc(oversized, prompt_cache_test_limit + 1, 0) == nullptr);
+    t.assert_equal("oversized rejection must not disturb the existing entry", size_t(1), cache.states.size());
+    t.assert_equal("existing entry must remain after oversized rejection", llama_token(1),
+                   cache.states.front().prompt.tokens[0]);
+    t.assert_true("oversized rejection must preserve the hard cache limit", cache.size() <= prompt_cache_test_limit);
+}
+
+static void test_prompt_cache_counts_checkpoints_toward_limit(testing & t) {
+    server_prompt_cache cache(prompt_cache_test_limit, 0);
+    server_prompt prompt = prompt_with_token(1);
+
+    common_prompt_checkpoint checkpoint{};
+    checkpoint.data_tgt.resize(400 * 1024);
+    prompt.checkpoints.push_back(std::move(checkpoint));
+
+    t.assert_true("entry with over-limit state and checkpoints must be rejected before allocation",
+                  cache.alloc(prompt, 700 * 1024, 0) == nullptr);
+    t.assert_true("rejected checkpoint state must not enter the cache", cache.states.empty());
+}
+
+static void test_prompt_cache_update_evicts_last_oversized_entry(testing & t) {
+    server_prompt_cache cache(0, 0);
+    server_prompt oversized = prompt_with_token(1);
+    t.assert_true("unlimited cache must accept the setup entry",
+                  cache.alloc(oversized, prompt_cache_test_limit + 1, 0) != nullptr);
+
+    cache.limit_size.store(prompt_cache_test_limit, std::memory_order_release);
+
+    cache.update();
+
+    t.assert_true("cache update must not retain an oversized final entry", cache.states.empty());
+    t.assert_equal("cache must be empty after oversized eviction", size_t(0), cache.size());
+}
+
+static void test_prompt_cache_draft_restore_failure_discards_state(testing & t) {
+    server_prompt_cache cache(prompt_cache_test_limit, 0);
+    server_prompt cached = prompt_with_token(1);
+    cached.checkpoints.emplace_back().data_tgt.resize(16);
+    t.assert_true("cache restore setup must allocate", cache.alloc(cached, 64, 32) != nullptr);
+
+    server_prompt destination;
+    server_tokens requested;
+    requested.push_back(1);
+    requested.push_back(2);
+
+    int target_marker = 0;
+    int draft_marker = 0;
+    auto * ctx_tgt = reinterpret_cast<llama_context *>(&target_marker);
+    auto * ctx_dft = reinterpret_cast<llama_context *>(&draft_marker);
+
+    prompt_cache_io_state state { &cache, ctx_tgt, ctx_dft };
+    server_prompt_cache_io io {
+        &state,
+        prompt_cache_set_data,
+        prompt_cache_clear_seq,
+    };
+
+    t.assert_true("draft short write must fail the cache restore",
+                  !cache.load(destination, requested, ctx_tgt, ctx_dft, 0, &io));
+    t.assert_true("target bytes must remain owned until draft restore succeeds",
+                  state.target_present_during_draft);
+    t.assert_equal("target state must be restored once", 1, state.set_tgt);
+    t.assert_equal("draft state must be restored once", 1, state.set_dft);
+    t.assert_equal("failed restore must clear the target sequence", 1, state.clear_tgt);
+    t.assert_equal("failed restore must clear the draft sequence", 1, state.clear_dft);
+    t.assert_true("failed restore must evict the poisoned cache entry", cache.states.empty());
+    t.assert_equal("failed restore must not publish cached tokens", 0, destination.n_tokens());
+
+    const int set_calls = state.set_tgt + state.set_dft;
+    t.assert_true("a lookup after eviction must safely fall back", cache.load(destination, requested, ctx_tgt, ctx_dft, 0, &io));
+    t.assert_equal("a lookup after eviction must not retry poisoned bytes", set_calls, state.set_tgt + state.set_dft);
+}
+
+static void test_prompt_clear_releases_checkpoint_state(testing & t) {
+    server_prompt prompt = prompt_with_token(1);
+
+    common_prompt_checkpoint checkpoint{};
+    checkpoint.data_tgt.resize(256);
+    checkpoint.data_dft.resize(128);
+    checkpoint.data_spec.resize(64);
+    prompt.checkpoints.push_back(std::move(checkpoint));
+
+    t.assert_true("prompt must own checkpoint state before clear", prompt.checkpoints.front().size() > 0);
+    prompt.clear();
+
+    t.assert_equal("prompt clear must release tokens", 0, prompt.n_tokens());
+    t.assert_true("prompt clear must release checkpoint blobs", prompt.checkpoints.empty());
+}
+
+static void test_speculative_fit_uses_draft_load_params(testing & t) {
+    common_params params;
+    params.model.path                                  = "target.gguf";
+    params.n_parallel                                  = 4;
+    params.speculative.draft.mparams.path              = "draft.gguf";
+    params.speculative.draft.n_gpu_layers              = 17;
+    params.speculative.draft.cache_type_k              = GGML_TYPE_Q8_0;
+    params.speculative.draft.cache_type_v              = GGML_TYPE_Q4_0;
+    params.speculative.draft.cpuparams.n_threads       = 3;
+    params.speculative.draft.cpuparams_batch.n_threads = 5;
+
+    const common_params draft = common_base_params_to_speculative(params);
+
+    t.assert_equal("draft fitting must use the draft model path", std::string("draft.gguf"), draft.model.path);
+    t.assert_equal("draft fitting must use the draft GPU layer count", 17, draft.n_gpu_layers);
+    t.assert_equal("draft fitting must use the draft K cache type", GGML_TYPE_Q8_0, draft.cache_type_k);
+    t.assert_equal("draft fitting must use the draft V cache type", GGML_TYPE_Q4_0, draft.cache_type_v);
+    t.assert_equal("draft fitting must use draft inference threads", 3, draft.cpuparams.n_threads);
+    t.assert_equal("draft fitting must use draft batch threads", 5, draft.cpuparams_batch.n_threads);
+    t.assert_equal("draft fitting must reserve target parallel outputs", 4, draft.n_outputs_max);
+}
+
+static void test_aci_batcher_embedded_state_is_disabled(testing & t) {
+    static_assert(sizeof(void *) != 8 || sizeof(aci_batcher_params) == 96,
+                  "aci_batcher_params is a frozen legacy ABI");
+    static_assert(sizeof(aci_batcher_prompt_state_options_v1) == 24,
+                  "prompt-state options v1 must have a fixed C layout");
+    static_assert(sizeof(aci_batcher_prompt_state_stats_v1) == 80,
+                  "prompt-state stats v1 must have a fixed C layout");
+
+    aci_batcher_params input{};
+    input.fit_params = true;
+    input.memory_margin_bytes = 1234;
+    const common_params params = aci_batcher_common_params(input);
+
+    t.assert_true("embedded batcher must not cache idle slot state", !params.cache_idle_slots);
+    t.assert_equal("embedded batcher must disable the host prompt cache", 0, params.cache_ram_mib);
+    t.assert_equal("embedded batcher must not retain context checkpoints", 0, params.n_ctx_checkpoints);
+    t.assert_true("embedded parameter fitting must fail closed", params.fit_params_strict);
+    t.assert_equal("embedded fitting must allocate the complete tensor override buffer",
+                   llama_max_tensor_buft_overrides(), params.tensor_buft_overrides.size());
+    t.assert_equal("embedded fitting must reserve the configured independent host margin",
+                   size_t(1234), params.fit_params_host_target);
+    t.assert_true("embedded tensor overrides must start terminated",
+                  params.tensor_buft_overrides.back().pattern == nullptr &&
+                      params.tensor_buft_overrides.back().buft == nullptr);
+
+    const aci_batcher_prompt_state_options_v1 options = aci_batcher_default_prompt_state_options_v1();
+    t.assert_equal("legacy prompt-state options must report their complete size",
+                   uint32_t(sizeof(options)), options.struct_size);
+    t.assert_equal("legacy prompt-state options must use version one",
+                   uint32_t(ACI_BATCHER_PROMPT_STATE_OPTIONS_VERSION_1), options.version);
+    t.assert_equal("legacy batcher delegation must keep the prompt cache off",
+                   uint64_t(0), options.prompt_cache_limit_bytes);
+    t.assert_equal("legacy batcher delegation must keep idle-slot caching off",
+                   uint32_t(0), options.cache_idle_slots);
+    t.assert_equal("legacy batcher delegation must keep checkpoints off",
+                   uint32_t(0), options.max_checkpoints_per_slot);
+}
+
+static void test_aci_batcher_prompt_state_options_are_bounded(testing & t) {
+    aci_batcher_params input{};
+    aci_batcher_prompt_state_options_v1 options = aci_batcher_default_prompt_state_options_v1();
+    options.prompt_cache_limit_bytes = 4097;
+    options.cache_idle_slots = 1;
+
+    std::string error;
+    t.assert_true("a byte-capped prompt cache must be accepted",
+                  aci_batcher_validate_prompt_state_options(&options, error));
+
+    const common_params params = aci_batcher_common_params(input, options);
+    t.assert_equal("embedded cache must preserve the exact byte cap", size_t(4097), params.cache_ram_bytes);
+    t.assert_equal("exact-byte cache options must not use the MiB compatibility field", 0, params.cache_ram_mib);
+    t.assert_true("bounded options must enable idle-slot caching", params.cache_idle_slots);
+    t.assert_equal("embedded checkpoints must remain disabled", 0, params.n_ctx_checkpoints);
+
+    options.max_checkpoints_per_slot = 1;
+    t.assert_true("nonzero embedded checkpoints must be rejected",
+                  !aci_batcher_validate_prompt_state_options(&options, error));
+    t.assert_true("checkpoint rejection must report a reason", !error.empty());
+
+    options.max_checkpoints_per_slot = 0;
+    options.prompt_cache_limit_bytes = 0;
+    t.assert_true("idle-slot caching without a byte cap must be rejected",
+                  !aci_batcher_validate_prompt_state_options(&options, error));
+
+    options.cache_idle_slots = 0;
+    options.prompt_cache_limit_bytes = 1;
+    t.assert_true("a byte cap without idle-slot caching must be rejected",
+                  !aci_batcher_validate_prompt_state_options(&options, error));
+
+    options.prompt_cache_limit_bytes = 0;
+    options.version++;
+    t.assert_true("unknown prompt-state option versions must be rejected",
+                  !aci_batcher_validate_prompt_state_options(&options, error));
+
+    aci_batcher_prompt_state_stats_v1 stats {};
+    stats.struct_size = sizeof(stats) - 1;
+    stats.version = ACI_BATCHER_PROMPT_STATE_STATS_VERSION_1;
+    stats.kv_capacity_bytes = 42;
+    t.assert_true("undersized stats snapshots must be rejected before writing",
+                  !aci_batcher_get_prompt_state_stats_v1(nullptr, &stats));
+    t.assert_equal("rejected stats snapshots must remain untouched", uint64_t(42), stats.kv_capacity_bytes);
+
+    stats.struct_size = sizeof(stats);
+    stats.version++;
+    stats.kv_capacity_bytes = 43;
+    t.assert_true("unknown stats versions must be rejected before writing",
+                  !aci_batcher_get_prompt_state_stats_v1(nullptr, &stats));
+    t.assert_equal("version-rejected stats snapshots must remain untouched", uint64_t(43), stats.kv_capacity_bytes);
+}
+
+static void test_prompt_cache_limit_resolution_is_exact(testing & t) {
+    common_params params;
+    params.cache_ram_bytes = 4097;
+    params.cache_ram_mib = 8192;
+
+    bool enabled = false;
+    size_t limit_bytes = 0;
+    std::string error;
+    t.assert_true("exact prompt-cache bytes must resolve",
+                  server_prompt_cache_resolve_limit(params, enabled, limit_bytes, error));
+    t.assert_true("an exact prompt-cache cap must enable the cache", enabled);
+    t.assert_equal("an exact byte cap must override the MiB compatibility field",
+                   size_t(4097), limit_bytes);
+
+    params.cache_ram_bytes = 0;
+    params.cache_ram_mib = 2;
+    t.assert_true("legacy MiB prompt-cache limit must resolve",
+                  server_prompt_cache_resolve_limit(params, enabled, limit_bytes, error));
+    t.assert_true("a positive MiB cap must enable the cache", enabled);
+    t.assert_equal("legacy MiB prompt-cache limit must convert exactly",
+                   size_t(2 * 1024 * 1024), limit_bytes);
+
+    params.cache_ram_mib = 0;
+    t.assert_true("disabled prompt-cache limit must resolve",
+                  server_prompt_cache_resolve_limit(params, enabled, limit_bytes, error));
+    t.assert_true("zero prompt-cache limits must disable the cache", !enabled);
+    t.assert_equal("disabled prompt cache must expose a zero limit", size_t(0), limit_bytes);
+
+    params.cache_ram_mib = -1;
+    t.assert_true("legacy unbounded prompt-cache setting must resolve",
+                  server_prompt_cache_resolve_limit(params, enabled, limit_bytes, error));
+    t.assert_true("legacy unbounded prompt-cache setting must remain enabled", enabled);
+    t.assert_equal("legacy unbounded prompt-cache setting must expose a zero hard cap",
+                   size_t(0), limit_bytes);
+}
+
+static void test_prompt_cache_fit_reservation_uses_host_memory_domain(testing & t) {
+    int shared_marker = 0;
+    int discrete_marker = 0;
+    auto * shared = reinterpret_cast<ggml_backend_dev_t>(&shared_marker);
+    auto * discrete = reinterpret_cast<ggml_backend_dev_t>(&discrete_marker);
+    std::string error;
+
+    std::vector<size_t> shared_margins = { 100 };
+    size_t shared_host = 7;
+    t.assert_true("shared-memory prompt-cache cap must reserve successfully",
+                  server_fit_reserve_prompt_cache(
+                      { shared }, 32, shared, false, shared_host, shared_margins, error));
+    t.assert_equal("shared-memory prompt-cache cap must be added exactly once to the UMA margin",
+                   size_t(132), shared_margins[0]);
+    t.assert_equal("shared-memory prompt-cache cap must not be double-charged to independent host",
+                   size_t(7), shared_host);
+
+    std::vector<size_t> discrete_margins = { 100 };
+    size_t discrete_host = 7;
+    t.assert_true("discrete prompt-cache cap must reserve successfully",
+                  server_fit_reserve_prompt_cache(
+                      { discrete }, 32, nullptr, false,
+                      discrete_host, discrete_margins, error));
+    t.assert_equal("discrete prompt-cache cap must not consume accelerator margin",
+                   size_t(100), discrete_margins[0]);
+    t.assert_equal("discrete prompt-cache cap must be added exactly once to independent host",
+                   size_t(39), discrete_host);
+
+    const std::vector<size_t> before_ambiguous = shared_margins;
+    const size_t before_ambiguous_host = shared_host;
+    t.assert_true("ambiguous host topology must reject the prompt-cache reservation",
+                  !server_fit_reserve_prompt_cache(
+                      { shared }, 1, nullptr, true,
+                      shared_host, shared_margins, error));
+    t.assert_true("ambiguous host rejection must not change target margins",
+                  shared_margins == before_ambiguous);
+    t.assert_equal("ambiguous host rejection must not change independent host reservation",
+                   before_ambiguous_host, shared_host);
+    t.assert_true("ambiguous host rejection must report a reason", !error.empty());
+
+    std::vector<size_t> overflow_margins = { 100 };
+    size_t overflow_host = std::numeric_limits<size_t>::max();
+    t.assert_true("independent host overflow must reject the prompt-cache reservation",
+                  !server_fit_reserve_prompt_cache(
+                      { discrete }, 1, nullptr, false,
+                      overflow_host, overflow_margins, error));
+    t.assert_equal("overflow rejection must preserve the independent host reservation",
+                   std::numeric_limits<size_t>::max(), overflow_host);
+    t.assert_equal("overflow rejection must preserve accelerator margins",
+                   size_t(100), overflow_margins[0]);
+}
+
+static void test_sidecar_fit_reservations_follow_target_device_order(testing & t) {
+    int local_marker = 0;
+    int other_marker = 0;
+    int rpc_marker   = 0;
+
+    auto * local = reinterpret_cast<ggml_backend_dev_t>(&local_marker);
+    auto * other = reinterpret_cast<ggml_backend_dev_t>(&other_marker);
+    auto * rpc   = reinterpret_cast<ggml_backend_dev_t>(&rpc_marker);
+
+    const std::vector<ggml_backend_dev_t> target_devices = { rpc, local };
+    std::vector<size_t> target_margins = { 100, 200 };
+    size_t host_reservation = 0;
+    std::string error;
+
+    t.assert_true("sidecar reservations must map by target model device identity",
+                  server_fit_reserve_memory(
+                      target_devices, {{ local, 5, false }, { rpc, 7, false }, { nullptr, 3, true }},
+                      local, false, host_reservation, target_margins, error));
+    t.assert_equal("RPC reservation must use target index zero", size_t(107), target_margins[0]);
+    t.assert_equal("local and shared host reservations must use target index one", size_t(208), target_margins[1]);
+    t.assert_equal("shared host memory must not enter the independent host domain", size_t(0), host_reservation);
+
+    t.assert_true("host memory outside a unified target must enter the independent host domain",
+                  server_fit_reserve_memory(
+                      target_devices, {{ nullptr, 17, true }}, nullptr, false,
+                      host_reservation, target_margins, error));
+    t.assert_equal("separate host memory must not be charged to an accelerator", size_t(208), target_margins[1]);
+    t.assert_equal("separate host memory must remain reserved", size_t(17), host_reservation);
+
+    const std::vector<size_t> before_unmapped = target_margins;
+    const size_t before_unmapped_host = host_reservation;
+    t.assert_true("an unmapped nonzero accelerator reservation must fail",
+                  !server_fit_reserve_memory(
+                      target_devices, {{ local, 11, false }, { other, 13, false }},
+                      local, false, host_reservation, target_margins, error));
+    t.assert_true("a failed reservation must not partially change target margins",
+                  target_margins == before_unmapped);
+    t.assert_equal("a failed reservation must not partially change host memory",
+                   before_unmapped_host, host_reservation);
+    t.assert_true("an unmapped reservation must report a reason", !error.empty());
+
+    const std::vector<ggml_backend_dev_t> multiple_shared_devices = { local, other };
+    std::vector<size_t> multiple_shared_margins = { 100, 200 };
+    size_t multiple_shared_host = 0;
+    const std::vector<size_t> before_ambiguous = multiple_shared_margins;
+    t.assert_true("multiple local shared-memory targets must fail closed",
+                  !server_fit_reserve_memory(
+                      multiple_shared_devices, {{ nullptr, 17, true }},
+                      nullptr, true, multiple_shared_host, multiple_shared_margins, error));
+    t.assert_true("ambiguous host mapping must not partially change target margins",
+                  multiple_shared_margins == before_ambiguous);
+    t.assert_true("ambiguous host mapping must report a reason", !error.empty());
+}
+
+static void test_sidecar_fit_local_shared_device_with_rpc(testing & t) {
+    int local_marker = 0;
+    int rpc_marker = 0;
+    auto * local = reinterpret_cast<ggml_backend_dev_t>(&local_marker);
+    auto * rpc = reinterpret_cast<ggml_backend_dev_t>(&rpc_marker);
+
+    const std::vector<ggml_backend_dev_t> target_devices = { rpc, local };
+    std::vector<size_t> target_margins = { 100, 200 };
+    size_t host_reservation = 0;
+    std::string error;
+
+    t.assert_true("a unique local shared device must own local host bytes alongside RPC",
+                  server_fit_reserve_memory(
+                      target_devices, {{ rpc, 7, false }, { nullptr, 11, true }},
+                      local, false, host_reservation, target_margins, error));
+    t.assert_equal("RPC device bytes must remain attributed to RPC", size_t(107), target_margins[0]);
+    t.assert_equal("local host bytes must be charged to the local shared device", size_t(211), target_margins[1]);
+    t.assert_equal("unified host bytes must not also be reserved independently", size_t(0), host_reservation);
+}
+
+static void test_sidecar_fit_rpc_only_reserves_local_host(testing & t) {
+    int rpc_marker = 0;
+    auto * rpc = reinterpret_cast<ggml_backend_dev_t>(&rpc_marker);
+
+    const std::vector<ggml_backend_dev_t> target_devices = { rpc };
+    std::vector<size_t> target_margins = { 100 };
+    size_t host_reservation = 0;
+    std::string error;
+
+    t.assert_true("an RPC-only target must remain loadable with local host bytes",
+                  server_fit_reserve_memory(
+                      target_devices, {{ rpc, 7, false }, { nullptr, 11, true }},
+                      nullptr, false, host_reservation, target_margins, error));
+    t.assert_equal("RPC-only fitting must reserve only RPC-attributed bytes", size_t(107), target_margins[0]);
+    t.assert_equal("RPC-only fitting must retain local host bytes independently", size_t(11), host_reservation);
+}
+
+static void test_sidecar_fit_independent_host_overflow_fails_closed(testing & t) {
+    int rpc_marker = 0;
+    auto * rpc = reinterpret_cast<ggml_backend_dev_t>(&rpc_marker);
+
+    const std::vector<ggml_backend_dev_t> target_devices = { rpc };
+    std::vector<size_t> target_margins = { 100 };
+    size_t host_reservation = std::numeric_limits<size_t>::max() - 4;
+    std::string error;
+
+    t.assert_true("adding to an overflowing independent host reservation must fail",
+                  !server_fit_reserve_memory(
+                      target_devices, {{ nullptr, 5, true }}, nullptr, false,
+                      host_reservation, target_margins, error));
+    t.assert_equal("host overflow must not change the existing reservation",
+                   std::numeric_limits<size_t>::max() - 4, host_reservation);
+    t.assert_equal("host overflow must not change device margins", size_t(100), target_margins[0]);
+    t.assert_true("host overflow must report a reason", !error.empty());
+
+    host_reservation = 0;
+    t.assert_true("overflow within one host reservation batch must fail",
+                  !server_fit_reserve_memory(
+                      target_devices,
+                      {{ nullptr, std::numeric_limits<size_t>::max(), true }, { nullptr, 1, true }},
+                      nullptr, false, host_reservation, target_margins, error));
+    t.assert_equal("batch overflow must leave host reservation unchanged", size_t(0), host_reservation);
+    t.assert_equal("batch overflow must leave device margins unchanged", size_t(100), target_margins[0]);
+}
+
+static void test_fit_verifies_independent_host_memory(testing & t) {
+    std::string error;
+
+    t.assert_true("an exact independent host budget must fit",
+                  server_fit_verify_host_memory(100, 10, 20, 5, 15, 50, error));
+    t.assert_true("an insufficient independent host budget must fail closed",
+                  !server_fit_verify_host_memory(99, 10, 20, 5, 15, 50, error));
+    t.assert_true("an insufficient host budget must report a reason", !error.empty());
+    t.assert_true("an unavailable host budget must fail closed",
+                  !server_fit_verify_host_memory(-1, 0, 0, 0, 0, 0, error));
+    t.assert_true("host requirement arithmetic overflow must fail closed",
+                  !server_fit_verify_host_memory(
+                      std::numeric_limits<int64_t>::max(),
+                      std::numeric_limits<size_t>::max(), 1, 0, 0, 0, error));
+}
+
+static void test_server_resume_restores_requested_fit_params(testing & t) {
+    server_load_params_state state;
+    common_params requested;
+    requested.fit_params = true;
+    requested.n_ctx = 0;
+    requested.fit_params_target[0] = 123;
+    requested.fit_params_host_target = 456;
+
+    common_params effective = state.prepare(requested, false);
+    effective.fit_params = false;
+    effective.n_ctx = 2048;
+    effective.fit_params_target[0] = 999;
+    effective.fit_params_host_target = 1000;
+
+    const common_params resumed = state.prepare(effective, true);
+    t.assert_true("resume must re-enable fitting from the original request", resumed.fit_params);
+    t.assert_equal("resume must restore the requested automatic context", 0, resumed.n_ctx);
+    t.assert_equal("resume must restore the original device margin", size_t(123), resumed.fit_params_target[0]);
+    t.assert_equal("resume must restore the original host margin", size_t(456), resumed.fit_params_host_target);
+
+    common_params replacement;
+    replacement.fit_params = false;
+    replacement.n_ctx = 4096;
+    const common_params reloaded = state.prepare(replacement, false);
+    t.assert_true("a non-resume load must replace the stored request", !reloaded.fit_params);
+    t.assert_equal("a replacement request must become the new context source", 4096, reloaded.n_ctx);
+}
+
+static void test_sidecar_fit_classifies_host_memory(testing & t) {
+    t.assert_equal("a CPU target must share host memory",
+                   SERVER_FIT_HOST_MEMORY_SHARED,
+                   server_fit_classify_host_memory(GGML_BACKEND_DEVICE_TYPE_CPU, false, false));
+    t.assert_equal("an explicit integrated GPU must share host memory",
+                   SERVER_FIT_HOST_MEMORY_SHARED,
+                   server_fit_classify_host_memory(GGML_BACKEND_DEVICE_TYPE_IGPU, false, false));
+    t.assert_equal("Metal GPU memory must be treated as Apple unified memory",
+                   SERVER_FIT_HOST_MEMORY_SHARED,
+                   server_fit_classify_host_memory(GGML_BACKEND_DEVICE_TYPE_GPU, true, false));
+    t.assert_equal("a local discrete GPU must keep host memory separate",
+                   SERVER_FIT_HOST_MEMORY_SEPARATE,
+                   server_fit_classify_host_memory(GGML_BACKEND_DEVICE_TYPE_GPU, false, false));
+    t.assert_equal("an RPC GPU without remote device type metadata must remain unknown",
+                   SERVER_FIT_HOST_MEMORY_UNKNOWN,
+                   server_fit_classify_host_memory(GGML_BACKEND_DEVICE_TYPE_GPU, false, true));
+    t.assert_equal("remote IGPU memory must remain unknown without an RPC memory-domain identity",
+                   SERVER_FIT_HOST_MEMORY_UNKNOWN,
+                   server_fit_classify_host_memory(GGML_BACKEND_DEVICE_TYPE_IGPU, false, true));
+}
+
+static void test_target_fit_accounts_shared_host_memory(testing & t) {
+    int discrete_marker = 0;
+    int shared_marker = 0;
+    int absent_marker = 0;
+    auto * discrete = reinterpret_cast<ggml_backend_dev_t>(&discrete_marker);
+    auto * shared = reinterpret_cast<ggml_backend_dev_t>(&shared_marker);
+    auto * absent = reinterpret_cast<ggml_backend_dev_t>(&absent_marker);
+
+    const std::vector<ggml_backend_dev_t> devices = { discrete, shared };
+    common_device_memory_data_vec memory(3);
+    memory[0].model = 5;
+    memory[1].model = 7;
+    memory[1].context = 11;
+    memory[1].compute = 13;
+    memory[2].model = 17;
+    memory[2].context = 19;
+    memory[2].compute = 23;
+    std::string error;
+
+    t.assert_true("target fitting must fold host buffers into the selected shared-memory device",
+                  common_fit_account_shared_host_memory(devices, shared, memory, error));
+    t.assert_equal("discrete target memory must remain unchanged", size_t(5), memory[0].model);
+    t.assert_equal("shared target model memory must include host model buffers", size_t(24), memory[1].model);
+    t.assert_equal("shared target context memory must include host context buffers", size_t(30), memory[1].context);
+    t.assert_equal("shared target compute memory must include host compute buffers", size_t(36), memory[1].compute);
+
+    const size_t accounted_model = memory[1].model;
+    t.assert_true("an absent shared-memory device must fail closed",
+                  !common_fit_account_shared_host_memory(devices, absent, memory, error));
+    t.assert_equal("failed shared-memory mapping must not change accounting", accounted_model, memory[1].model);
+    t.assert_true("failed shared-memory mapping must report a reason", !error.empty());
+
+    common_device_memory_data_vec duplicated_memory(3);
+    duplicated_memory[2].model = 1;
+    t.assert_true("a duplicated shared-memory device must fail closed",
+                  !common_fit_account_shared_host_memory(
+                      { shared, shared }, shared, duplicated_memory, error));
+    t.assert_equal("failed duplicated mapping must not change accounting", size_t(0), duplicated_memory[0].model);
+    t.assert_true("failed duplicated mapping must report a reason", !error.empty());
+
+    common_device_memory_data_vec overflow(3);
+    overflow[1].model = std::numeric_limits<size_t>::max();
+    overflow[2].model = 1;
+    t.assert_true("shared-memory accounting overflow must fail closed",
+                  !common_fit_account_shared_host_memory(devices, shared, overflow, error));
+    t.assert_equal("overflow failure must not partially update target memory",
+                   std::numeric_limits<size_t>::max(), overflow[1].model);
+}
+
+static void test_sidecar_fit_reservations_grow_monotonically(testing & t) {
+    int first_marker = 0;
+    int second_marker = 0;
+    int absent_marker = 0;
+    auto * first = reinterpret_cast<ggml_backend_dev_t>(&first_marker);
+    auto * second = reinterpret_cast<ggml_backend_dev_t>(&second_marker);
+    auto * absent = reinterpret_cast<ggml_backend_dev_t>(&absent_marker);
+
+    const std::vector<ggml_backend_dev_t> fit_devices = { first, second };
+    std::vector<size_t> assumed = { 100, 200 };
+    size_t assumed_host = 80;
+    bool grew = false;
+    std::string error;
+
+    t.assert_true("smaller remeasurement must converge without shrinking reservations",
+                  server_fit_update_reservations(
+                      fit_devices, { second, first }, { 150, 90 }, 70,
+                      assumed, assumed_host, grew, error));
+    t.assert_true("smaller remeasurement must not request another fit", !grew);
+    t.assert_equal("first reservation must remain monotonic", size_t(100), assumed[0]);
+    t.assert_equal("second reservation must remain monotonic", size_t(200), assumed[1]);
+    t.assert_equal("host reservation must remain monotonic", size_t(80), assumed_host);
+
+    t.assert_true("larger remeasurement must increase the matching device reservation",
+                  server_fit_update_reservations(
+                      fit_devices, { second, first }, { 250, 80 }, 120,
+                      assumed, assumed_host, grew, error));
+    t.assert_true("larger remeasurement must request another fit", grew);
+    t.assert_equal("only the measured device must grow", size_t(250), assumed[1]);
+    t.assert_equal("a larger host measurement must grow independently", size_t(120), assumed_host);
+
+    const std::vector<size_t> before_mismatch = assumed;
+    const size_t before_mismatch_host = assumed_host;
+    t.assert_true("a fitted sidecar device outside the fit topology must fail closed",
+                  !server_fit_update_reservations(
+                      fit_devices, { absent }, { 1 }, 130,
+                      assumed, assumed_host, grew, error));
+    t.assert_true("device mismatch must not partially update reservations", assumed == before_mismatch);
+    t.assert_equal("device mismatch must not partially update host reservations",
+                   before_mismatch_host, assumed_host);
+    t.assert_true("device mismatch must report a reason", !error.empty());
+}
+
+static void test_mtp_fit_context_references_target_context(testing & t) {
+    common_params params;
+    int target_marker = 0;
+    auto * ctx_tgt = reinterpret_cast<llama_context *>(&target_marker);
+
+    const llama_context_params cparams = server_speculative_fit_context_params(params, true, ctx_tgt);
+
+    t.assert_equal("MTP fitting must use an MTP context", LLAMA_CONTEXT_TYPE_MTP, cparams.ctx_type);
+    t.assert_true("MTP fitting must expose target tensors and memory through ctx_other",
+                  cparams.ctx_other == ctx_tgt);
+    t.assert_equal("MTP fitting must not allocate recurrent speculative sequences", uint32_t(0), cparams.n_rs_seq);
 }
 
 struct expected_function_call_event {
@@ -533,6 +1331,33 @@ static void test_data_urls_still_accepted_when_remote_fetch_disabled(testing & t
 int main() {
     testing t;
 
+    t.test("prompt cache evicts before allocation", test_prompt_cache_evicts_before_allocating);
+    t.test("prompt cache reserves within its transient byte cap", test_prompt_cache_reserves_within_limit_before_allocation);
+    t.test("prompt cache rejects size overflow", test_prompt_cache_rejects_size_overflow);
+    t.test("prompt cache catches impossible vector lengths", test_prompt_cache_catches_vector_length_failure);
+    t.test("prompt cache stats track limits and evictions", test_prompt_cache_stats_track_limits_and_evictions);
+    t.test("prompt cache accounts for all retained allocations", test_prompt_cache_accounts_all_retained_allocations);
+    t.test("prompt cache rejects unaccountable media", test_prompt_cache_rejects_unaccountable_media);
+    t.test("prompt cache rejects oversized entries", test_prompt_cache_rejects_oversized_entry);
+    t.test("prompt cache accounts for checkpoint bytes", test_prompt_cache_counts_checkpoints_toward_limit);
+    t.test("prompt cache evicts oversized final entry", test_prompt_cache_update_evicts_last_oversized_entry);
+    t.test("prompt cache discards failed draft restore", test_prompt_cache_draft_restore_failure_discards_state);
+    t.test("prompt clear releases checkpoints", test_prompt_clear_releases_checkpoint_state);
+    t.test("speculative fit uses draft load params", test_speculative_fit_uses_draft_load_params);
+    t.test("ACI batcher disables host prompt state", test_aci_batcher_embedded_state_is_disabled);
+    t.test("ACI batcher prompt-state options stay bounded", test_aci_batcher_prompt_state_options_are_bounded);
+    t.test("prompt cache resolves exact fit limits", test_prompt_cache_limit_resolution_is_exact);
+    t.test("prompt cache fit reserve follows host memory domain", test_prompt_cache_fit_reservation_uses_host_memory_domain);
+    t.test("sidecar fit reservations follow target device order", test_sidecar_fit_reservations_follow_target_device_order);
+    t.test("sidecar fit maps local shared memory alongside RPC", test_sidecar_fit_local_shared_device_with_rpc);
+    t.test("sidecar fit reserves RPC-only local host memory", test_sidecar_fit_rpc_only_reserves_local_host);
+    t.test("sidecar fit rejects independent host overflow", test_sidecar_fit_independent_host_overflow_fails_closed);
+    t.test("fit verifies independent host memory", test_fit_verifies_independent_host_memory);
+    t.test("server resume restores requested fit params", test_server_resume_restores_requested_fit_params);
+    t.test("sidecar fit classifies host memory", test_sidecar_fit_classifies_host_memory);
+    t.test("target fit accounts for shared host memory", test_target_fit_accounts_shared_host_memory);
+    t.test("sidecar fit reservations grow monotonically", test_sidecar_fit_reservations_grow_monotonically);
+    t.test("MTP fit context references target context", test_mtp_fit_context_references_target_context);
     t.test("remote media URLs rejected when fetch disabled", test_remote_media_urls_rejected_when_fetch_disabled);
     t.test("data: URLs accepted when remote fetch disabled", test_data_urls_still_accepted_when_remote_fetch_disabled);
     t.test("responses non-stream canonicalizes mixed tool turn", test_responses_nonstream_omits_message_output_for_tool_calls);

@@ -3,6 +3,9 @@
 #include "common.h"
 #include "llama.h"
 
+#include <atomic>
+#include <cstdint>
+#include <limits>
 #include <string>
 #include <unordered_set>
 #include <list>
@@ -625,6 +628,9 @@ struct server_prompt_data {
     std::vector<uint8_t> drft;
 
     size_t size() const {
+        if (drft.size() > std::numeric_limits<size_t>::max() - main.size()) {
+            return std::numeric_limits<size_t>::max();
+        }
         return main.size() + drft.size();
     }
 };
@@ -632,28 +638,49 @@ struct server_prompt_data {
 struct server_prompt_cache_state {
     server_prompt prompt;
     server_prompt_data data;
+    size_t accounted_size = 0;
 
     size_t size() const {
-        size_t res = data.size();
-
-        for (const auto & ckpt : prompt.checkpoints) {
-            res += ckpt.size();
-        }
-
-        return res;
+        return accounted_size;
     }
 };
 
+struct server_prompt_cache_stats {
+    uint64_t current_bytes = 0;
+    uint64_t limit_bytes = 0;
+    uint64_t entries = 0;
+    uint64_t evictions = 0;
+    uint64_t oversized_rejections = 0;
+    uint64_t overflow_rejections = 0;
+    uint64_t allocation_failures = 0;
+};
+
+struct server_prompt_cache_io {
+    void * user_data = nullptr;
+
+    size_t (*set_data)(
+            void * user_data,
+            llama_context * ctx,
+            const uint8_t * src,
+            size_t size,
+            llama_seq_id seq_id,
+            llama_state_seq_flags flags) = nullptr;
+
+    void (*clear_seq)(void * user_data, llama_context * ctx, llama_seq_id seq_id) = nullptr;
+};
+
+struct server_prompt_cache_alloc_io {
+    void * user_data = nullptr;
+    void (*on_reserved)(void * user_data, size_t reserved_bytes, size_t limit_bytes) = nullptr;
+};
+
 struct server_prompt_cache {
-    server_prompt_cache(int32_t limit_size_mib, size_t limit_tokens) {
-        this->limit_size   = 1024ull*1024ull*(limit_size_mib < 0 ? 0 : limit_size_mib);
-        this->limit_tokens = limit_tokens;
-    }
+    server_prompt_cache(size_t limit_size_bytes, size_t limit_tokens);
 
     std::list<server_prompt_cache_state> states;
 
     // in bytes, 0 = no limit
-    size_t limit_size = 0;
+    std::atomic<size_t> limit_size { 0 };
 
     // in tokens, 0 = no limit
     size_t limit_tokens = 0;
@@ -662,11 +689,37 @@ struct server_prompt_cache {
 
     size_t n_tokens() const;
 
-    server_prompt_cache_state * alloc(const server_prompt & prompt, size_t state_size_main, size_t state_size_drft);
+    server_prompt_cache_stats get_stats() const;
 
-    bool load(server_prompt & prompt, const server_tokens & tokens_new, llama_context * ctx_main, llama_context * ctx_drft, int32_t id_slot);
+    server_prompt_cache_state * alloc(
+            const server_prompt & prompt,
+            size_t state_size_main,
+            size_t state_size_drft,
+            const server_prompt_cache_alloc_io * io = nullptr);
+
+    bool load(
+            server_prompt & prompt,
+            const server_tokens & tokens_new,
+            llama_context * ctx_main,
+            llama_context * ctx_drft,
+            int32_t id_slot,
+            const server_prompt_cache_io * io = nullptr);
 
     void update();
+
+private:
+    size_t current_size = 0;
+    std::atomic<size_t> reported_size { 0 };
+    std::atomic<uint64_t> reported_entries { 0 };
+    std::atomic<uint64_t> evictions { 0 };
+    std::atomic<uint64_t> oversized_rejections { 0 };
+    std::atomic<uint64_t> overflow_rejections { 0 };
+    std::atomic<uint64_t> allocation_failures { 0 };
+
+    using state_iterator = std::list<server_prompt_cache_state>::iterator;
+
+    state_iterator erase_state(state_iterator it, bool count_eviction);
+    void publish_size(size_t bytes);
 };
 
 // used exclusively by router mode

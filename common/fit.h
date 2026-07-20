@@ -3,6 +3,7 @@
 #include "ggml.h"
 #include "llama.h"
 
+#include <string>
 #include <vector>
 
 // All declarations in this header use only C types in their signatures and the
@@ -69,4 +70,22 @@ common_device_memory_data_vec common_get_device_memory_data(
                            uint32_t & hp_n_ctx_train,
                            uint32_t & hp_n_expert,
                      ggml_log_level   log_level);
+
+bool common_fit_account_shared_host_memory(
+    const std::vector<ggml_backend_dev_t> & devices,
+    ggml_backend_dev_t                      shared_host_device,
+    common_device_memory_data_vec &         memory,
+    std::string &                           error);
+
+// C++ extension for callers that can identify a unique unified-memory device.
+common_params_fit_status common_fit_params_with_shared_host(
+                         const char * path_model,
+                 llama_model_params * mparams,
+               llama_context_params * cparams,
+                              float * tensor_split,
+   llama_model_tensor_buft_override * tensor_buft_overrides,
+                             size_t * margins,
+                           uint32_t   n_ctx_min,
+                     ggml_log_level   log_level,
+                 ggml_backend_dev_t   shared_host_device);
 #endif
