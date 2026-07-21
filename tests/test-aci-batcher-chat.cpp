@@ -15,6 +15,11 @@ static bool always_abort(void *) {
     return true;
 }
 
+static void begin_phase(const char * phase) {
+    std::fprintf(stderr, "test-aci-batcher-chat: %s\n", phase);
+    std::fflush(stderr);
+}
+
 static bool check_chat_response(const char * response_ptr, const char * call) {
     if (response_ptr == nullptr) {
         std::fprintf(stderr, "%s returned null\n", call);
@@ -88,6 +93,7 @@ int main(int argc, char ** argv) {
     params.n_threads_batch = 2;
     params.n_parallel = 1;
 
+    begin_phase("initialize");
     aci_batcher * batcher = aci_batcher_init(&params);
     if (batcher == nullptr) {
         std::fprintf(stderr, "aci_batcher_init returned null\n");
@@ -103,13 +109,16 @@ int main(int argc, char ** argv) {
         "{\"messages\":[{\"role\":\"user\",\"content\":\"Say hi.\"}],"
         "\"max_tokens\":1,\"temperature\":0.0,\"stream\":false,"
         "\"logprobs\":true,\"top_logprobs\":1}";
+    begin_phase("legacy chat");
     const bool legacy_ok = check_chat_response(
         aci_batcher_chat(batcher, chat_request, nullptr, nullptr),
         "aci_batcher_chat");
+    begin_phase("abortable chat");
     const bool abortable_ok = check_chat_response(
         aci_batcher_chat_with_abort(
             batcher, chat_request, nullptr, nullptr, never_abort, nullptr),
         "aci_batcher_chat_with_abort");
+    begin_phase("immediate abort");
     const bool abort_ok = check_aborted_response(
         aci_batcher_chat_with_abort(
             batcher, chat_request, nullptr, nullptr, always_abort, nullptr));
@@ -117,10 +126,13 @@ int main(int argc, char ** argv) {
     const char * responses_request =
         "{\"__aci_response_format\":\"responses\",\"input\":\"Say hi.\","
         "\"max_output_tokens\":1,\"temperature\":0.0,\"stream\":false}";
+    begin_phase("Responses");
     const bool responses_ok = check_responses_response(
         aci_batcher_chat_with_abort(
             batcher, responses_request, nullptr, nullptr, never_abort, nullptr));
 
+    begin_phase("teardown");
     aci_batcher_free(batcher);
+    begin_phase("complete");
     return legacy_ok && abortable_ok && abort_ok && responses_ok ? 0 : 1;
 }
