@@ -19,6 +19,11 @@ extern "C" {
 typedef struct aci_session aci_session;
 typedef struct aci_batcher aci_batcher;
 
+// Embedded batcher symbols are provided by the static server-context archive.
+#ifndef ACI_BATCHER_API
+#    define ACI_BATCHER_API
+#endif
+
 enum aci_rpc_topology {
     ACI_RPC_TOPOLOGY_HUB  = 0,
     ACI_RPC_TOPOLOGY_RING = 1,
@@ -161,17 +166,17 @@ LLAMA_API const char * aci_session_chat_with_abort(
 /**
  * Default continuous-batching runtime parameters.
  */
-LLAMA_API aci_batcher_params aci_batcher_default_params(void);
+ACI_BATCHER_API aci_batcher_params aci_batcher_default_params(void);
 
 /** Default embedded prompt-state options. Prompt cache and checkpoints are off. */
-LLAMA_API aci_batcher_prompt_state_options_v1 aci_batcher_default_prompt_state_options_v1(void);
+ACI_BATCHER_API aci_batcher_prompt_state_options_v1 aci_batcher_default_prompt_state_options_v1(void);
 
 /**
  * Create an embedded llama.cpp server scheduler with continuous batching.
  *
  * The batcher owns its model, context, slots, and scheduler thread.
  */
-LLAMA_API aci_batcher * aci_batcher_init(const aci_batcher_params * params);
+ACI_BATCHER_API aci_batcher * aci_batcher_init(const aci_batcher_params * params);
 
 /**
  * Create an embedded batcher with versioned prompt-state controls.
@@ -179,7 +184,7 @@ LLAMA_API aci_batcher * aci_batcher_init(const aci_batcher_params * params);
  * The legacy aci_batcher_init() delegates to this entrypoint with the default
  * fail-safe options.
  */
-LLAMA_API aci_batcher * aci_batcher_init_with_options_v1(
+ACI_BATCHER_API aci_batcher * aci_batcher_init_with_options_v1(
     const aci_batcher_params * params,
     const aci_batcher_prompt_state_options_v1 * options
 );
@@ -203,7 +208,7 @@ LLAMA_API aci_batcher * aci_batcher_init_with_options_v1(
  *
  * Returns heap-allocated JSON response. Caller frees with aci_str_free().
  */
-LLAMA_API const char * aci_batcher_chat(
+ACI_BATCHER_API const char * aci_batcher_chat(
     aci_batcher * batcher,
     const char * request_json,
     aci_stream_callback callback,
@@ -219,7 +224,7 @@ LLAMA_API const char * aci_batcher_chat(
  * retained after it returns.
  * Returns heap-allocated JSON response. Caller frees with aci_str_free().
  */
-LLAMA_API const char * aci_batcher_chat_with_abort(
+ACI_BATCHER_API const char * aci_batcher_chat_with_abort(
     aci_batcher * batcher,
     const char * request_json,
     aci_stream_callback callback,
@@ -229,37 +234,37 @@ LLAMA_API const char * aci_batcher_chat_with_abort(
 );
 
 /** Actual shared context length of the embedded batcher. */
-LLAMA_API uint32_t aci_batcher_context_length(const aci_batcher * batcher);
+ACI_BATCHER_API uint32_t aci_batcher_context_length(const aci_batcher * batcher);
 
 /** Whether the loaded model/chat template supports reasoning. */
-LLAMA_API bool aci_batcher_supports_reasoning(const aci_batcher * batcher);
+ACI_BATCHER_API bool aci_batcher_supports_reasoning(const aci_batcher * batcher);
 
 /** Whether the loaded model+mmproj accepts image (vision) input. */
-LLAMA_API bool aci_batcher_supports_vision(const aci_batcher * batcher);
+ACI_BATCHER_API bool aci_batcher_supports_vision(const aci_batcher * batcher);
 
 /** Whether the loaded model+mmproj accepts audio input. */
-LLAMA_API bool aci_batcher_supports_audio(const aci_batcher * batcher);
+ACI_BATCHER_API bool aci_batcher_supports_audio(const aci_batcher * batcher);
 
 /** Whether the loaded model+mmproj accepts video input (frame sampling).
  *  Reflects the engine build and model only; decoding additionally requires
  *  ffmpeg/ffprobe on the host at request time. */
-LLAMA_API bool aci_batcher_supports_video(const aci_batcher * batcher);
+ACI_BATCHER_API bool aci_batcher_supports_video(const aci_batcher * batcher);
 
 /**
  * Read a thread-safe prompt-state accounting snapshot.
  *
  * The caller must initialize stats->struct_size and stats->version for v1.
  */
-LLAMA_API bool aci_batcher_get_prompt_state_stats_v1(
+ACI_BATCHER_API bool aci_batcher_get_prompt_state_stats_v1(
     const aci_batcher * batcher,
     aci_batcher_prompt_state_stats_v1 * stats
 );
 
 /** Count tokens for plain text with the loaded model vocabulary. */
-LLAMA_API int32_t aci_batcher_count_text_tokens(aci_batcher * batcher, const char * text);
+ACI_BATCHER_API int32_t aci_batcher_count_text_tokens(aci_batcher * batcher, const char * text);
 
 /** Last initialization/runtime error, or NULL. Do not free. */
-LLAMA_API const char * aci_batcher_last_error(const aci_batcher * batcher);
+ACI_BATCHER_API const char * aci_batcher_last_error(const aci_batcher * batcher);
 
 /**
  * Free the embedded batcher, terminating the scheduler thread.
@@ -278,7 +283,7 @@ LLAMA_API const char * aci_batcher_last_error(const aci_batcher * batcher);
  * not drained by `aci_batcher_free`; the caller must ensure they are not called
  * concurrently with or after `aci_batcher_free`.)
  */
-LLAMA_API void aci_batcher_free(aci_batcher * batcher);
+ACI_BATCHER_API void aci_batcher_free(aci_batcher * batcher);
 
 /** Reset this session's KV cache pool. */
 LLAMA_API void aci_session_clear(aci_session * session);
