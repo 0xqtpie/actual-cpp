@@ -85,7 +85,7 @@ int main(int argc, char ** argv) {
 
     aci_batcher_params params = aci_batcher_default_params();
     params.model_path = argv[1];
-    params.n_gpu_layers = 0;
+    params.n_gpu_layers = -1;
     params.n_ctx = 128;
     params.n_batch = 64;
     params.n_ubatch = 64;
