@@ -263,6 +263,11 @@ add_test(NAME test-download-model COMMAND ${CMAKE_COMMAND}
 )
 set_tests_properties(test-download-model PROPERTIES FIXTURES_SETUP test-download-model)
 
+llama_build_and_test(test-aci-batcher-chat.cpp ARGS "${MODEL_DEST}")
+target_include_directories(test-aci-batcher-chat PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+target_link_libraries(test-aci-batcher-chat PRIVATE server-context)
+set_tests_properties(test-aci-batcher-chat PROPERTIES FIXTURES_REQUIRED test-download-model)
+
 llama_build_and_test(test-thread-safety.cpp ARGS -m "${MODEL_DEST}" -ngl 99 -p "The meaning of life is" -n 128 -c 256 -ub 32 -np 4 -t 2)
 set_tests_properties(test-thread-safety PROPERTIES FIXTURES_REQUIRED test-download-model)
 

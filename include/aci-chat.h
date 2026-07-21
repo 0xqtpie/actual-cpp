@@ -210,6 +210,24 @@ LLAMA_API const char * aci_batcher_chat(
     void * user_data
 );
 
+/**
+ * Run a chat/responses request with an explicit abort callback.
+ *
+ * `callback` controls streaming independently from `abort_callback`. A NULL
+ * streaming callback preserves the request's non-streaming response shape.
+ * Callbacks may be invoked multiple times during this call and are not
+ * retained after it returns.
+ * Returns heap-allocated JSON response. Caller frees with aci_str_free().
+ */
+LLAMA_API const char * aci_batcher_chat_with_abort(
+    aci_batcher * batcher,
+    const char * request_json,
+    aci_stream_callback callback,
+    void * stream_user_data,
+    aci_abort_callback abort_callback,
+    void * abort_user_data
+);
+
 /** Actual shared context length of the embedded batcher. */
 LLAMA_API uint32_t aci_batcher_context_length(const aci_batcher * batcher);
 

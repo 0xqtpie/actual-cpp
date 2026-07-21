@@ -553,6 +553,17 @@ const char * aci_batcher_chat(
         const char * request_json,
         aci_stream_callback callback,
         void * user_data) {
+    return aci_batcher_chat_with_abort(
+        batcher, request_json, callback, user_data, nullptr, nullptr);
+}
+
+const char * aci_batcher_chat_with_abort(
+        aci_batcher * batcher,
+        const char * request_json,
+        aci_stream_callback callback,
+        void * stream_user_data,
+        aci_abort_callback abort_callback,
+        void * abort_user_data) {
     if (batcher == nullptr || !batcher->routes) {
         return aci_strdup("{\"error\":\"aci_batcher is not initialized\"}");
     }
@@ -593,10 +604,24 @@ const char * aci_batcher_chat(
         }
 
         std::atomic<bool> stopped { false };
+        std::atomic<bool> aborted { false };
         auto should_stop = [&]() -> bool {
+            if (aborted.load(std::memory_order_seq_cst)) {
+                return true;
+            }
+            if (abort_callback != nullptr && abort_callback(abort_user_data)) {
+                aborted.store(true, std::memory_order_seq_cst);
+                return true;
+            }
             return batcher->stopping.load(std::memory_order_seq_cst) ||
                    stopped.load(std::memory_order_seq_cst);
         };
+
+        if (should_stop()) {
+            return aci_strdup(aborted.load(std::memory_order_seq_cst)
+                ? "{\"error\":\"aborted\"}"
+                : "{\"error\":\"aci_batcher is shutting down\"}");
+        }
 
         server_http_req req {
             /* .params       = */ {},
@@ -614,6 +639,9 @@ const char * aci_batcher_chat(
             ? batcher->routes->post_responses_oai(req)
             : batcher->routes->post_chat_completions(req);
 
+        if (aborted.load(std::memory_order_seq_cst)) {
+            return aci_strdup("{\"error\":\"aborted\"}");
+        }
         if (res == nullptr) {
             return aci_strdup("{\"error\":\"aci_batcher route returned null\"}");
         }
@@ -633,7 +661,7 @@ const char * aci_batcher_chat(
             std::string chunk;
             while (true) {
                 const bool has_next = res->next(chunk);
-                if (!chunk.empty() && !emit_sse_events(chunk, callback, user_data)) {
+                if (!chunk.empty() && !emit_sse_events(chunk, callback, stream_user_data)) {
                     stopped.store(true, std::memory_order_seq_cst);
                     return aci_strdup("{\"error\":\"aborted\"}");
                 }
@@ -642,11 +670,14 @@ const char * aci_batcher_chat(
                     break;
                 }
             }
-        } else if (!res->data.empty() && !emit_sse_events(res->data, callback, user_data)) {
+        } else if (!res->data.empty() && !emit_sse_events(res->data, callback, stream_user_data)) {
             stopped.store(true, std::memory_order_seq_cst);
             return aci_strdup("{\"error\":\"aborted\"}");
         }
 
+        if (aborted.load(std::memory_order_seq_cst)) {
+            return aci_strdup("{\"error\":\"aborted\"}");
+        }
         return aci_strdup("{\"ok\":true}");
     } catch (const std::exception & e) {
         aci_batcher_set_error(batcher, e.what());
