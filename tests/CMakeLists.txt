@@ -225,6 +225,13 @@ llama_build_and_test(test-chat-peg-parser.cpp peg-parser/simple-tokenize.cpp)
 llama_build_and_test(test-jinja.cpp)
 llama_test(test-jinja NAME test-jinja-py ARGS -py LABEL python)
 llama_build_and_test(test-chat-auto-parser.cpp WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+llama_test_cmd(
+    ${CMAKE_COMMAND}
+    NAME test-convert-hf-to-gguf-options
+    ARGS
+        "-DCONVERTER=${PROJECT_SOURCE_DIR}/convert_hf_to_gguf.py"
+        -P ${CMAKE_CURRENT_SOURCE_DIR}/test-convert-hf-to-gguf-options.cmake
+)
 llama_build_and_test(test-chat-template.cpp)
 llama_build_and_test(test-log.cpp)
 add_executable(test-server-task test-server-task.cpp)
