@@ -312,8 +312,12 @@ common_params aci_batcher_common_params(
     params.fit_params_target.assign(llama_max_devices(), input.memory_margin_bytes);
     params.fit_params_host_target = input.memory_margin_bytes;
     params.tensor_buft_overrides.assign(llama_max_tensor_buft_overrides(), {nullptr, nullptr});
-    params.use_mmap = input.use_mmap;
-    params.use_mlock = input.use_mlock;
+    params.load_mode = LLAMA_LOAD_MODE_NONE;
+    if (input.use_mmap) {
+        params.load_mode = input.use_mlock ? LLAMA_LOAD_MODE_MMAP_MLOCK : LLAMA_LOAD_MODE_MMAP;
+    } else if (input.use_mlock) {
+        params.load_mode = LLAMA_LOAD_MODE_MLOCK;
+    }
     params.check_tensors = input.check_tensors;
     params.flash_attn_type = input.flash_attn
         ? LLAMA_FLASH_ATTN_TYPE_AUTO

@@ -1414,8 +1414,7 @@ private:
         auto measure_fit_sidecars = [&](common_params & candidate, fit_sidecar_measurement & measurement) {
             auto mparams_tgt_fit = common_model_params_to_llama(candidate);
             mparams_tgt_fit.no_alloc  = true;
-            mparams_tgt_fit.use_mmap  = false;
-            mparams_tgt_fit.use_mlock = false;
+            mparams_tgt_fit.load_mode = LLAMA_LOAD_MODE_NONE;
 
             llama_model_ptr model_tgt_fit;
             model_tgt_fit.reset(llama_model_load_from_file(candidate.model.path.c_str(), mparams_tgt_fit));
