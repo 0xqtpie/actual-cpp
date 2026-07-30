@@ -1657,7 +1657,9 @@ bool server_prompt_cache::load(
             if (io && io->clear_seq) {
                 io->clear_seq(io->user_data, ctx, id_slot);
             } else {
-                common_context_seq_rm(ctx, id_slot, -1, -1);
+                common_memory mem;
+                mem.init(ctx);
+                mem.seq_rm(id_slot, -1, -1);
             }
         };
 
