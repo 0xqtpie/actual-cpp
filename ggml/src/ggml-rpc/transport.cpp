@@ -8,6 +8,7 @@
 #  endif
 #  include <windows.h>
 #  include <winsock2.h>
+#  include <ws2tcpip.h>
 #else
 #  include <arpa/inet.h>
 #  include <sys/socket.h>
@@ -17,6 +18,7 @@
 #  include <netdb.h>
 #  include <unistd.h>
 #endif
+#include <cerrno>
 #include <cstdlib>
 #include <mutex>
 #include <optional>
@@ -40,6 +42,12 @@ static const char * RPC_DEBUG = std::getenv("GGML_RPC_DEBUG");
 
 #define LOG_DBG(...) \
     do { if (RPC_DEBUG) GGML_LOG_DEBUG(__VA_ARGS__); } while (0)
+
+// Portable MSG_NOSIGNAL — prevents SIGPIPE when writing to closed sockets on Linux/macOS.
+// Windows send() never raises SIGPIPE, so 0 is a safe fallback there.
+#ifndef MSG_NOSIGNAL
+#  define MSG_NOSIGNAL 0
+#endif
 
 #ifdef GGML_RPC_RDMA
 static constexpr size_t RDMA_CHUNK    = 256 * 1024;   // 256 KiB per send/recv (fits default 8 MiB memlock)
@@ -468,7 +476,7 @@ bool socket_t::impl::send_data(const void * data, size_t size) {
     size_t bytes_sent = 0;
     while (bytes_sent < size) {
         size_t size_to_send = std::min(size - bytes_sent, MAX_CHUNK_SIZE);
-        ssize_t n = send(fd, (const char *)data + bytes_sent, size_to_send, 0);
+        ssize_t n = send(fd, (const char *)data + bytes_sent, size_to_send, MSG_NOSIGNAL);
         if (n < 0) {
             GGML_LOG_ERROR("send failed (bytes_sent=%zu, size_to_send=%zu)\n",
                            bytes_sent, size_to_send);
@@ -490,12 +498,19 @@ bool socket_t::impl::recv_data(void * data, size_t size) {
         size_t size_to_recv = std::min(size - bytes_recv, MAX_CHUNK_SIZE);
         ssize_t n = recv(fd, (char *)data + bytes_recv, size_to_recv, 0);
         if (n < 0) {
-            GGML_LOG_ERROR("recv failed (bytes_recv=%zu, size_to_recv=%zu)\n",
-                           bytes_recv, size_to_recv);
+            GGML_LOG_ERROR("recv failed (fd=%d, bytes_recv=%zu, size_to_recv=%zu, errno=%d)\n",
+                           (int)fd, bytes_recv, size_to_recv, errno);
             return false;
         }
         if (n == 0) {
-            LOG_DBG("recv returned 0 (peer closed?)\n");
+            // Distinguish a clean disconnect at a message boundary (expected during
+            // graceful peer shutdown) from a mid-transfer truncation (genuine error).
+            if (bytes_recv == 0) {
+                GGML_LOG_WARN("recv returned 0 (fd=%d, peer closed at message boundary)\n", (int)fd);
+            } else {
+                GGML_LOG_ERROR("recv returned 0 (fd=%d, peer closed mid-transfer, bytes_recv=%zu/%zu)\n",
+                               (int)fd, bytes_recv, size);
+            }
             return false;
         }
         bytes_recv += (size_t)n;
@@ -562,6 +577,150 @@ void socket_t::get_caps(uint8_t * local_caps) {
 
 void socket_t::update_caps(const uint8_t * remote_caps) {
     return pimpl->update_caps(remote_caps);
+}
+
+bool socket_t::wait_readable(int timeout_sec) {
+    fd_set read_fds, error_fds;
+    FD_ZERO(&read_fds);
+    FD_ZERO(&error_fds);
+    FD_SET(pimpl->fd, &read_fds);
+    FD_SET(pimpl->fd, &error_fds);
+    struct timeval tv;
+    struct timeval * tvp = nullptr;
+    if (timeout_sec >= 0) {
+        tv.tv_sec  = timeout_sec;
+        tv.tv_usec = 0;
+        tvp        = &tv;
+    }
+    int ret = select((int)pimpl->fd + 1, &read_fds, NULL, &error_fds, tvp);
+    if (ret <= 0) {
+        return false;
+    }
+    if (FD_ISSET(pimpl->fd, &error_fds)) {
+        return false;
+    }
+    return FD_ISSET(pimpl->fd, &read_fds);
+}
+
+int socket_t::peek(void * data, size_t size) {
+    ssize_t n = recv(pimpl->fd, (char *)data, size, MSG_PEEK);
+    if (n < 0) {
+#ifdef _WIN32
+        int err = WSAGetLastError();
+        if (err == WSAEWOULDBLOCK) {
+            return 0;
+        }
+#else
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            return 0;
+        }
+#endif
+        return -1;
+    }
+    return (int)n;
+}
+
+bool socket_t::is_alive() {
+    // Zero-timeout select to check whether the socket is in error or has been
+    // closed by the peer. If the socket is "readable" right now, peek to
+    // distinguish a real byte from an EOF (recv returning 0).
+    fd_set read_fds, error_fds;
+    FD_ZERO(&read_fds);
+    FD_ZERO(&error_fds);
+    FD_SET(pimpl->fd, &read_fds);
+    FD_SET(pimpl->fd, &error_fds);
+    struct timeval tv = {0, 0};
+    int ret = select((int)pimpl->fd + 1, &read_fds, NULL, &error_fds, &tv);
+    if (ret < 0) {
+        return false;
+    }
+    if (FD_ISSET(pimpl->fd, &error_fds)) {
+        return false;
+    }
+    if (FD_ISSET(pimpl->fd, &read_fds)) {
+        char buf;
+        ssize_t n = recv(pimpl->fd, &buf, 1, MSG_PEEK);
+        if (n == 0) {
+            return false;  // peer closed cleanly
+        }
+        if (n < 0) {
+#ifdef _WIN32
+            int err = WSAGetLastError();
+            if (err != WSAEWOULDBLOCK) {
+                return false;
+            }
+#else
+            if (errno != EAGAIN && errno != EWOULDBLOCK) {
+                return false;
+            }
+#endif
+        }
+    }
+    return true;
+}
+
+bool socket_t::set_recv_timeout(int timeout_sec) {
+#ifdef _WIN32
+    DWORD timeout_ms = (DWORD)timeout_sec * 1000;
+    int ret = setsockopt(pimpl->fd, SOL_SOCKET, SO_RCVTIMEO,
+                         (const char *)&timeout_ms, sizeof(timeout_ms));
+#else
+    struct timeval tv;
+    tv.tv_sec  = timeout_sec;
+    tv.tv_usec = 0;
+    int ret = setsockopt(pimpl->fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+#endif
+    return ret == 0;
+}
+
+bool socket_t::get_local_ipv4_str(char * out, size_t out_size) {
+    struct sockaddr_in local_addr = {};
+    socklen_t addr_len = sizeof(local_addr);
+    if (getsockname(pimpl->fd, (struct sockaddr *)&local_addr, &addr_len) != 0) {
+        return false;
+    }
+    if (local_addr.sin_family != AF_INET) {
+        return false;
+    }
+    return inet_ntop(AF_INET, &local_addr.sin_addr, out, (socklen_t)out_size) != nullptr;
+}
+
+socket_ptr socket_t::accept_with_timeout(const socket_ptr & listener, int timeout_sec) {
+    if (!listener) {
+        return nullptr;
+    }
+    if (timeout_sec >= 0 && !listener->wait_readable(timeout_sec)) {
+        GGML_LOG_ERROR("accept_with_timeout: no incoming connection within %d seconds\n", timeout_sec);
+        return nullptr;
+    }
+    return listener->accept();
+}
+
+void socket_t::log_endpoints(const char * label) {
+    struct sockaddr_in local_addr = {};
+    struct sockaddr_in peer_addr = {};
+    socklen_t addr_len = sizeof(local_addr);
+
+    char local_ip[INET_ADDRSTRLEN] = "unknown";
+    char peer_ip[INET_ADDRSTRLEN]  = "unknown";
+    int local_port = 0;
+    int peer_port  = 0;
+
+    if (getsockname(pimpl->fd, (struct sockaddr *)&local_addr, &addr_len) == 0
+        && local_addr.sin_family == AF_INET) {
+        inet_ntop(AF_INET, &local_addr.sin_addr, local_ip, sizeof(local_ip));
+        local_port = ntohs(local_addr.sin_port);
+    }
+
+    addr_len = sizeof(peer_addr);
+    if (getpeername(pimpl->fd, (struct sockaddr *)&peer_addr, &addr_len) == 0
+        && peer_addr.sin_family == AF_INET) {
+        inet_ntop(AF_INET, &peer_addr.sin_addr, peer_ip, sizeof(peer_ip));
+        peer_port = ntohs(peer_addr.sin_port);
+    }
+
+    LOG_DBG("[Socket] %s (fd=%d): local=%s:%d, peer=%s:%d\n",
+            label, (int)pimpl->fd, local_ip, local_port, peer_ip, peer_port);
 }
 
 static bool is_valid_fd(sockfd_t sockfd) {

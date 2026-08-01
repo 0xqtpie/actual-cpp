@@ -3,7 +3,20 @@
 #include "ggml.h"
 #include "llama.h"
 
+#include <string>
 #include <vector>
+
+// All declarations in this header use only C types in their signatures and the
+// C++ implementations in common/fit.cpp catch exceptions internally before
+// returning, so they are safe to expose as a C ABI. Wrapping in `extern "C"`
+// emits unmangled symbols, which lets downstream FFI consumers (e.g. the
+// a Rust crate via bindgen) resolve them without resorting to
+// platform-specific name-mangling. Without this, common_fit_params link
+// errors as "undefined symbol: common_fit_params" because the actual mangled
+// symbol in libllama-common.a is `_Z17common_fit_params...`.
+#ifdef __cplusplus
+extern "C" {
+#endif
 
 enum common_params_fit_status {
     COMMON_PARAMS_FIT_STATUS_SUCCESS = 0, // found allocations that are projected to fit
@@ -44,6 +57,9 @@ struct common_device_memory_data {
 
 using common_device_memory_data_vec = std::vector<common_device_memory_data>;
 
+#ifdef __cplusplus
+}  // extern "C"
+
 // Load a model + context with no_alloc and return the per-device memory breakdown.
 common_device_memory_data_vec common_get_device_memory_data(
                          const char * path_model,
@@ -54,3 +70,22 @@ common_device_memory_data_vec common_get_device_memory_data(
                            uint32_t & hp_n_ctx_train,
                            uint32_t & hp_n_expert,
                      ggml_log_level   log_level);
+
+bool common_fit_account_shared_host_memory(
+    const std::vector<ggml_backend_dev_t> & devices,
+    ggml_backend_dev_t                      shared_host_device,
+    common_device_memory_data_vec &         memory,
+    std::string &                           error);
+
+// C++ extension for callers that can identify a unique unified-memory device.
+common_params_fit_status common_fit_params_with_shared_host(
+                         const char * path_model,
+                 llama_model_params * mparams,
+               llama_context_params * cparams,
+                              float * tensor_split,
+   llama_model_tensor_buft_override * tensor_buft_overrides,
+                             size_t * margins,
+                           uint32_t   n_ctx_min,
+                     ggml_log_level   log_level,
+                 ggml_backend_dev_t   shared_host_device);
+#endif

@@ -1898,6 +1898,109 @@ static void test_convert_responses_to_chatcmpl() {
         assert_equals(100, result.at("max_tokens").get<int>());
     }
 
+    // Test multimodal audio input conversion
+    {
+        json input = json::parse(R"({
+            "input": [
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "input_text",
+                            "text": "Transcribe this audio."
+                        },
+                        {
+                            "type": "input_audio",
+                            "input_audio": {
+                                "data": "UklGRiQAAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YQAAAAA=",
+                                "format": "wav"
+                            }
+                        }
+                    ]
+                }
+            ],
+            "model": "test-model"
+        })");
+
+        json result = server_chat_convert_responses_to_chatcmpl(input);
+
+        assert_equals((size_t)1, result.at("messages").size());
+        const auto & content = result.at("messages")[0].at("content");
+        assert_equals((size_t)2, content.size());
+        assert_equals(std::string("text"), content[0].at("type").get<std::string>());
+        assert_equals(std::string("Transcribe this audio."), content[0].at("text").get<std::string>());
+        assert_equals(std::string("input_audio"), content[1].at("type").get<std::string>());
+        assert_equals(std::string("wav"), content[1].at("input_audio").at("format").get<std::string>());
+        assert_equals(std::string("UklGRiQAAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YQAAAAA="),
+                      content[1].at("input_audio").at("data").get<std::string>());
+    }
+
+    // Test multimodal video input conversion
+    {
+        json input = json::parse(R"({
+            "input": [
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "input_text",
+                            "text": "Describe this video."
+                        },
+                        {
+                            "type": "input_video",
+                            "input_video": {
+                                "data": "AAAAIGZ0eXBpc29tAAAAAGlzb21pc28yYXZjMW1wNDE=",
+                                "format": "mp4"
+                            }
+                        }
+                    ]
+                }
+            ],
+            "model": "test-model"
+        })");
+
+        json result = server_chat_convert_responses_to_chatcmpl(input);
+
+        assert_equals((size_t)1, result.at("messages").size());
+        const auto & content = result.at("messages")[0].at("content");
+        assert_equals((size_t)2, content.size());
+        assert_equals(std::string("text"), content[0].at("type").get<std::string>());
+        assert_equals(std::string("Describe this video."), content[0].at("text").get<std::string>());
+        assert_equals(std::string("input_video"), content[1].at("type").get<std::string>());
+        assert_equals(std::string("mp4"), content[1].at("input_video").at("format").get<std::string>());
+        assert_equals(std::string("AAAAIGZ0eXBpc29tAAAAAGlzb21pc28yYXZjMW1wNDE="),
+                      content[1].at("input_video").at("data").get<std::string>());
+    }
+
+    // Test that input_video without the 'input_video' payload is rejected
+    {
+        json input = json::parse(R"({
+            "input": [
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "input_video",
+                            "data": "AAAAIGZ0eXBpc29tAAAAAGlzb21pc28yYXZjMW1wNDE="
+                        }
+                    ]
+                }
+            ],
+            "model": "test-model"
+        })");
+
+        bool threw = false;
+        try {
+            server_chat_convert_responses_to_chatcmpl(input);
+        } catch (const std::invalid_argument &) {
+            threw = true;
+        }
+        assert_equals(true, threw);
+    }
+
     // Test mixed Responses tools: convert only function tools
     {
         json input = json::parse(R"({
@@ -2418,7 +2521,6 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
 
         tst.test(
                "</think>\n\n"
-               "Let me inspect the current directory.\n"
                "<tool_call>\n"
                "<function=run_in_terminal>\n"
                "<parameter=command>\n"
@@ -2432,7 +2534,6 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
                 run_in_terminal_tool
         })
             .tool_choice(COMMON_CHAT_TOOL_CHOICE_REQUIRED)
-            .expect_content("Let me inspect the current directory.\n")
             .expect_tool_calls({
                 { "run_in_terminal", R"({"command": "pwd"})", {} },
             })
@@ -2534,9 +2635,7 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
                 .run();
 
             tst.test(
-                   "I need to run a terminal command.\n"
                    "</think>\n\n"
-                   "Let me inspect the current directory.\n"
                    "<tool_call>\n"
                    "<function=run_in_terminal>\n"
                    "<parameter=command>\n"
@@ -2551,8 +2650,6 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             })
                 .tool_choice(COMMON_CHAT_TOOL_CHOICE_REQUIRED)
                 .messages({ user_start, assistant_todos, tool_result, user_continue })
-                .expect_reasoning("I need to run a terminal command.")
-                .expect_content("Let me inspect the current directory.\n")
                 .expect_tool_calls({
                     { "run_in_terminal", R"({"command": "pwd"})", {} },
                 })

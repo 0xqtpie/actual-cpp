@@ -135,6 +135,8 @@ llama_test(test-tokenizer-0 NAME test-tokenizer-0-qwen35            ARGS ${PROJE
 llama_test(test-tokenizer-0 NAME test-tokenizer-0-refact            ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-refact.gguf)
 llama_test(test-tokenizer-0 NAME test-tokenizer-0-starcoder         ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-starcoder.gguf)
 
+llama_build(test-aci-chat-required-tools.cpp)
+
 if (NOT WIN32)
     llama_test_cmd(
         ${CMAKE_CURRENT_SOURCE_DIR}/test-tokenizers-repo.sh
@@ -223,8 +225,22 @@ llama_build_and_test(test-chat-peg-parser.cpp peg-parser/simple-tokenize.cpp)
 llama_build_and_test(test-jinja.cpp)
 llama_test(test-jinja NAME test-jinja-py ARGS -py LABEL python)
 llama_build_and_test(test-chat-auto-parser.cpp WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+llama_test_cmd(
+    ${CMAKE_COMMAND}
+    NAME test-convert-hf-to-gguf-options
+    ARGS
+        "-DCONVERTER=${PROJECT_SOURCE_DIR}/convert_hf_to_gguf.py"
+        -P ${CMAKE_CURRENT_SOURCE_DIR}/test-convert-hf-to-gguf-options.cmake
+)
 llama_build_and_test(test-chat-template.cpp)
 llama_build_and_test(test-log.cpp)
+add_executable(test-server-task test-server-task.cpp)
+target_include_directories(test-server-task PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+target_link_libraries(test-server-task PRIVATE server-context)
+if (LLAMA_TESTS_INSTALL)
+    install(TARGETS test-server-task RUNTIME)
+endif()
+llama_test(test-server-task)
 llama_build_and_test(
     test-peg-parser.cpp
     peg-parser/simple-tokenize.cpp
@@ -254,6 +270,11 @@ add_test(NAME test-download-model COMMAND ${CMAKE_COMMAND}
 )
 set_tests_properties(test-download-model PROPERTIES FIXTURES_SETUP test-download-model)
 
+llama_build_and_test(test-aci-batcher-chat.cpp ARGS "${MODEL_DEST}")
+target_include_directories(test-aci-batcher-chat PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+target_link_libraries(test-aci-batcher-chat PRIVATE server-context)
+set_tests_properties(test-aci-batcher-chat PROPERTIES FIXTURES_REQUIRED test-download-model)
+
 llama_build_and_test(test-thread-safety.cpp ARGS -m "${MODEL_DEST}" -ngl 99 -p "The meaning of life is" -n 128 -c 256 -ub 32 -np 4 -t 2)
 set_tests_properties(test-thread-safety PROPERTIES FIXTURES_REQUIRED test-download-model)
 
@@ -264,6 +285,23 @@ if (NOT LLAMA_SANITIZE_ADDRESS AND NOT GGML_SCHED_NO_REALLOC)
   llama_build_and_test(test-opt.cpp)
 endif()
 llama_build_and_test(test-backend-ops.cpp)
+
+if (GGML_RPC)
+    # RPC ring topology test - validates layer assignment and struct layouts.
+    # The ring symbols it references (rpc_ring_config, rpc_msg_ring_forward_header,
+    # ...) are declared behind ACI_RPC_RING in ggml-rpc.h, so only build this test
+    # when ring support is actually compiled (ACI_RPC_RING defaults OFF).
+    if (ACI_RPC_RING)
+        add_executable(test-rpc-ring test-rpc-ring.cpp)
+        target_link_libraries(test-rpc-ring PRIVATE ggml)
+        add_test(NAME test-rpc-ring COMMAND test-rpc-ring)
+    endif()
+
+    # RPC SET_TENSOR bounds security test — negative test for offset-overflow OOB write
+    add_executable(test-rpc-set-tensor-bounds test-rpc-set-tensor-bounds.cpp)
+    target_link_libraries(test-rpc-set-tensor-bounds PRIVATE ggml)
+    llama_test(test-rpc-set-tensor-bounds)
+endif()
 
 llama_build_and_test(test-model-load-cancel.cpp LABEL "model")
 llama_build_and_test(test-autorelease.cpp       LABEL "model")

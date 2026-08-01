@@ -3,6 +3,9 @@
 #include "common.h"
 #include "llama.h"
 
+#include <atomic>
+#include <cstdint>
+#include <limits>
 #include <string>
 #include <unordered_set>
 #include <list>
@@ -91,6 +94,13 @@ struct task_params {
     // per-request parameters for chat parsing
     common_chat_parser_params chat_parser_params;
 
+    // whether the REQUEST declared usable tools (tools present and
+    // tool_choice != none). Distinct from chat_parser_params.parse_tool_calls,
+    // which defaults to true so the parser can always recognize tool syntax:
+    // response-shaping decisions (e.g. deferring text deltas in the Responses
+    // stream) must key on the request, not the parser default.
+    bool tools_in_request = false;
+
     // message spans for checkpointing
     common_chat_msg_spans message_spans;
 
@@ -106,6 +116,7 @@ struct task_result_state {
     // tracking diffs for partial tool calls
     std::vector<common_chat_msg_diff> diffs;
     common_chat_parser_params chat_parser_params;
+    bool tools_in_request = false; // see server_task_params::tools_in_request
     common_chat_msg chat_msg;
     std::string generated_text; // append new chunks of generated text here
     std::vector<std::string> generated_tool_call_ids;
@@ -247,7 +258,9 @@ struct server_task {
     // the task will be moved into queue, then onto slots
     // however, the state must be kept by caller (e.g., HTTP thread)
     task_result_state create_state() const {
-        return task_result_state(params.chat_parser_params);
+        task_result_state state(params.chat_parser_params);
+        state.tools_in_request = params.tools_in_request;
+        return state;
     }
 
     bool is_parent() const {
@@ -375,6 +388,7 @@ struct server_task_result_cmpl_final : server_task_result {
     std::string oai_resp_id;
     std::string oai_resp_reasoning_id;
     std::string oai_resp_message_id;
+    bool        oai_resp_text_block_started = false;
 
     virtual bool is_stop() override {
         return true; // in stream mode, final responses are considered stop
@@ -389,6 +403,7 @@ struct server_task_result_cmpl_final : server_task_result {
         oai_resp_id = state.oai_resp_id;
         oai_resp_reasoning_id = state.oai_resp_reasoning_id;
         oai_resp_message_id = state.oai_resp_message_id;
+        oai_resp_text_block_started = state.text_block_started;
     }
 
     json to_json_non_oaicompat();
@@ -421,6 +436,7 @@ struct server_task_result_cmpl_partial : server_task_result {
     int32_t n_prompt_tokens_cache;
 
     bool post_sampling_probs;
+    bool timings_per_token = false;
     bool is_progress = false;
     bool is_begin = false; // whether to send 200 status to HTTP client (begin of SSE stream)
                            // ref: https://github.com/ggml-org/llama.cpp/pull/23884
@@ -446,6 +462,7 @@ struct server_task_result_cmpl_partial : server_task_result {
     std::string oai_resp_reasoning_id;
     std::string oai_resp_message_id;
     std::string oai_resp_fc_id;
+    bool        oai_resp_tool_calls_enabled = false;
 
     // for Anthropic API: track if any reasoning content has been generated
     bool anthropic_has_reasoning = false;
@@ -611,6 +628,9 @@ struct server_prompt_data {
     std::vector<uint8_t> drft;
 
     size_t size() const {
+        if (drft.size() > std::numeric_limits<size_t>::max() - main.size()) {
+            return std::numeric_limits<size_t>::max();
+        }
         return main.size() + drft.size();
     }
 };
@@ -618,28 +638,49 @@ struct server_prompt_data {
 struct server_prompt_cache_state {
     server_prompt prompt;
     server_prompt_data data;
+    size_t accounted_size = 0;
 
     size_t size() const {
-        size_t res = data.size();
-
-        for (const auto & ckpt : prompt.checkpoints) {
-            res += ckpt.size();
-        }
-
-        return res;
+        return accounted_size;
     }
 };
 
+struct server_prompt_cache_stats {
+    uint64_t current_bytes = 0;
+    uint64_t limit_bytes = 0;
+    uint64_t entries = 0;
+    uint64_t evictions = 0;
+    uint64_t oversized_rejections = 0;
+    uint64_t overflow_rejections = 0;
+    uint64_t allocation_failures = 0;
+};
+
+struct server_prompt_cache_io {
+    void * user_data = nullptr;
+
+    size_t (*set_data)(
+            void * user_data,
+            llama_context * ctx,
+            const uint8_t * src,
+            size_t size,
+            llama_seq_id seq_id,
+            llama_state_seq_flags flags) = nullptr;
+
+    void (*clear_seq)(void * user_data, llama_context * ctx, llama_seq_id seq_id) = nullptr;
+};
+
+struct server_prompt_cache_alloc_io {
+    void * user_data = nullptr;
+    void (*on_reserved)(void * user_data, size_t reserved_bytes, size_t limit_bytes) = nullptr;
+};
+
 struct server_prompt_cache {
-    server_prompt_cache(int32_t limit_size_mib, size_t limit_tokens) {
-        this->limit_size   = 1024ull*1024ull*(limit_size_mib < 0 ? 0 : limit_size_mib);
-        this->limit_tokens = limit_tokens;
-    }
+    server_prompt_cache(size_t limit_size_bytes, size_t limit_tokens);
 
     std::list<server_prompt_cache_state> states;
 
     // in bytes, 0 = no limit
-    size_t limit_size = 0;
+    std::atomic<size_t> limit_size { 0 };
 
     // in tokens, 0 = no limit
     size_t limit_tokens = 0;
@@ -648,11 +689,37 @@ struct server_prompt_cache {
 
     size_t n_tokens() const;
 
-    server_prompt_cache_state * alloc(const server_prompt & prompt, size_t state_size_main, size_t state_size_drft);
+    server_prompt_cache_stats get_stats() const;
 
-    bool load(server_prompt & prompt, const server_tokens & tokens_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot);
+    server_prompt_cache_state * alloc(
+            const server_prompt & prompt,
+            size_t state_size_main,
+            size_t state_size_drft,
+            const server_prompt_cache_alloc_io * io = nullptr);
+
+    bool load(
+            server_prompt & prompt,
+            const server_tokens & tokens_new,
+            llama_context * ctx_main,
+            llama_context * ctx_drft,
+            int32_t id_slot,
+            const server_prompt_cache_io * io = nullptr);
 
     void update();
+
+private:
+    size_t current_size = 0;
+    std::atomic<size_t> reported_size { 0 };
+    std::atomic<uint64_t> reported_entries { 0 };
+    std::atomic<uint64_t> evictions { 0 };
+    std::atomic<uint64_t> oversized_rejections { 0 };
+    std::atomic<uint64_t> overflow_rejections { 0 };
+    std::atomic<uint64_t> allocation_failures { 0 };
+
+    using state_iterator = std::list<server_prompt_cache_state>::iterator;
+
+    state_iterator erase_state(state_iterator it, bool count_eviction);
+    void publish_size(size_t bytes);
 };
 
 // used exclusively by router mode

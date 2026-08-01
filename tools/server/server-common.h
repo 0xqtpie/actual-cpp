@@ -211,6 +211,8 @@ public:
 
     size_t size() const { return tokens.size(); }
 
+    size_t capacity() const { return tokens.capacity(); }
+
     bool empty() const { return tokens.empty(); }
 
     // true if the sequence actually contains image/audio chunks.
@@ -306,6 +308,9 @@ struct server_chat_params {
     int  reasoning_budget = -1;
     std::string reasoning_budget_message;
     std::string media_path;
+    // when false, http(s) media URLs are rejected instead of downloaded
+    // (data: URLs remain accepted) — the embedded ACI engine disables this
+    bool allow_remote_media = true;
     bool force_pure_content = false;
 };
 

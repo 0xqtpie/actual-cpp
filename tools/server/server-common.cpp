@@ -694,7 +694,7 @@ server_tokens process_mtmd_prompt(mtmd_context * mctx, const std::string & promp
     for (auto & file : files) {
         auto out = mtmd_helper_bitmap_init_from_buf(mctx, file.data(), file.size(), is_placeholder);
         if (!out.bitmap) {
-            throw std::runtime_error("Failed to load image or audio file");
+            throw std::runtime_error("Failed to load media file (image, audio, or video) - hint: video decoding requires ffmpeg/ffprobe installed on the server host, and MP4s must have the moov atom at the start (ffmpeg -movflags +faststart)");
         }
         bitmaps.entries.emplace_back(out.bitmap);
         if (out.video_ctx) {
@@ -827,21 +827,27 @@ json oaicompat_completion_params_parse(const json & body) {
 }
 
 // url can be
-// - http(s):// for remote files
-// - file:// for local files (only allowed if media_path is set)
+// - http(s):// for remote files (gated by opt.allow_remote_media)
+// - file:// for local files (only allowed if opt.media_path is set)
 // - data: for base64 encoded data with uri scheme (e.g. data:image/png;base64,...)
 // - raw base64 encoded data
+// note: opt.media_path always ends with '/', see arg.cpp
 static void handle_media(
         std::vector<raw_buffer> & out_files,
         const std::string & url,
-        const std::string & media_path,
+        const server_chat_params & opt,
         bool accept_base64_uri) {
-    if (!media_path.empty()) {
+    if (!opt.media_path.empty()) {
         // should already be enforced by arg.cpp, but checking just in case
-        GGML_ASSERT(media_path.back() == DIRECTORY_SEPARATOR);
+        GGML_ASSERT(opt.media_path.back() == DIRECTORY_SEPARATOR);
     }
 
     if (string_starts_with(url, "http")) {
+        if (!opt.allow_remote_media) {
+            // Embedded/private deployments must not dial out for media:
+            // request-controlled URLs are an SSRF + privacy surface.
+            throw std::invalid_argument("remote media URLs are disabled on this server - send images as a base64 data: URL, and audio/video as raw base64 in the 'data' field");
+        }
         // download remote image
         // TODO @ngxson : maybe make these params configurable
         common_remote_params params;
@@ -859,7 +865,7 @@ static void handle_media(
         }
 
     } else if (string_starts_with(url, "file://")) {
-        if (media_path.empty()) {
+        if (opt.media_path.empty()) {
             throw std::invalid_argument("file:// URLs are not allowed unless --media-path is specified");
         }
         // load local image file
@@ -868,8 +874,8 @@ static void handle_media(
         if (!fs_validate_filename(file_path, true)) {
             throw std::invalid_argument("file path is not allowed: " + file_path);
         }
-        SRV_INF("loading image from local file '%s'\n", (media_path + file_path).c_str());
-        std::ifstream file(media_path + file_path, std::ios::binary);
+        SRV_INF("loading image from local file '%s'\n", (opt.media_path + file_path).c_str());
+        std::ifstream file(opt.media_path + file_path, std::ios::binary);
         if (!file) {
             throw std::invalid_argument("file does not exist or cannot be opened: " + file_path);
         }
@@ -893,6 +899,11 @@ static void handle_media(
 
     } else {
         // try as raw base64 string
+        if (string_starts_with(url, "data:")) {
+            // base64_decode would silently mangle the "data" prefix into
+            // garbage bytes and fail much later with a misleading decode error
+            throw std::invalid_argument("this media type expects raw base64 in 'data' (or a plain URL in 'url'); 'data:' URIs are only accepted for image_url parts");
+        }
         auto decoded_data = base64_decode(url);
         if (decoded_data.empty()) {
             throw std::runtime_error("Invalid base64 value");
@@ -991,7 +1002,7 @@ json oaicompat_chat_params_parse(
 
                 json image_url = json_value(p, "image_url", json::object());
                 std::string url = json_value(image_url, "url", std::string());
-                handle_media(out_files, url, opt.media_path, true);
+                handle_media(out_files, url, opt, true);
 
                 p["type"] = "media_marker";
                 p["text"] = get_media_marker();
@@ -1006,7 +1017,7 @@ json oaicompat_chat_params_parse(
                 json input_audio = json_value(p, "input_audio", json::object());
                 std::string url  = json_value(input_audio, "data",
                                         json_value(input_audio, "url", std::string()));
-                handle_media(out_files, url, opt.media_path, false);
+                handle_media(out_files, url, opt, false);
 
                 p["type"] = "media_marker";
                 p["text"] = get_media_marker();
@@ -1020,7 +1031,7 @@ json oaicompat_chat_params_parse(
                 json input_video = json_value(p, "input_video", json::object());
                 std::string url  = json_value(input_video, "data",
                                         json_value(input_video, "url", std::string()));
-                handle_media(out_files, url, opt.media_path, false);
+                handle_media(out_files, url, opt, false);
 
                 p["type"] = "media_marker";
                 p["text"] = get_media_marker();
@@ -1067,6 +1078,7 @@ json oaicompat_chat_params_parse(
             throw std::invalid_argument("Cannot use custom grammar constraints with tools.");
         }
         llama_params["parse_tool_calls"] = true;
+        llama_params["tools_in_request"] = true;
     }
 
     // merge the template args provided from command line with the args provided in the user request

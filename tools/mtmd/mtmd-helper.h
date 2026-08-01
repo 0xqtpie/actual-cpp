@@ -127,6 +127,12 @@ struct mtmd_helper_video_init_params {
     float fps_target;            // desired output fps; <= 0 means use the video's native fps, defaulted to 4.0f
     const char * ffmpeg_bin_dir; // directory containing ffmpeg/ffprobe binaries; NULL means search PATH
     int64_t timestamp_interval_ms; // interval for adding timestamp as text chunk (example: "[10m50.5s]"); <= 0 means no timestamp, defaulted to 5000ms
+    int32_t max_frames;          // cap on total sampled frames, defaulted to 32; <= 0 means no cap
+                                 // when the video's duration is known and fps_target would exceed the
+                                 // cap, the effective fps is lowered so the sampled frames cover the
+                                 // full duration uniformly (no tail truncation); when the duration is
+                                 // unknown or misreported, decoding hard-stops at max_frames (tail
+                                 // truncation, with a warning) rather than ingesting unbounded frames
     // TODO @ngxson : allow "placeholder" bitmap output for counting tokens
 };
 

@@ -6,9 +6,13 @@
 #include "common.h"
 #include "json-schema-to-grammar.h"
 #include "llama.h"
+#include "oaicompat.h"
 #include "sampling.h"
 #include "speculative.h"
 #include "server-common.h"
+
+#include <limits>
+#include <stdexcept>
 
 using json = nlohmann::ordered_json;
 
@@ -391,12 +395,11 @@ json server_task_result_cmpl_final::to_json_non_oaicompat() {
 }
 
 json server_task_result_cmpl_final::usage_json_oaicompat() {
-    return json {
-        {"completion_tokens", n_decoded},
-        {"prompt_tokens",     n_prompt_tokens},
-        {"total_tokens",      n_decoded + n_prompt_tokens},
-        {"prompt_tokens_details", json { {"cached_tokens", n_prompt_tokens_cache} }},
-    };
+    return common_oaicompat_usage_json_chat({
+        n_prompt_tokens,
+        n_decoded,
+        n_prompt_tokens_cache,
+    });
 }
 
 json server_task_result_cmpl_final::to_json_oaicompat() {
@@ -432,7 +435,7 @@ json server_task_result_cmpl_final::to_json_oaicompat() {
     if (verbose) {
         res["__verbose"] = to_json_non_oaicompat();
     }
-    if (timings.prompt_n >= 0) {
+    if (generation_params.timings_per_token && timings.prompt_n >= 0) {
         res.push_back({"timings", timings.to_json()});
     }
 
@@ -452,35 +455,29 @@ json server_task_result_cmpl_final::to_json_oaicompat_chat() {
         finish_reason = msg.tool_calls.empty() ? "stop" : "tool_calls";
     }
 
-    json choice {
-        {"finish_reason", finish_reason},
-        {"index", index},
-        {"message", msg.to_json_oaicompat()},
-    };
-
+    json logprobs_json = nullptr;
     if (!stream && probs_output.size() > 0) {
-        choice["logprobs"] = json{
+        logprobs_json = json{
             {"content", completion_token_output::probs_vector_to_json(probs_output, post_sampling_probs)},
         };
     }
 
-    std::time_t t = std::time(0);
-
-    json res = json {
-        {"choices",            json::array({choice})},
-        {"created",            t},
-        {"model",              oaicompat_model},
-        {"system_fingerprint", std::string(llama_build_info())},
-        {"object",             "chat.completion"},
-        {"usage",              usage_json_oaicompat()},
-        {"id", oaicompat_cmpl_id}
-    };
+    common_oaicompat_chat_completion_params params;
+    params.id                 = oaicompat_cmpl_id;
+    params.model              = oaicompat_model;
+    params.system_fingerprint = std::string(llama_build_info());
+    params.finish_reason      = finish_reason;
+    params.created            = std::time(0);
+    params.index              = index;
+    params.logprobs           = logprobs_json;
+    params.usage              = { n_prompt_tokens, n_decoded, n_prompt_tokens_cache };
+    json res = common_oaicompat_build_chat_completion(params, msg);
 
     // extra fields for debugging purposes
     if (verbose) {
         res["__verbose"] = to_json_non_oaicompat();
     }
-    if (timings.prompt_n >= 0) {
+    if (generation_params.timings_per_token && timings.prompt_n >= 0) {
         res.push_back({"timings", timings.to_json()});
     }
 
@@ -488,60 +485,40 @@ json server_task_result_cmpl_final::to_json_oaicompat_chat() {
 }
 
 json server_task_result_cmpl_final::to_json_oaicompat_chat_stream() {
-    std::time_t t = std::time(0);
     std::string finish_reason = "length";
     if (stop == STOP_TYPE_WORD || stop == STOP_TYPE_EOS) {
         finish_reason = oaicompat_msg.tool_calls.empty() ? "stop" : "tool_calls";
     }
 
+    common_oaicompat_chat_stream_state state;
+    state.id                 = oaicompat_cmpl_id;
+    state.model              = oaicompat_model;
+    state.system_fingerprint = std::string(llama_build_info());
+    state.created            = std::time(0);
+    state.index              = index;
+
     json deltas = json::array();
     for (const auto & diff : oaicompat_msg_diffs) {
-        deltas.push_back({
-            {"choices", json::array({
-                json {
-                    {"finish_reason", nullptr},
-                    {"index", index},
-                    {"delta", server_chat_msg_diff_to_json_oaicompat(diff)},
-                },
-            })},
-            {"created", t},
-            {"id", oaicompat_cmpl_id},
-            {"model", oaicompat_model},
-            {"system_fingerprint", std::string(llama_build_info())},
-            {"object", "chat.completion.chunk"},
-        });
+        deltas.push_back(common_oaicompat_build_chat_stream_chunk(
+                    state,
+                    common_chat_msg_diff_to_json_oaicompat(diff),
+                    nullptr));
     }
 
-    deltas.push_back({
-        {"choices", json::array({
-            json {
-                {"finish_reason", finish_reason},
-                {"index", index},
-                {"delta", json::object()},
-            },
-        })},
-        {"created",            t},
-        {"id",                 oaicompat_cmpl_id},
-        {"model",              oaicompat_model},
-        {"system_fingerprint", std::string(llama_build_info())},
-        {"object",             "chat.completion.chunk"},
-    });
+    deltas.push_back(common_oaicompat_build_chat_stream_chunk(
+                state,
+                json::object(),
+                finish_reason));
 
     if (include_usage) {
         // OpenAI API spec for chat.completion.chunks specifies an empty `choices` array for the last chunk when including usage
         // https://platform.openai.com/docs/api-reference/chat_streaming/streaming#chat_streaming/streaming-choices
-        deltas.push_back({
-            {"choices", json::array()},
-            {"created",            t},
-            {"id",                 oaicompat_cmpl_id},
-            {"model",              oaicompat_model},
-            {"system_fingerprint", std::string(llama_build_info())},
-            {"object",             "chat.completion.chunk"},
-            {"usage",              usage_json_oaicompat()},
-        });
+        deltas.push_back(common_oaicompat_build_chat_stream_usage_chunk(
+                    state,
+                    usage_json_oaicompat()));
     }
 
-    if (timings.prompt_n >= 0) {
+    if (generation_params.timings_per_token && timings.prompt_n >= 0) {
         deltas.back().push_back({"timings", timings.to_json()});
     }
 
@@ -562,183 +539,36 @@ json server_task_result_cmpl_final::to_json_oaicompat_resp() {
         msg.content = content;
     }
 
-    std::vector<json> output;
-
-    if (msg.reasoning_content != "") {
-        output.push_back(json {
-            {"id",      "rs_" + random_string()},
-            {"summary", json::array()},
-            {"type",    "reasoning"},
-            {"content", json::array({ json {
-                {"text", msg.reasoning_content},
-                {"type", "reasoning_text"},
-            }})},
-            {"encrypted_content", ""},
-            {"status",            "completed"},
-        });
-    }
-
-    if (msg.content != "") {
-        output.push_back(json {
-            {"content", json::array({ json {
-                {"type",        "output_text"},
-                {"annotations", json::array()},
-                {"logprobs",    json::array()},
-                {"text",        msg.content},
-            }})},
-            {"id",     "msg_" + random_string()},
-            {"role",   msg.role},
-            {"status", "completed"},
-            {"type",   "message"},
-        });
-    }
-
-    for (const common_chat_tool_call & tool_call : oaicompat_msg.tool_calls) {
-        output.push_back(json {
-            {"id",        "fc_" + tool_call.id},
-            {"type",      "function_call"},
-            {"status",    "completed"},
-            {"arguments", tool_call.arguments},
-            {"call_id",   "call_" + tool_call.id},
-            {"name",      tool_call.name},
-        });
-    }
-
-    std::time_t t = std::time(0);
-    json res = {
-        {"completed_at", t},
-        {"created_at",   t},
-        {"id",           oai_resp_id},
-        {"model",        oaicompat_model},
-        {"object",       "response"},
-        {"output",       output},
-        {"status",       "completed"},
-        {"usage",        json {
-            {"input_tokens",  n_prompt_tokens},
-            {"output_tokens", n_decoded},
-            {"total_tokens",  n_decoded + n_prompt_tokens},
-            {"input_tokens_details", json { {"cached_tokens", n_prompt_tokens_cache} }},
-        }},
-    };
-
-    return res;
+    common_oaicompat_responses_params params;
+    params.id         = oai_resp_id;
+    params.model      = oaicompat_model;
+    params.created    = std::time(0);
+    params.usage      = { n_prompt_tokens, n_decoded, n_prompt_tokens_cache };
+    params.limit_stop = stop == STOP_TYPE_LIMIT;
+    return common_oaicompat_build_responses_response(params, msg, random_string);
 }
 
 json server_task_result_cmpl_final::to_json_oaicompat_resp_stream() {
-    std::vector<json> server_sent_events;
-    std::vector<json> output;
+    common_oaicompat_response_stream_state state;
+    state.model               = oaicompat_model;
+    state.response_id         = oai_resp_id;
+    state.reasoning_id        = oai_resp_reasoning_id;
+    state.message_id          = oai_resp_message_id;
+    state.created             = std::time(0);
+    state.text_started        = oai_resp_text_block_started;
+    state.tool_calls_enabled  = true;
+    state.limit_stop          = stop == STOP_TYPE_LIMIT;
 
-    if (oaicompat_msg.reasoning_content != "") {
-        const json output_item = json {
-            {"id",      oai_resp_reasoning_id},
-            {"summary", json::array()},
-            {"type",    "reasoning"},
-            {"content", json::array({ json {
-                {"text", oaicompat_msg.reasoning_content},
-                {"type", "reasoning_text"},
-            }})},
-            {"encrypted_content", ""},
-        };
-
-        server_sent_events.push_back(json {
-            {"event", "response.output_item.done"},
-            {"data", json {
-                {"type", "response.output_item.done"},
-                {"item", output_item}
-            }}
-        });
-        output.push_back(output_item);
-    }
-
-    if (oaicompat_msg.content != "") {
-        server_sent_events.push_back(json {
-            {"event", "response.output_text.done"},
-            {"data", json {
-                {"type",    "response.output_text.done"},
-                {"item_id", oai_resp_message_id},
-                {"text",    oaicompat_msg.content}
-            }}
-        });
-
-        const json content_part = {
-            {"type",        "output_text"},
-            {"annotations", json::array()},
-            {"logprobs",    json::array()},
-            {"text",        oaicompat_msg.content}
-        };
-
-        server_sent_events.push_back(json {
-            {"event", "response.content_part.done"},
-            {"data", json {
-                {"type",    "response.content_part.done"},
-                {"item_id", oai_resp_message_id},
-                {"part",    content_part}
-            }}
-        });
-        const json output_item = {
-            {"type",    "message"},
-            {"status",  "completed"},
-            {"id",      oai_resp_message_id},
-            {"content", json::array({content_part})},
-            {"role",    "assistant"}
-        };
-
-        server_sent_events.push_back(json {
-            {"event", "response.output_item.done"},
-            {"data", json {
-                {"type", "response.output_item.done"},
-                {"item", output_item}
-            }}
-        });
-        output.push_back(output_item);
-    }
-
-    for (const common_chat_tool_call & tool_call : oaicompat_msg.tool_calls) {
-        const json output_item = {
-            {"id",        "fc_" + tool_call.id},
-            {"type",      "function_call"},
-            {"status",    "completed"},
-            {"arguments", tool_call.arguments},
-            {"call_id",   "call_" + tool_call.id},
-            {"name",      tool_call.name}
-        };
-        server_sent_events.push_back(json {
-            {"event", "response.output_item.done"},
-            {"data", json {
-                {"type", "response.output_item.done"},
-                {"item", output_item}
-            }}
-        });
-        output.push_back(output_item);
-    }
-
-    std::time_t t = std::time(0);
-    server_sent_events.push_back(json {
-        {"event", "response.completed"},
-        {"data", json {
-            {"type", "response.completed"},
-            {"response", json {
-                {"id",         oai_resp_id},
-                {"object",     "response"},
-                {"created_at", t},
-                {"status",     "completed"},
-                {"model",      oaicompat_model},
-                {"output",     output},
-                {"usage",      json {
-                    {"input_tokens",  n_prompt_tokens},
-                    {"output_tokens", n_decoded},
-                    {"total_tokens",  n_decoded + n_prompt_tokens},
-                    {"input_tokens_details", json { {"cached_tokens", n_prompt_tokens_cache} }},
-                }}
-            }},
-        }}
-    });
+    auto events = common_oaicompat_build_response_final_events(
+            state,
+            oaicompat_msg,
+            { n_prompt_tokens, n_decoded, n_prompt_tokens_cache });
 
     if (timings.prompt_n >= 0) {
-        server_sent_events.back().at("data").push_back({"timings", timings.to_json()});
+        events.back().at("data").push_back({"timings", timings.to_json()});
     }
 
-    return server_sent_events;
+    return events;
 }
 
 json server_task_result_cmpl_final::to_json_oaicompat_asr() {
@@ -1019,6 +849,11 @@ void server_task_result_cmpl_partial::update(task_result_state & state) {
         return; // begin marker only flushes headers, skip parsing
     }
     state.update_chat_msg(content, true, oaicompat_msg_diffs);
+    // Key the text-delta deferral on tools being present in the REQUEST.
+    // chat_parser_params.parse_tool_calls defaults to true (the parser should
+    // always recognize tool syntax), so gating on it suppressed visible text
+    // deltas for every tool-less /v1/responses stream.
+    oai_resp_tool_calls_enabled = res_type == TASK_RESPONSE_TYPE_OAI_RESP && state.tools_in_request;
 
     // Copy current state for use in to_json_*() (reflects state BEFORE this chunk)
     thinking_block_started = state.thinking_block_started;
@@ -1042,7 +877,7 @@ void server_task_result_cmpl_partial::update(task_result_state & state) {
         if (!diff.reasoning_content_delta.empty() && !state.thinking_block_started) {
             state.thinking_block_started = true;
         }
-        if (!diff.content_delta.empty() && !state.text_block_started) {
+        if (!diff.content_delta.empty() && !state.text_block_started && !oai_resp_tool_calls_enabled) {
             state.text_block_started = true;
         }
         if (!diff.tool_call_delta.name.empty()) {
@@ -1126,7 +961,7 @@ json server_task_result_cmpl_partial::to_json_oaicompat() {
     if (verbose) {
         res["__verbose"] = to_json_non_oaicompat();
     }
-    if (timings.prompt_n >= 0) {
+    if (timings_per_token && timings.prompt_n >= 0) {
         res.push_back({"timings", timings.to_json()});
     }
     if (is_progress) {
@@ -1138,25 +973,18 @@ json server_task_result_cmpl_partial::to_json_oaicompat() {
 
 json server_task_result_cmpl_partial::to_json_oaicompat_chat() {
     bool first = n_decoded == 1;
-    std::time_t t = std::time(0);
     json choices;
+
+    common_oaicompat_chat_stream_state state;
+    state.id                 = oaicompat_cmpl_id;
+    state.model              = oaicompat_model;
+    state.system_fingerprint = std::string(llama_build_info());
+    state.created            = std::time(0);
+    state.index              = index;
 
     std::vector<json> deltas;
     auto add_delta = [&](const json & delta) {
-        deltas.push_back({
-            {"choices", json::array({
-                json {
-                    {"finish_reason", nullptr},
-                    {"index", index},
-                    {"delta", delta},
-                },
-            })},
-            {"created", t},
-            {"id", oaicompat_cmpl_id},
-            {"model", oaicompat_model},
-            {"system_fingerprint", std::string(llama_build_info())},
-            {"object", "chat.completion.chunk"},
-        });
+        deltas.push_back(common_oaicompat_build_chat_stream_chunk(state, delta, nullptr));
     };
     // We have to send an initial update to conform to openai behavior
     if (first || is_progress) {
@@ -1167,7 +995,7 @@ json server_task_result_cmpl_partial::to_json_oaicompat_chat() {
     }
 
     for (const auto & diff : oaicompat_msg_diffs) {
-        add_delta(server_chat_msg_diff_to_json_oaicompat(diff));
+        add_delta(common_chat_msg_diff_to_json_oaicompat(diff));
     }
 
     if (!deltas.empty()) {
@@ -1180,7 +1008,7 @@ json server_task_result_cmpl_partial::to_json_oaicompat_chat() {
             };
         }
 
-        if (timings.prompt_n >= 0) {
+        if (timings_per_token && timings.prompt_n >= 0) {
             last_json.push_back({"timings", timings.to_json()});
         }
         if (is_progress) {
@@ -1192,141 +1020,27 @@ json server_task_result_cmpl_partial::to_json_oaicompat_chat() {
 }
 
 json server_task_result_cmpl_partial::to_json_oaicompat_resp() {
-    std::vector<json> events;
+    common_oaicompat_response_stream_state state;
+    state.response_id         = oai_resp_id;
+    state.reasoning_id        = oai_resp_reasoning_id;
+    state.message_id          = oai_resp_message_id;
+    state.current_function_id = oai_resp_fc_id;
+    state.reasoning_started   = thinking_block_started;
+    state.text_started        = text_block_started;
+    state.tool_calls_enabled  = oai_resp_tool_calls_enabled;
+    state.oai_resp_created    = oai_resp_created;
+    state.is_progress         = is_progress;
 
-    if (!oai_resp_created) {
-        events.push_back(json {
-            {"event", "response.created"},
-            {"data", json {
-                {"type", "response.created"},
-                {"response", json {
-                    {"id",     oai_resp_id},
-                    {"object", "response"},
-                    {"status", "in_progress"},
-                }},
-            }},
-        });
-        events.push_back(json {
-            {"event", "response.in_progress"},
-            {"data", json {
-                {"type", "response.in_progress"},
-                {"response", json {
-                    {"id",     oai_resp_id},
-                    {"object", "response"},
-                    {"status", "in_progress"},
-                }},
-            }},
-        });
-    } else if (is_progress) {
-        events.push_back(json {
-            {"event", "response.in_progress"},
-            {"data", json {
-                {"type", "response.in_progress"},
-                {"response", json {
-                    {"id",     oai_resp_id},
-                    {"object", "response"},
-                    {"status", "in_progress"},
-                }},
-            }},
-        });
-    }
+    auto events = common_oaicompat_build_response_partial_events(
+            state,
+            n_decoded,
+            oaicompat_msg_diffs);
 
-    for (const common_chat_msg_diff & diff : oaicompat_msg_diffs) {
-        if (!diff.reasoning_content_delta.empty()) {
-            if (!thinking_block_started) {
-                events.push_back(json {
-                    {"event", "response.output_item.added"},
-                    {"data", json {
-                        {"type", "response.output_item.added"},
-                        {"item", json {
-                            {"id",                oai_resp_reasoning_id},
-                            {"summary",           json::array()},
-                            {"type",              "reasoning"},
-                            {"content",           json::array()},
-                            {"encrypted_content", ""},
-                            {"status",            "in_progress"},
-                        }},
-                    }},
-                });
-                thinking_block_started = true;
-            }
-            events.push_back(json {
-                {"event", "response.reasoning_text.delta"},
-                {"data", json {
-                    {"type",    "response.reasoning_text.delta"},
-                    {"delta",   diff.reasoning_content_delta},
-                    {"item_id", oai_resp_reasoning_id},
-                }},
-            });
-        }
-
-        if (!diff.content_delta.empty()) {
-            if (!text_block_started) {
-                events.push_back(json {
-                    {"event", "response.output_item.added"},
-                    {"data", json {
-                        {"type", "response.output_item.added"},
-                        {"item", json {
-                            {"content", json::array()},
-                            {"id",      oai_resp_message_id},
-                            {"role",    "assistant"},
-                            {"status",  "in_progress"},
-                            {"type",    "message"},
-                        }},
-                    }},
-                });
-                events.push_back(json {
-                    {"event", "response.content_part.added"},
-                    {"data", json {
-                        {"type",    "response.content_part.added"},
-                        {"item_id", oai_resp_message_id},
-                        {"part", json {
-                            {"type", "output_text"},
-                            {"text", ""},
-                        }},
-                    }},
-                });
-                text_block_started = true;
-            }
-            events.push_back(json {
-                {"event", "response.output_text.delta"},
-                {"data", json {
-                    {"type",    "response.output_text.delta"},
-                    {"item_id", oai_resp_message_id},
-                    {"delta",   diff.content_delta},
-                }},
-            });
-        }
-
-        if (!diff.tool_call_delta.name.empty()) {
-            events.push_back(json {
-                {"event", "response.output_item.added"},
-                {"data", json {
-                    {"type",  "response.output_item.added"},
-                    {"item", json {
-                        {"id",        "fc_" + diff.tool_call_delta.id},
-                        {"arguments", ""},
-                        {"call_id",   "call_" + diff.tool_call_delta.id},
-                        {"name",      diff.tool_call_delta.name},
-                        {"type",      "function_call"},
-                        {"status",    "in_progress"},
-                    }},
-                }},
-            });
-            oai_resp_fc_id = diff.tool_call_delta.id;
-        }
-
-        if (!diff.tool_call_delta.arguments.empty()) {
-            events.push_back(json {
-                {"event", "response.function_call_arguments.delta"},
-                {"data", json {
-                    {"type",    "response.function_call_arguments.delta"},
-                    {"delta",   diff.tool_call_delta.arguments},
-                    {"item_id", "fc_" + oai_resp_fc_id},
-                }},
-            });
-        }
-    }
+    // persist flags the helper flipped back to member fields
+    oai_resp_created     = state.oai_resp_created;
+    thinking_block_started = state.reasoning_started;
+    text_block_started     = state.text_started;
+    oai_resp_fc_id         = state.current_function_id;
 
     if (!events.empty()) {
         json & data = events.back().at("data");
@@ -1337,6 +1051,7 @@ json server_task_result_cmpl_partial::to_json_oaicompat_resp() {
             data.push_back({"prompt_progress", progress.to_json()});
         }
     }
+
 
     return events;
 }
@@ -1636,27 +1351,152 @@ json server_task_result_apply_lora::to_json() {
 //
 // server_prompt_cache
 //
-size_t server_prompt_cache::size() const {
-    size_t res = 0;
 
-    for (const auto & state : states) {
-        res += state.size();
+namespace {
+
+// The cache budget includes payload capacity plus a conservative allowance for
+// allocator bookkeeping and allocation/page rounding on supported platforms.
+// Media chunks are rejected below because mtmd does not expose their retained
+// clone size, so they cannot be placed under the same hard byte bound.
+constexpr size_t server_prompt_cache_allocation_slack = 64 * 1024;
+
+bool server_prompt_cache_checked_add(size_t & total, size_t value) {
+    if (value > std::numeric_limits<size_t>::max() - total) {
+        return false;
+    }
+    total += value;
+    return true;
+}
+
+bool server_prompt_cache_checked_mul(size_t lhs, size_t rhs, size_t & result) {
+    if (lhs != 0 && rhs > std::numeric_limits<size_t>::max() / lhs) {
+        return false;
+    }
+    result = lhs * rhs;
+    return true;
+}
+
+bool server_prompt_cache_account_allocation(size_t & total, size_t payload_bytes) {
+    return server_prompt_cache_checked_add(total, payload_bytes) &&
+           server_prompt_cache_checked_add(total, server_prompt_cache_allocation_slack);
+}
+
+bool server_prompt_cache_account_vector(size_t & total, size_t capacity, size_t element_size) {
+    if (capacity == 0) {
+        return true;
     }
 
-    return res;
+    size_t payload_bytes = 0;
+    return server_prompt_cache_checked_mul(capacity, element_size, payload_bytes) &&
+           server_prompt_cache_account_allocation(total, payload_bytes);
+}
+
+bool server_prompt_cache_account_state(
+        const server_prompt & prompt,
+        size_t state_capacity_tgt,
+        size_t state_capacity_dft,
+        size_t & result) {
+    size_t total = 0;
+
+    constexpr size_t list_links_size = 2 * sizeof(void *);
+    if (!server_prompt_cache_account_allocation(
+                total, sizeof(server_prompt_cache_state) + list_links_size) ||
+            !server_prompt_cache_account_vector(total, state_capacity_tgt, sizeof(uint8_t)) ||
+            !server_prompt_cache_account_vector(total, state_capacity_dft, sizeof(uint8_t)) ||
+            !server_prompt_cache_account_vector(
+                total, prompt.tokens.capacity(), sizeof(llama_token))) {
+        return false;
+    }
+
+    for (const auto & checkpoint : prompt.checkpoints) {
+        if (!server_prompt_cache_account_allocation(
+                    total, sizeof(common_prompt_checkpoint) + list_links_size) ||
+                !server_prompt_cache_account_vector(
+                    total, checkpoint.data_tgt.capacity(), sizeof(uint8_t)) ||
+                !server_prompt_cache_account_vector(
+                    total, checkpoint.data_dft.capacity(), sizeof(uint8_t)) ||
+                !server_prompt_cache_account_vector(
+                    total, checkpoint.data_spec.capacity(), sizeof(uint8_t))) {
+            return false;
+        }
+    }
+
+    result = total;
+    return true;
+}
+
+} // namespace
+
+server_prompt_cache::server_prompt_cache(size_t limit_size_bytes, size_t limit_tokens) :
+        limit_size(limit_size_bytes),
+        limit_tokens(limit_tokens) {
+}
+
+void server_prompt_cache::publish_size(size_t bytes) {
+    reported_size.store(bytes, std::memory_order_release);
+}
+
+server_prompt_cache::state_iterator server_prompt_cache::erase_state(
+        state_iterator it,
+        bool count_eviction) {
+    const size_t state_size = it->accounted_size;
+    if (state_size > current_size) {
+        current_size = 0;
+        overflow_rejections.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        current_size -= state_size;
+    }
+
+    auto next = states.erase(it);
+    reported_entries.store(states.size(), std::memory_order_release);
+    publish_size(current_size);
+    if (count_eviction) {
+        evictions.fetch_add(1, std::memory_order_relaxed);
+    }
+    return next;
+}
+
+size_t server_prompt_cache::size() const {
+    return reported_size.load(std::memory_order_acquire);
 }
 
 size_t server_prompt_cache::n_tokens() const {
     size_t res = 0;
 
     for (const auto & state : states) {
-        res += state.prompt.n_tokens();
+        const size_t state_tokens = state.prompt.tokens.size();
+        if (state_tokens > std::numeric_limits<size_t>::max() - res) {
+            return std::numeric_limits<size_t>::max();
+        }
+        res += state_tokens;
     }
 
     return res;
 }
 
-server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & prompt, size_t state_size_tgt, size_t state_size_dft) {
+server_prompt_cache_stats server_prompt_cache::get_stats() const {
+    return {
+        static_cast<uint64_t>(reported_size.load(std::memory_order_acquire)),
+        static_cast<uint64_t>(limit_size.load(std::memory_order_acquire)),
+        reported_entries.load(std::memory_order_acquire),
+        evictions.load(std::memory_order_relaxed),
+        oversized_rejections.load(std::memory_order_relaxed),
+        overflow_rejections.load(std::memory_order_relaxed),
+        allocation_failures.load(std::memory_order_relaxed),
+    };
+}
+
+server_prompt_cache_state * server_prompt_cache::alloc(
+        const server_prompt & prompt,
+        size_t state_size_tgt,
+        size_t state_size_dft,
+        const server_prompt_cache_alloc_io * io) {
+    if (prompt.tokens.has_media()) {
+        oversized_rejections.fetch_add(1, std::memory_order_relaxed);
+        SRV_WRN("%s", " - media prompt state cannot be byte-bounded, skipping\n");
+        return nullptr;
+    }
+
     // first check if the current state is contained fully in the cache
     for (auto it = states.begin(); it != states.end(); ++it) {
         const int cur_lcp_len = it->prompt.tokens.get_common_prefix(prompt.tokens);
@@ -1667,18 +1507,20 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         }
     }
 
-    // calculate checkpoints size to see if it will fit with the prompt
-    size_t checkpoints_size = 0;
-    for (const auto & ckpt : prompt.checkpoints) {
-        checkpoints_size += ckpt.size();
+    size_t state_size_new = 0;
+    if (!server_prompt_cache_account_state(
+                prompt, state_size_tgt, state_size_dft, state_size_new)) {
+        overflow_rejections.fetch_add(1, std::memory_order_relaxed);
+        SRV_WRN("%s", " - prompt cache accounting overflowed, skipping\n");
+        return nullptr;
     }
 
-    const size_t state_size_new = state_size_tgt + state_size_dft + checkpoints_size;
-
     // skip over-limit entries to avoid disturbing the cache
-    if (limit_size > 0 && state_size_new > limit_size) {
+    const size_t limit = limit_size.load(std::memory_order_acquire);
+    if (limit > 0 && state_size_new > limit) {
+        oversized_rejections.fetch_add(1, std::memory_order_relaxed);
         SRV_WRN(" - prompt state size %.3f MiB exceeds cache size limit %.3f MiB, skipping\n",
-                state_size_new / (1024.0 * 1024.0), limit_size / (1024.0 * 1024.0));
+                state_size_new / (1024.0 * 1024.0), limit / (1024.0 * 1024.0));
         return nullptr;
     }
 
@@ -1689,56 +1531,84 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         if (len == (int) it->prompt.tokens.size()) {
             SRV_TRC(" - removing obsolete cached prompt with length %d\n", len);
 
-            it = states.erase(it);
+            it = erase_state(it, true);
         } else {
             ++it;
         }
     }
 
-    if (limit_size > 0) {
+    if (limit > 0) {
         // make room before allocating the new vectors to avoid breaching the limit
-        while (!states.empty() && size() + state_size_new > limit_size) {
+        while (!states.empty() && current_size > limit - state_size_new) {
             SRV_WRN(" - making room for prompt cache entry, removing oldest entry (size = %.3f MiB)\n",
                     states.front().size() / (1024.0 * 1024.0));
 
-            states.pop_front();
+            erase_state(states.begin(), true);
         }
     }
 
-    std::vector<uint8_t> state_data_tgt;
-    std::vector<uint8_t> state_data_dft;
+    if (state_size_new > std::numeric_limits<size_t>::max() - current_size) {
+        overflow_rejections.fetch_add(1, std::memory_order_relaxed);
+        SRV_WRN("%s", " - prompt cache size overflowed, skipping\n");
+        return nullptr;
+    }
+    const size_t reserved_size = current_size + state_size_new;
+    publish_size(reserved_size);
 
-    // check if we can allocate enough memory for the new state
     try {
-        state_data_tgt.resize(state_size_tgt);
-        state_data_dft.resize(state_size_dft);
-    } catch (const std::bad_alloc & e) {
+        if (io && io->on_reserved) {
+            io->on_reserved(io->user_data, reserved_size, limit);
+        }
+
+        server_prompt_cache_state state;
+        state.data.main.resize(state_size_tgt);
+        state.data.drft.resize(state_size_dft);
+        state.prompt.tokens = prompt.tokens.clone();
+        state.prompt.checkpoints = prompt.checkpoints;
+
+        size_t retained_size = 0;
+        if (!server_prompt_cache_account_state(
+                    state.prompt,
+                    state.data.main.capacity(),
+                    state.data.drft.capacity(),
+                    retained_size)) {
+            throw std::length_error("retained prompt cache accounting overflowed");
+        }
+        if (retained_size > state_size_new) {
+            throw std::length_error("retained prompt cache allocation exceeded its reservation");
+        }
+
+        state.accounted_size = retained_size;
+        states.push_back(std::move(state));
+    } catch (const std::exception & e) {
+        allocation_failures.fetch_add(1, std::memory_order_relaxed);
+        publish_size(current_size);
         SRV_ERR("failed to allocate memory for prompt cache state: %s\n", e.what());
 
-        limit_size = std::max<size_t>(1, 0.4*size());
+        const size_t reduced_limit = std::max<size_t>(1, current_size / 2);
+        limit_size.store(reduced_limit, std::memory_order_release);
 
-        SRV_WRN(" - cache size limit reduced to %.3f MiB\n", limit_size / (1024.0 * 1024.0));
+        SRV_WRN(" - cache size limit reduced to %.3f MiB\n", reduced_limit / (1024.0 * 1024.0));
 
         update();
 
         return nullptr;
     }
 
-    states.push_back({
-        /*.prompt =*/ {
-            /*.tokens      =*/ prompt.tokens.clone(),
-            /*.checkpoints =*/ prompt.checkpoints,
-        },
-        /*.data   =*/ {
-            /*.main =*/ std::move(state_data_tgt),
-            /*.drft =*/ std::move(state_data_dft),
-        },
-    });
+    current_size += states.back().accounted_size;
+    reported_entries.store(states.size(), std::memory_order_release);
+    publish_size(current_size);
 
     return &states.back();
 }
 
-bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot) {
+bool server_prompt_cache::load(
+        server_prompt & prompt,
+        const server_tokens & tokens_new,
+        llama_context * ctx_tgt,
+        llama_context * ctx_dft,
+        int32_t id_slot,
+        const server_prompt_cache_io * io) {
     const int lcp_best = prompt.tokens.get_common_prefix(tokens_new);
 
     float f_keep_best = prompt.tokens.size() > 0 ? float(lcp_best) / prompt.tokens.size() : -1.0f; // empty slot: any cache entry wins
@@ -1773,54 +1643,62 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
     if (it_best != states.end()) {
         SRV_TRC(" - found better prompt with f_keep = %.3f, f_sim = %.3f\n", f_keep_best, f_sim_best);
 
-        {
-            auto & data = it_best->data.main;
-
-            const size_t size = data.size();
-            const size_t n = llama_state_seq_set_data_ext(ctx_tgt, data.data(), size, id_slot, 0);
-            if (n != size) {
-                SRV_ERR("failed to restore state with size %zu\n", size);
-
-                return false;
+        auto set_data = [&](llama_context * ctx, const std::vector<uint8_t> & data) {
+            if (io && io->set_data) {
+                return io->set_data(io->user_data, ctx, data.data(), data.size(), id_slot, 0);
             }
+            return llama_state_seq_set_data_ext(ctx, data.data(), data.size(), id_slot, 0);
+        };
 
-            data.clear();
-            data.shrink_to_fit();
+        auto clear_seq = [&](llama_context * ctx) {
+            if (ctx == nullptr) {
+                return;
+            }
+            if (io && io->clear_seq) {
+                io->clear_seq(io->user_data, ctx, id_slot);
+            } else {
+                common_context_seq_rm(ctx, id_slot, -1, -1);
+            }
+        };
+
+        auto discard_failed_state = [&]() {
+            clear_seq(ctx_tgt);
+            clear_seq(ctx_dft);
+            erase_state(it_best, true);
+        };
+
+        const auto & data_tgt = it_best->data.main;
+        if (data_tgt.empty() || set_data(ctx_tgt, data_tgt) != data_tgt.size()) {
+            SRV_ERR("failed to restore target state with size %zu\n", data_tgt.size());
+            discard_failed_state();
+            return false;
         }
 
-        {
-            auto & data = it_best->data.drft;
-
-            if (!data.empty()) {
-                GGML_ASSERT(ctx_dft);
-
-                const size_t size = data.size();
-                const size_t n = llama_state_seq_set_data_ext(ctx_dft, data.data(), size, id_slot, 0);
-                if (n != size) {
-                    SRV_WRN("failed to restore state with size %zu\n", size);
-
-                    return false;
-                }
-
-                data.clear();
-                data.shrink_to_fit();
+        const auto & data_dft = it_best->data.drft;
+        if (!data_dft.empty()) {
+            GGML_ASSERT(ctx_dft);
+            if (set_data(ctx_dft, data_dft) != data_dft.size()) {
+                SRV_WRN("failed to restore draft state with size %zu\n", data_dft.size());
+                discard_failed_state();
+                return false;
             }
         }
 
         prompt = std::move(it_best->prompt);
 
-        states.erase(it_best);
+        erase_state(it_best, false);
     }
 
     return true;
 }
 
 void server_prompt_cache::update() {
-    if (limit_size > 0) {
-        while (!states.empty() && size() > limit_size) {
+    const size_t limit = limit_size.load(std::memory_order_acquire);
+    if (limit > 0) {
+        while (!states.empty() && current_size > limit) {
             SRV_WRN(" - cache size limit reached, removing oldest entry (size = %.3f MiB)\n", states.front().size() / (1024.0 * 1024.0));
 
-            states.pop_front();
+            erase_state(states.begin(), true);
         }
     }
 
@@ -1828,19 +1706,19 @@ void server_prompt_cache::update() {
     const float size_per_token = std::max<float>(1.0f, float(size()) / (std::max<size_t>(1, n_tokens())));
 
     // dynamically increase the token limit if it can fit in the memory limit
-    const size_t limit_tokens_cur = limit_size > 0 ? std::max<size_t>(limit_tokens, limit_size/size_per_token) : limit_tokens;
+    const size_t limit_tokens_cur = limit > 0 ? std::max<size_t>(limit_tokens, limit/size_per_token) : limit_tokens;
 
     if (limit_tokens > 0) {
         while (!states.empty() && n_tokens() > limit_tokens_cur) {
             SRV_WRN(" - cache token limit (%zu, est: %zu) reached, removing oldest entry (size = %.3f MiB)\n",
                     limit_tokens, limit_tokens_cur, states.front().size() / (1024.0 * 1024.0));
 
-            states.pop_front();
+            erase_state(states.begin(), true);
         }
     }
 
     SRV_TRC(" - cache state: %zu prompts, %.3f MiB (limits: %.3f MiB, %zu tokens, %zu est)\n",
-            states.size(), size() / (1024.0 * 1024.0), limit_size / (1024.0 * 1024.0), limit_tokens, limit_tokens_cur);
+            states.size(), size() / (1024.0 * 1024.0), limit / (1024.0 * 1024.0), limit_tokens, limit_tokens_cur);
 
     for (const auto & state : states) {
         SRV_TRC("   - prompt %p: %7d tokens, checkpoints: %2zu, %9.3f MiB\n",

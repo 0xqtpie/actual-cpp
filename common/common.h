@@ -325,6 +325,8 @@ struct common_params_speculative_draft {
     int32_t n_max = 3; // maximum number of tokens to draft during speculative decoding
     int32_t n_min = 0; // minimum number of draft tokens to use for speculative decoding
 
+    bool n_max_user_set = false;
+
     float p_split = 0.1f; // speculative decoding split probability
     float p_min   = 0.0f; // minimum speculative decoding probability (greedy)
 
@@ -368,6 +370,8 @@ struct common_params_speculative_ngram_cache {
 
 struct common_params_speculative {
     std::vector<enum common_speculative_type> types = { COMMON_SPECULATIVE_TYPE_NONE };
+
+    bool types_user_set = false;
 
     // used by Simple, MTP, Eagle3, etc. - all methods that require some kind of draft model
     common_params_speculative_draft draft;
@@ -445,6 +449,14 @@ struct lr_opt {
 
 struct ggml_opt_optimizer_params common_opt_lr_pars(void * userdata);
 
+#ifndef RPC_TOPOLOGY_MODE_DEFINED
+#define RPC_TOPOLOGY_MODE_DEFINED
+enum rpc_topology_mode {
+    RPC_TOPOLOGY_HUB  = 0,  // Default hub-and-spoke (current behavior)
+    RPC_TOPOLOGY_RING = 1,  // Pipeline ring topology
+};
+#endif
+
 struct common_params {
     int32_t n_predict             =    -1; // max. number of new tokens to predict, -1 == no limit
     int32_t n_ctx                 =     0; // context size, 0 == context the model was trained with
@@ -473,11 +485,14 @@ struct common_params {
     int32_t main_gpu           = 0;     // the GPU that is used for scratch and small tensors
     float   tensor_split[128]  = {0};   // how split tensors should be distributed across GPUs
     bool    fit_params         = true;  // whether to fit unset model/context parameters to free device memory
+    bool    fit_params_strict  = false; // refuse to load when parameter fitting cannot find a safe configuration
     bool    fit_params_print   = false; // print the estimated required memory to run the model
     int32_t fit_params_min_ctx = 4096;  // minimum context size to set when trying to reduce memory use
+    ggml_backend_dev_t fit_params_shared_host_device = nullptr; // device backed by the same physical memory as host buffers
 
     // margin per device in bytes for fitting parameters to free memory:
     std::vector<size_t> fit_params_target = std::vector<size_t>(llama_max_devices(), 1024 * 1024*1024);
+    size_t fit_params_host_target = 1024 * 1024*1024; // margin to leave in an independent host-memory domain
 
     enum llama_split_mode split_mode = LLAMA_SPLIT_MODE_LAYER; // how to split the model across GPUs
     enum llama_load_mode  load_mode  = LLAMA_LOAD_MODE_MMAP; // how to load the model
@@ -501,6 +516,11 @@ struct common_params {
     struct common_params_diffusion   diffusion;
 
     struct common_params_model model;
+
+    enum rpc_topology_mode rpc_topology = RPC_TOPOLOGY_HUB;  // RPC topology mode
+    std::string rpc_servers;  // comma-separated list of RPC servers (for ring init)
+    int rpc_serve_port = 0;       // if > 0, run as RPC server on this port instead of HTTP server
+    bool rpc_serve_cache = false; // enable local cache for RPC server mode
 
     std::set<std::string> model_alias;     // model aliases                                                 // NOLINT
     std::set<std::string> model_tags;      // model tags (informational, not used for routing)              // NOLINT
@@ -591,6 +611,7 @@ struct common_params {
     struct common_params_model mmproj;
     bool mmproj_use_gpu = true;     // use GPU for multimodal model
     bool no_mmproj = false;         // explicitly disable multimodal model
+    bool media_remote_fetch = true; // allow fetching http(s) media URLs referenced by requests
     std::vector<std::string> image; // path to image file(s) ; TODO: change the name to "media"
     int image_min_tokens = -1;
     int image_max_tokens = -1;
@@ -621,6 +642,7 @@ struct common_params {
     int32_t n_ctx_checkpoints   = 32;    // max number of context checkpoints per slot
     int32_t checkpoint_min_step = 8192;  // minimum spacing between context checkpoints
     int32_t cache_ram_mib       = 8192;  // -1 = no limit, 0 - disable, 1 = 1 MiB, etc.
+    size_t  cache_ram_bytes     = 0;     // exact byte limit when nonzero (overrides cache_ram_mib)
 
     std::string hostname      = "127.0.0.1";
     std::string public_path   = "";                                                                         // NOLINT

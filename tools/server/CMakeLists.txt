@@ -5,6 +5,8 @@ include_directories(${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_BINARY_DIR})
 set(TARGET server-context)
 
 add_library(${TARGET} STATIC
+    aci-batcher.cpp
+    aci-batcher.h
     server-chat.cpp
     server-chat.h
     server-task.cpp
@@ -30,8 +32,13 @@ if (BUILD_SHARED_LIBS)
 endif()
 
 target_include_directories(${TARGET} PRIVATE ../mtmd)
+target_include_directories(${TARGET} PRIVATE ${CMAKE_SOURCE_DIR}/include)
 target_include_directories(${TARGET} PRIVATE ${CMAKE_SOURCE_DIR})
 target_link_libraries(${TARGET} PUBLIC llama-common mtmd ${CMAKE_THREAD_LIBS_INIT})
+
+if (ACI_SERVER_CONTEXT_ONLY)
+    return()
+endif()
 
 # llama-server-impl: server logic, reusable by app
 
@@ -54,12 +61,23 @@ if(LLAMA_TOOLS_INSTALL)
     install(TARGETS ${TARGET} LIBRARY)
 endif()
 
-# llama-server executable
+# aci-server executable (fork-renamed from llama-server)
 
-set(TARGET llama-server)
+set(TARGET aci-server)
 
 add_executable(${TARGET} main.cpp)
 install(TARGETS ${TARGET} RUNTIME)
 
 target_link_libraries(${TARGET} PRIVATE llama-server-impl)
 target_compile_features(${TARGET} PRIVATE cxx_std_17)
+
+# aci-batcher-teardown-stress: UAF drain stress harness (off by default).
+# Enable with -DACI_BUILD_BATCHER_STRESS=ON to build a small program that
+# races aci_batcher_free against N in-flight aci_batcher_chat threads.
+if(ACI_BUILD_BATCHER_STRESS)
+    set(TARGET aci-batcher-teardown-stress)
+    add_executable(${TARGET} aci-batcher-teardown-stress.cpp)
+    target_link_libraries(${TARGET} PRIVATE server-context llama-common)
+    target_compile_features(${TARGET} PRIVATE cxx_std_17)
+    install(TARGETS ${TARGET} RUNTIME)
+endif()

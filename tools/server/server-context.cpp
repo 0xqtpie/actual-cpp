@@ -16,8 +16,18 @@
 #include "speculative.h"
 #include "mtmd.h"
 #include "mtmd-helper.h"
+#include "../../src/llama-ext.h"
+
+#ifdef GGML_USE_METAL
+#include "ggml-metal.h"
+#endif
+
+#ifdef GGML_USE_RPC
+#include "ggml-rpc.h"
+#endif
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cinttypes>
 #include <exception>
@@ -25,6 +35,7 @@
 #include <filesystem>
 #include <utility>
 #include <fstream>
+#include <limits>
 
 // fix problem with std::min and std::max
 #if defined(_WIN32)
@@ -52,6 +63,271 @@ static uint32_t server_n_outputs_max(const common_params & params) {
     const uint64_t n_outputs = (uint64_t) params.n_parallel * n_outputs_per_seq;
 
     return std::max<uint32_t>(1, std::min<uint64_t>(n_batch, n_outputs));
+}
+
+server_fit_host_memory_relation server_fit_classify_host_memory(
+        enum ggml_backend_dev_type device_type,
+        bool                       is_metal_backend,
+        bool                       is_rpc_backend) {
+    if (is_rpc_backend) {
+        return SERVER_FIT_HOST_MEMORY_UNKNOWN;
+    }
+    if (device_type == GGML_BACKEND_DEVICE_TYPE_CPU ||
+            device_type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+        return SERVER_FIT_HOST_MEMORY_SHARED;
+    }
+    if (is_metal_backend) {
+        return SERVER_FIT_HOST_MEMORY_SHARED;
+    }
+    return SERVER_FIT_HOST_MEMORY_SEPARATE;
+}
+
+bool server_prompt_cache_resolve_limit(
+        const common_params & params,
+        bool &                enabled,
+        size_t &              limit_bytes,
+        std::string &         error) {
+    if (params.cache_ram_bytes > 0) {
+        enabled = true;
+        limit_bytes = params.cache_ram_bytes;
+        error.clear();
+        return true;
+    }
+
+    if (params.cache_ram_mib == 0) {
+        enabled = false;
+        limit_bytes = 0;
+        error.clear();
+        return true;
+    }
+
+    enabled = true;
+    limit_bytes = 0;
+    if (params.cache_ram_mib < 0) {
+        error.clear();
+        return true;
+    }
+
+    constexpr size_t mib = 1024ull * 1024ull;
+    const size_t limit_mib = static_cast<size_t>(params.cache_ram_mib);
+    if (limit_mib > std::numeric_limits<size_t>::max() / mib) {
+        error = "prompt cache byte limit overflowed";
+        return false;
+    }
+
+    limit_bytes = limit_mib * mib;
+    error.clear();
+    return true;
+}
+
+static server_fit_host_memory_relation server_fit_device_host_memory(ggml_backend_dev_t device) {
+    const ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(device);
+
+    bool is_metal_backend = false;
+#ifdef GGML_USE_METAL
+    is_metal_backend = reg == ggml_backend_metal_reg();
+#endif
+
+    bool is_rpc_backend = false;
+#ifdef GGML_USE_RPC
+    is_rpc_backend = reg == ggml_backend_rpc_reg();
+#endif
+
+    return server_fit_classify_host_memory(
+        ggml_backend_dev_type(device), is_metal_backend, is_rpc_backend);
+}
+
+bool server_fit_reserve_memory(
+        const std::vector<ggml_backend_dev_t> &           target_devices,
+        const std::vector<server_fit_memory_reservation> & reservations,
+        ggml_backend_dev_t                                shared_host_device,
+        bool                                               host_mapping_ambiguous,
+        size_t &                                           host_reservation,
+        std::vector<size_t> &                              target_margins,
+        std::string &                                      error) {
+    if (target_devices.size() > target_margins.size()) {
+        error = "target margin vector is shorter than the target model device list";
+        return false;
+    }
+
+    const bool has_host_reservation = std::any_of(
+        reservations.begin(), reservations.end(), [](const auto & reservation) {
+            return reservation.host && reservation.bytes > 0;
+    });
+    if (has_host_reservation && host_mapping_ambiguous) {
+        error = "host memory cannot be mapped safely because multiple target devices share local host memory";
+        return false;
+    }
+
+    std::vector<size_t> additions(target_devices.size(), 0);
+    size_t host_addition = 0;
+    for (const auto & reservation : reservations) {
+        if (reservation.bytes == 0) {
+            continue;
+        }
+
+        if (reservation.host && shared_host_device == nullptr) {
+            if (reservation.bytes > std::numeric_limits<size_t>::max() - host_addition) {
+                error = "sidecar host memory reservation overflowed";
+                return false;
+            }
+            host_addition += reservation.bytes;
+            continue;
+        }
+
+        const ggml_backend_dev_t device = reservation.host ? shared_host_device : reservation.device;
+        const auto it = std::find(target_devices.begin(), target_devices.end(), device);
+        if (it == target_devices.end()) {
+            error = reservation.host
+                ? "host memory could not be mapped to the target model's shared-memory device"
+                : "sidecar accelerator memory belongs to a device that is absent from the target model";
+            return false;
+        }
+
+        const size_t index = std::distance(target_devices.begin(), it);
+        if (reservation.bytes > std::numeric_limits<size_t>::max() - additions[index]) {
+            error = "sidecar memory reservation overflowed";
+            return false;
+        }
+        additions[index] += reservation.bytes;
+    }
+
+    if (host_addition > std::numeric_limits<size_t>::max() - host_reservation) {
+        error = "independent host memory reservation overflowed";
+        return false;
+    }
+    for (size_t i = 0; i < additions.size(); ++i) {
+        if (additions[i] > std::numeric_limits<size_t>::max() - target_margins[i]) {
+            error = "target memory margin overflowed";
+            return false;
+        }
+    }
+    for (size_t i = 0; i < additions.size(); ++i) {
+        target_margins[i] += additions[i];
+    }
+    host_reservation += host_addition;
+
+    error.clear();
+    return true;
+}
+
+bool server_fit_reserve_prompt_cache(
+        const std::vector<ggml_backend_dev_t> & target_devices,
+        size_t                                  limit_bytes,
+        ggml_backend_dev_t                      shared_host_device,
+        bool                                    host_mapping_ambiguous,
+        size_t &                                host_reservation,
+        std::vector<size_t> &                   target_margins,
+        std::string &                           error) {
+    return server_fit_reserve_memory(
+        target_devices,
+        {{ nullptr, limit_bytes, true }},
+        shared_host_device,
+        host_mapping_ambiguous,
+        host_reservation,
+        target_margins,
+        error);
+}
+
+bool server_fit_update_reservations(
+        const std::vector<ggml_backend_dev_t> & fit_devices,
+        const std::vector<ggml_backend_dev_t> & measured_devices,
+        const std::vector<size_t> &             measured,
+        size_t                                  measured_host,
+        std::vector<size_t> &                   assumed,
+        size_t &                                assumed_host,
+        bool &                                  grew,
+        std::string &                           error) {
+    if (fit_devices.size() != assumed.size() || measured_devices.size() != measured.size()) {
+        error = "sidecar reservation vectors do not match their device lists";
+        return false;
+    }
+
+    std::vector<size_t> updated = assumed;
+    grew = false;
+    for (size_t i = 0; i < measured_devices.size(); ++i) {
+        if (measured[i] == 0) {
+            continue;
+        }
+        const auto it = std::find(fit_devices.begin(), fit_devices.end(), measured_devices[i]);
+        if (it == fit_devices.end()) {
+            error = "fitted sidecar memory belongs to a device absent from the fit topology";
+            return false;
+        }
+        const size_t index = std::distance(fit_devices.begin(), it);
+        if (measured[i] > updated[index]) {
+            updated[index] = measured[i];
+            grew = true;
+        }
+    }
+
+    if (measured_host > assumed_host) {
+        assumed_host = measured_host;
+        grew = true;
+    }
+
+    assumed = std::move(updated);
+    error.clear();
+    return true;
+}
+
+bool server_fit_verify_host_memory(
+        int64_t       host_free,
+        size_t        target_model,
+        size_t        target_context,
+        size_t        target_compute,
+        size_t        sidecar_host,
+        size_t        host_margin,
+        std::string & error) {
+    size_t required = 0;
+    auto add = [&](size_t bytes) {
+        if (bytes > std::numeric_limits<size_t>::max() - required) {
+            return false;
+        }
+        required += bytes;
+        return true;
+    };
+
+    if (!add(target_model) || !add(target_context) || !add(target_compute) ||
+            !add(sidecar_host) || !add(host_margin) ||
+            required > static_cast<size_t>(std::numeric_limits<int64_t>::max())) {
+        error = "independent host memory requirement overflowed";
+        return false;
+    }
+    if (host_free < 0 || required > static_cast<size_t>(host_free)) {
+        error = string_format(
+            "independent host memory requires %.2f MiB including margin, but only %.2f MiB is free",
+            required / (1024.0 * 1024.0),
+            std::max<int64_t>(host_free, 0) / (1024.0 * 1024.0));
+        return false;
+    }
+
+    error.clear();
+    return true;
+}
+
+common_params server_load_params_state::prepare(const common_params & params, bool is_resume) {
+    if (!is_resume || !initialized) {
+        requested = params;
+        requested.fit_params_shared_host_device = nullptr;
+        requested.speculative.draft.ctx_tgt = nullptr;
+        requested.speculative.draft.ctx_dft = nullptr;
+        initialized = true;
+    }
+    return requested;
+}
+
+llama_context_params server_speculative_fit_context_params(
+        const common_params & params,
+        bool                  spec_mtp,
+        llama_context *       ctx_tgt) {
+    auto cparams = common_context_params_to_llama(params);
+    if (spec_mtp) {
+        cparams.ctx_type  = LLAMA_CONTEXT_TYPE_MTP;
+        cparams.ctx_other = ctx_tgt;
+    }
+    cparams.n_rs_seq = 0;
+    return cparams;
 }
 
 // state diagram: https://github.com/ggml-org/llama.cpp/pull/9283
@@ -925,6 +1201,7 @@ private:
     // use server_context methods instead
 
     common_params params_base;
+    server_load_params_state load_params_state;
 
     // note: keep these alive - they determine the lifetime of the model, context, etc.
     common_init_result_ptr llama_init;
@@ -959,6 +1236,7 @@ private:
     int n_empty_consecutive = 0;
 
     std::unique_ptr<server_prompt_cache> prompt_cache;
+    std::atomic<uint64_t> kv_capacity_bytes { 0 };
 
     server_metrics metrics;
 
@@ -989,6 +1267,37 @@ private:
 
         mtmd_free(mctx);
         mctx = nullptr;
+
+        kv_capacity_bytes.store(0, std::memory_order_release);
+    }
+
+    bool update_kv_capacity() {
+        size_t total = 0;
+        auto add_context = [&](llama_context * ctx) {
+            if (ctx == nullptr) {
+                return true;
+            }
+            for (const auto & [_, memory] : llama_get_memory_breakdown(ctx)) {
+                if (memory.context > std::numeric_limits<size_t>::max() - total) {
+                    return false;
+                }
+                total += memory.context;
+            }
+            return true;
+        };
+
+        try {
+            if (!add_context(ctx_tgt) || !add_context(ctx_dft)) {
+                SRV_ERR("%s", "context memory capacity overflowed\n");
+                return false;
+            }
+        } catch (const std::exception & e) {
+            SRV_ERR("failed to measure context memory capacity: %s\n", e.what());
+            return false;
+        }
+
+        kv_capacity_bytes.store(static_cast<uint64_t>(total), std::memory_order_release);
+        return true;
     }
 
     void handle_sleeping_state(bool new_state) {
@@ -1046,11 +1355,11 @@ private:
 
         const bool is_resume = sleeping;
 
-        params_base = params;
+        params_base = load_params_state.prepare(params, is_resume);
         params_base.n_outputs_max = server_n_outputs_max(params_base);
 
-        const bool has_mmproj = !params.mmproj.path.empty();
-        const bool has_draft = params.speculative.has_dft();
+        const bool has_mmproj = !params_base.mmproj.path.empty();
+        const bool has_draft = params_base.speculative.has_dft();
         const bool spec_mtp = std::find(params_base.speculative.types.begin(),
                                         params_base.speculative.types.end(),
                                         COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params_base.speculative.types.end();
@@ -1073,8 +1382,8 @@ private:
         }
 
 
-        SRV_INF("loading model '%s'\n", params.model.get_name().c_str());
-        SRV_TRC("local path '%s'\n", params.model.path.c_str());
+        SRV_INF("loading model '%s'\n", params_base.model.get_name().c_str());
+        SRV_TRC("local path '%s'\n", params_base.model.path.c_str());
 
         std::string & mmproj_path = params_base.mmproj.path;
         mtmd_context_params mparams = mtmd_context_params_default();
@@ -1093,80 +1402,184 @@ private:
             mparams.progress_callback_user_data = &load_progress_mmproj;
         }
 
-        // optionally get the memory usage of mmproj
-        if (has_mmproj && params_base.fit_params) {
-            int64_t t_start = ggml_time_us();
-            auto mmproj_mem = mtmd_get_memory_usage(mmproj_path.c_str(), mparams);
-            int64_t t_elapsed = ggml_time_us() - t_start;
-            if (!mmproj_mem.empty()) {
-                size_t total = 0;
-                for (auto & [dev, size] : mmproj_mem) {
-                    total += size;
-                }
-                SRV_TRC("[mtmd] estimated worst-case memory usage of mmproj is %.2f MiB (took %.2f ms)\n", total / (1024.0 * 1024.0), t_elapsed / 1000.0);
-                GGML_ASSERT(!params_base.fit_params_target.empty());
-                for (auto & [dev, size] : mmproj_mem) {
-                    for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
-                        if (ggml_backend_dev_get(i) == dev) {
-                            if (i < params_base.fit_params_target.size()) {
-                                SRV_DBG("[mtmd] adding %.2f MiB to fit_params_target for device %s\n", size / (1024.0 * 1024.0), ggml_backend_dev_name(dev));
-                                params_base.fit_params_target[i] += size;
-                            }
-                            break;
-                        }
-                    }
+        struct fit_sidecar_measurement {
+            std::vector<ggml_backend_dev_t> target_devices;
+            std::vector<size_t> additions;
+            size_t host_addition = 0;
+            ggml_backend_dev_t shared_host_device = nullptr;
+            bool host_mapping_ambiguous = false;
+            bool has_model_devices = false;
+        };
+
+        auto measure_fit_sidecars = [&](common_params & candidate, fit_sidecar_measurement & measurement) {
+            auto mparams_tgt_fit = common_model_params_to_llama(candidate);
+            mparams_tgt_fit.no_alloc  = true;
+            mparams_tgt_fit.use_mmap  = false;
+            mparams_tgt_fit.use_mlock = false;
+
+            llama_model_ptr model_tgt_fit;
+            model_tgt_fit.reset(llama_model_load_from_file(candidate.model.path.c_str(), mparams_tgt_fit));
+            if (model_tgt_fit == nullptr) {
+                SRV_ERR("%s", "[fit] failed to load target model metadata for memory measurement\n");
+                return false;
+            }
+
+            const int32_t n_fit_devices = llama_model_n_devices(model_tgt_fit.get());
+            measurement.has_model_devices = n_fit_devices > 0;
+            measurement.target_devices.reserve(std::max<int32_t>(n_fit_devices, 1));
+            for (int32_t i = 0; i < n_fit_devices; ++i) {
+                measurement.target_devices.push_back(llama_model_get_device(model_tgt_fit.get(), i));
+            }
+
+            if (measurement.target_devices.empty()) {
+                ggml_backend_dev_t cpu_device = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+                if (cpu_device != nullptr) {
+                    measurement.target_devices.push_back(cpu_device);
+                    measurement.shared_host_device = cpu_device;
                 }
             } else {
-                SRV_ERR("%s", "[mtmd] failed to get memory usage of mmproj\n");
-            }
-        }
-
-        // optionally reserve VRAM for the draft / MTP context before fitting the target model
-        if (params_base.fit_params) {
-            if (has_spec) {
-                // MTP draft context lives on the target model, only context+compute are new
-                bool measure_model_bytes = has_draft;
-
-                common_params params_dft = common_base_params_to_speculative(params_base);
-
-                auto mparams_dft = common_model_params_to_llama(params_dft);
-                auto cparams_dft = common_context_params_to_llama(params_dft);
-                if (spec_mtp) {
-                    cparams_dft.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+                for (ggml_backend_dev_t device : measurement.target_devices) {
+                    if (server_fit_device_host_memory(device) != SERVER_FIT_HOST_MEMORY_SHARED) {
+                        continue;
+                    }
+                    if (measurement.shared_host_device != nullptr &&
+                            measurement.shared_host_device != device) {
+                        measurement.shared_host_device = nullptr;
+                        measurement.host_mapping_ambiguous = true;
+                        break;
+                    }
+                    measurement.shared_host_device = device;
                 }
-                cparams_dft.n_rs_seq = 0;
+            }
+
+            if (measurement.target_devices.empty()) {
+                SRV_ERR("%s", "[fit] target model has no usable device for memory reservations\n");
+                return false;
+            }
+            if (measurement.host_mapping_ambiguous) {
+                SRV_ERR("%s", "[fit] target model spans multiple local shared-memory devices\n");
+                return false;
+            }
+            measurement.additions.assign(measurement.target_devices.size(), 0);
+
+            llama_context_ptr ctx_tgt_fit;
+            if (spec_mtp) {
+                auto cparams_tgt_fit = common_context_params_to_llama(candidate);
+                ctx_tgt_fit.reset(llama_init_from_model(model_tgt_fit.get(), cparams_tgt_fit));
+                if (ctx_tgt_fit == nullptr) {
+                    SRV_ERR("%s", "[spec] failed to create target context metadata for MTP measurement\n");
+                    return false;
+                }
+            }
+
+            auto reserve = [&](const char * component,
+                               const std::vector<server_fit_memory_reservation> & reservations) {
+                const bool has_host_reservation = std::any_of(
+                    reservations.begin(), reservations.end(), [](const auto & reservation) {
+                        return reservation.host && reservation.bytes > 0;
+                    });
+                if (has_host_reservation && !measurement.host_mapping_ambiguous) {
+                    if (measurement.shared_host_device == nullptr) {
+                        SRV_DBG("[%s] reserving host memory in the independent host domain\n",
+                                component);
+                    } else {
+                        SRV_TRC("[%s] folding host memory into shared target device %s\n",
+                                component, ggml_backend_dev_name(measurement.shared_host_device));
+                    }
+                }
+
+                std::string error;
+                if (!server_fit_reserve_memory(
+                        measurement.target_devices, reservations, measurement.shared_host_device,
+                        measurement.host_mapping_ambiguous, measurement.host_addition,
+                        measurement.additions, error)) {
+                    SRV_ERR("[%s] failed to reserve sidecar memory: %s\n", component, error.c_str());
+                    return false;
+                }
+                return true;
+            };
+
+            if (has_mmproj) {
+                const int64_t t_start = ggml_time_us();
+                const auto mmproj_mem = mtmd_get_memory_usage(candidate.mmproj.path.c_str(), mparams);
+                const int64_t t_elapsed = ggml_time_us() - t_start;
+                if (mmproj_mem.empty()) {
+                    SRV_ERR("%s", "[mtmd] failed to get memory usage of mmproj\n");
+                    return false;
+                }
+
+                size_t total = 0;
+                std::vector<server_fit_memory_reservation> reservations;
+                reservations.reserve(mmproj_mem.size());
+                for (const auto & [device, bytes] : mmproj_mem) {
+                    if (bytes > std::numeric_limits<size_t>::max() - total) {
+                        SRV_ERR("%s", "[mtmd] memory estimate overflowed\n");
+                        return false;
+                    }
+                    total += bytes;
+                    const bool host = device == nullptr ||
+                        ggml_backend_dev_type(device) == GGML_BACKEND_DEVICE_TYPE_CPU;
+                    reservations.push_back({ device, bytes, host });
+                }
+                if (!reserve("mtmd", reservations)) {
+                    return false;
+                }
+                SRV_TRC("[mtmd] estimated worst-case memory usage of mmproj is %.2f MiB (took %.2f ms)\n",
+                        total / (1024.0 * 1024.0), t_elapsed / 1000.0);
+            }
+
+            if (has_spec) {
+                const bool measure_model_bytes = has_draft;
+                common_params params_dft = common_base_params_to_speculative(candidate);
+                auto mparams_dft = common_model_params_to_llama(params_dft);
+                auto cparams_dft = server_speculative_fit_context_params(params_dft, spec_mtp, ctx_tgt_fit.get());
 
                 std::vector<ggml_backend_dev_t> devs;
                 uint32_t hp_ngl = 0;
                 uint32_t hp_nct = 0;
                 uint32_t hp_nex = 0;
                 try {
-                    auto dmd = common_get_device_memory_data(
+                    const auto dmd = common_get_device_memory_data(
                         params_dft.model.path.c_str(), &mparams_dft, &cparams_dft,
                         devs, hp_ngl, hp_nct, hp_nex, GGML_LOG_LEVEL_ERROR);
-
-                    GGML_ASSERT(!params_base.fit_params_target.empty());
-                    size_t total = 0;
-
-                    std::vector<ggml_backend_dev_t> tgt_devices = params.devices;
-
-                    if (tgt_devices.empty()) {
-                        for(size_t i = 0; i < ggml_backend_dev_count(); ++i) {
-                           tgt_devices.push_back(ggml_backend_dev_get(i));
-                        }
+                    if (dmd.size() != devs.size() + 1) {
+                        throw std::runtime_error("sidecar memory breakdown has an unexpected device count");
                     }
 
-                    for (size_t j = 0; j < devs.size(); ++j) {
-                        const size_t bytes = (measure_model_bytes ? dmd[j].model : 0) + dmd[j].context + dmd[j].compute;
-                        total += bytes;
-                        for (size_t i = 0; i < tgt_devices.size(); i++) {
-                            if (tgt_devices[i] == devs[j]) {
-                                SRV_DBG("[spec] adding %.2f MiB to fit_params_target for device %s\n",
-                                        bytes / (1024.0 * 1024.0), ggml_backend_dev_name(devs[j]));
-                                params_base.fit_params_target[i] += bytes;
-                                break;
-                            }
+                    auto memory_bytes = [&](const common_device_memory_data & data) {
+                        size_t bytes = measure_model_bytes ? data.model : 0;
+                        if (data.context > std::numeric_limits<size_t>::max() - bytes) {
+                            throw std::overflow_error("sidecar context memory estimate overflowed");
                         }
+                        bytes += data.context;
+                        if (data.compute > std::numeric_limits<size_t>::max() - bytes) {
+                            throw std::overflow_error("sidecar compute memory estimate overflowed");
+                        }
+                        return bytes + data.compute;
+                    };
+
+                    size_t total = 0;
+                    std::vector<server_fit_memory_reservation> reservations;
+                    reservations.reserve(dmd.size());
+                    for (size_t i = 0; i < devs.size(); ++i) {
+                        const size_t bytes = memory_bytes(dmd[i]);
+                        if (bytes > std::numeric_limits<size_t>::max() - total) {
+                            throw std::overflow_error("sidecar memory estimate overflowed");
+                        }
+                        total += bytes;
+                        const bool host = ggml_backend_dev_type(devs[i]) == GGML_BACKEND_DEVICE_TYPE_CPU;
+                        reservations.push_back({ devs[i], bytes, host });
+                    }
+
+                    const size_t host_bytes = memory_bytes(dmd.back());
+                    if (host_bytes > std::numeric_limits<size_t>::max() - total) {
+                        throw std::overflow_error("sidecar host memory estimate overflowed");
+                    }
+                    total += host_bytes;
+                    reservations.push_back({ nullptr, host_bytes, true });
+
+                    if (!reserve("spec", reservations)) {
+                        return false;
                     }
                     SRV_TRC("[spec] estimated memory usage of %s is %.2f MiB\n",
                             has_draft ? "draft model" : "MTP context",
@@ -1174,7 +1587,199 @@ private:
                 } catch (const std::exception & e) {
                     SRV_WRN("[spec] failed to measure %s memory: %s\n",
                             has_draft ? "draft model" : "MTP context", e.what());
+                    return false;
                 }
+            }
+
+            bool cache_enabled = false;
+            size_t cache_limit_bytes = 0;
+            std::string cache_error;
+            if (!server_prompt_cache_resolve_limit(
+                    candidate, cache_enabled, cache_limit_bytes, cache_error)) {
+                SRV_ERR("[prompt-cache] failed to resolve memory limit: %s\n", cache_error.c_str());
+                return false;
+            }
+            if (cache_enabled) {
+                if (cache_limit_bytes == 0) {
+                    SRV_ERR("%s", "[prompt-cache] unbounded cache cannot be used with memory fitting\n");
+                    return false;
+                }
+
+                if (measurement.shared_host_device == nullptr) {
+                    SRV_DBG("%s", "[prompt-cache] reserving the cap in the independent host domain\n");
+                } else {
+                    SRV_TRC("[prompt-cache] folding the cap into shared target device %s\n",
+                            ggml_backend_dev_name(measurement.shared_host_device));
+                }
+
+                if (!server_fit_reserve_prompt_cache(
+                        measurement.target_devices,
+                        cache_limit_bytes,
+                        measurement.shared_host_device,
+                        measurement.host_mapping_ambiguous,
+                        measurement.host_addition,
+                        measurement.additions,
+                        cache_error)) {
+                    SRV_ERR("[prompt-cache] failed to reserve memory: %s\n", cache_error.c_str());
+                    return false;
+                }
+            }
+
+            return true;
+        };
+
+        auto verify_fit_host = [&](common_params & candidate, size_t sidecar_host) {
+            auto model_params = common_model_params_to_llama(candidate);
+            auto context_params = common_context_params_to_llama(candidate);
+            std::vector<ggml_backend_dev_t> devices;
+            uint32_t hp_ngl = 0;
+            uint32_t hp_nct = 0;
+            uint32_t hp_nex = 0;
+
+            try {
+                const auto memory = common_get_device_memory_data(
+                    candidate.model.path.c_str(), &model_params, &context_params,
+                    devices, hp_ngl, hp_nct, hp_nex, GGML_LOG_LEVEL_ERROR);
+                if (memory.size() != devices.size() + 1) {
+                    SRV_ERR("%s", "[fit] target host memory breakdown has an unexpected device count\n");
+                    return false;
+                }
+
+                if (devices.empty()) {
+                    return true;
+                }
+
+                ggml_backend_dev_t shared_host_device = nullptr;
+                for (ggml_backend_dev_t device : devices) {
+                    if (server_fit_device_host_memory(device) != SERVER_FIT_HOST_MEMORY_SHARED) {
+                        continue;
+                    }
+                    if (shared_host_device != nullptr && shared_host_device != device) {
+                        SRV_ERR("%s", "[fit] final target spans multiple local shared-memory devices\n");
+                        return false;
+                    }
+                    shared_host_device = device;
+                }
+
+                if (shared_host_device != candidate.fit_params_shared_host_device) {
+                    SRV_ERR("%s", "[fit] target host-memory topology changed while fitting\n");
+                    return false;
+                }
+                if (shared_host_device != nullptr) {
+                    return true;
+                }
+
+                const auto & host = memory.back();
+                std::string error;
+                if (!server_fit_verify_host_memory(
+                        host.free, host.model, host.context, host.compute,
+                        sidecar_host, candidate.fit_params_host_target, error)) {
+                    SRV_ERR("[fit] host memory verification failed: %s\n", error.c_str());
+                    return false;
+                }
+
+                SRV_TRC("[fit] verified independent host memory: target %.2f MiB, sidecars %.2f MiB, margin %.2f MiB\n",
+                        (host.model + host.context + host.compute) / (1024.0 * 1024.0),
+                        sidecar_host / (1024.0 * 1024.0),
+                        candidate.fit_params_host_target / (1024.0 * 1024.0));
+                return true;
+            } catch (const std::exception & e) {
+                SRV_ERR("[fit] failed to verify target host memory: %s\n", e.what());
+                return false;
+            }
+        };
+
+        if (params_base.fit_params) {
+            const common_params fit_base = params_base;
+            fit_sidecar_measurement initial;
+            bool fit_prepared = false;
+
+            if (measure_fit_sidecars(params_base, initial)) {
+                std::vector<size_t> assumed = initial.additions;
+                size_t assumed_host = initial.host_addition;
+                constexpr int max_fit_attempts = 4;
+                for (int attempt = 0; attempt < max_fit_attempts; ++attempt) {
+                    common_params candidate = fit_base;
+                    if (candidate.fit_params_target.size() < initial.target_devices.size()) {
+                        SRV_ERR("%s", "[fit] target margin vector is shorter than the target device list\n");
+                        break;
+                    }
+                    if (candidate.tensor_buft_overrides.size() < llama_max_tensor_buft_overrides()) {
+                        SRV_ERR("%s", "[fit] tensor buffer override storage is too small\n");
+                        break;
+                    }
+
+                    bool margin_overflow = false;
+                    for (size_t i = 0; i < assumed.size(); ++i) {
+                        if (assumed[i] > std::numeric_limits<size_t>::max() - candidate.fit_params_target[i] ||
+                                candidate.fit_params_target[i] + assumed[i] >
+                                    static_cast<size_t>(std::numeric_limits<int64_t>::max())) {
+                            margin_overflow = true;
+                            break;
+                        }
+                        candidate.fit_params_target[i] += assumed[i];
+                    }
+                    if (margin_overflow) {
+                        SRV_ERR("%s", "[fit] target memory margin overflowed\n");
+                        break;
+                    }
+
+                    candidate.fit_params_shared_host_device = initial.has_model_devices
+                        ? initial.shared_host_device
+                        : nullptr;
+                    auto model_params = common_model_params_to_llama(candidate);
+                    auto context_params = common_context_params_to_llama(candidate);
+                    const common_params_fit_status fit_status = common_fit_params_with_shared_host(
+                        candidate.model.path.c_str(), &model_params, &context_params,
+                        candidate.tensor_split, candidate.tensor_buft_overrides.data(),
+                        candidate.fit_params_target.data(), candidate.fit_params_min_ctx,
+                        candidate.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR,
+                        candidate.fit_params_shared_host_device);
+                    if (fit_status != COMMON_PARAMS_FIT_STATUS_SUCCESS) {
+                        SRV_ERR("[fit] parameter fitting failed with status %d\n", (int) fit_status);
+                        break;
+                    }
+
+                    candidate.n_gpu_layers = model_params.n_gpu_layers;
+                    candidate.n_ctx = context_params.n_ctx;
+                    candidate.fit_params = false;
+
+                    if (has_mmproj || has_spec) {
+                        fit_sidecar_measurement measured;
+                        if (!measure_fit_sidecars(candidate, measured)) {
+                            break;
+                        }
+
+                        bool grew = false;
+                        std::string error;
+                        if (!server_fit_update_reservations(
+                                initial.target_devices, measured.target_devices, measured.additions,
+                                measured.host_addition, assumed, assumed_host, grew, error)) {
+                            SRV_ERR("[fit] failed to verify fitted sidecar reservations: %s\n", error.c_str());
+                            break;
+                        }
+                        if (grew) {
+                            continue;
+                        }
+                        SRV_TRC("[fit] sidecar reservations converged after %d attempt(s)\n", attempt + 1);
+                    }
+
+                    if (!verify_fit_host(candidate, assumed_host)) {
+                        break;
+                    }
+
+                    params_base = std::move(candidate);
+                    fit_prepared = true;
+                    break;
+                }
+            }
+
+            if (!fit_prepared) {
+                if (params_base.fit_params_strict) {
+                    SRV_ERR("%s", "[fit] failed to produce a verified target and sidecar allocation\n");
+                    return false;
+                }
+                params_base = fit_base;
             }
         }
 
@@ -1195,7 +1800,7 @@ private:
         }
 
         if (ctx_tgt == nullptr) {
-            SRV_ERR("failed to create_context with model '%s'\n", params_base.model.path.c_str());
+            SRV_ERR("failed to create model context, '%s'\n", params_base.model.path.c_str());
             return false;
         }
 
@@ -1338,6 +1943,10 @@ private:
             model_dft = nullptr;
         }
 
+        if (!update_kv_capacity()) {
+            return false;
+        }
+
         for (int i = 0; i < params_base.n_parallel; i++) {
             server_slot & slot = slots[i];
 
@@ -1386,16 +1995,27 @@ private:
             batch.init(std::max(n_batch, params_base.n_parallel), n_embd);
         }
 
-        if (params_base.cache_ram_mib != 0) {
-            if (params_base.cache_ram_mib < 0) {
+        size_t cache_limit_bytes = 0;
+        bool cache_enabled = false;
+        std::string cache_error;
+        if (!server_prompt_cache_resolve_limit(
+                params_base, cache_enabled, cache_limit_bytes, cache_error)) {
+            SRV_ERR("failed to resolve prompt cache limit: %s\n", cache_error.c_str());
+            return false;
+        }
+
+        if (cache_enabled) {
+            if (cache_limit_bytes == 0) {
                 SRV_TRC("prompt cache is enabled, size limit: %s\n", "no limit");
             } else {
-                SRV_TRC("prompt cache is enabled, size limit: %d MiB\n", params_base.cache_ram_mib);
+                SRV_TRC("prompt cache is enabled, size limit: %.3f MiB\n",
+                        cache_limit_bytes / (1024.0 * 1024.0));
             }
             SRV_TRC("%s", "use `--cache-ram 0` to disable the prompt cache\n");
 
-            prompt_cache = std::make_unique<server_prompt_cache>(params_base.cache_ram_mib, n_ctx);
+            prompt_cache = std::make_unique<server_prompt_cache>(cache_limit_bytes, n_ctx);
         } else {
+            prompt_cache.reset();
             SRV_TRC("%s", "prompt cache is disabled - use `--cache-ram N` to enable it\n");
         }
         SRV_TRC("%s", "for more info see https://github.com/ggml-org/llama.cpp/pull/16391\n");
@@ -1456,7 +2076,7 @@ private:
         metrics.init();
 
         if (params_base.cache_idle_slots) {
-            if (params_base.cache_ram_mib == 0) {
+            if (!prompt_cache) {
                 SRV_WRN("%s", "--cache-idle-slots requires --cache-ram, disabling\n");
                 params_base.cache_idle_slots = false;
             } else {
@@ -4049,6 +4669,15 @@ server_context_meta server_context::get_meta() const {
         /* model_size             */ llama_model_size(impl->model_tgt),
         /* model_ftype            */ ftype_name,
     };
+}
+
+server_prompt_state_stats server_context::get_prompt_state_stats() const {
+    server_prompt_state_stats result;
+    if (impl->prompt_cache) {
+        result.prompt_cache = impl->prompt_cache->get_stats();
+    }
+    result.kv_capacity_bytes = impl->kv_capacity_bytes.load(std::memory_order_acquire);
+    return result;
 }
 
 // generator-like API for HTTP response generation
