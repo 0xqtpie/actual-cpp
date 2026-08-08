@@ -20,6 +20,8 @@
 #include <ctime>
 #include <exception>
 #include <functional>
+#include <map>
+#include <mutex>
 
 #include <optional>
 #include <sstream>
@@ -337,6 +339,10 @@ struct common_chat_templates {
     bool has_explicit_template;  // Model had builtin template or template overridden was specified.
     std::unique_ptr<common_chat_template> template_default;  // always set (defaults to chatml)
     std::unique_ptr<common_chat_template> template_tool_use;
+    // Probed reasoning_effort acceptance, keyed by effort value. Guarded by
+    // the mutex because clamping runs on concurrent request threads.
+    mutable std::mutex reasoning_effort_probe_mutex;
+    mutable std::map<std::string, bool> reasoning_effort_probe_cache;
 };
 
 common_chat_tool_choice common_chat_tool_choice_parse_oaicompat(const std::string & tool_choice) {
@@ -365,6 +371,106 @@ bool common_chat_templates_support_enable_thinking(const common_chat_templates *
 
     auto params = common_chat_templates_apply(chat_templates, inputs);
     return params.supports_thinking;
+}
+
+// Canonical reasoning-effort ladder, weakest to strongest. Aliases share a
+// rank ("none"/"no_think" both mean thinking off). Values off the ladder that
+// a template rejects are dropped rather than guessed at.
+static const std::pair<const char *, int> REASONING_EFFORT_LADDER[] = {
+    { "none",     0 },
+    { "no_think", 0 },
+    { "minimal",  1 },
+    { "low",      2 },
+    { "medium",   3 },
+    { "high",     4 },
+    { "xhigh",    5 },
+    { "ultra",    6 },
+};
+
+// Probe whether rendering with the given reasoning_effort (or without the
+// kwarg, when unset) succeeds. Results are cached per template; the empty
+// string keys the baseline no-kwarg render.
+static bool chat_template_accepts_reasoning_effort(const common_chat_templates *      tmpls,
+                                                   const std::optional<std::string> & effort) {
+    const std::string cache_key = effort ? *effort : std::string();
+    {
+        std::lock_guard<std::mutex> lock(tmpls->reasoning_effort_probe_mutex);
+        auto it = tmpls->reasoning_effort_probe_cache.find(cache_key);
+        if (it != tmpls->reasoning_effort_probe_cache.end()) {
+            return it->second;
+        }
+    }
+
+    common_chat_templates_inputs inputs;
+    inputs.reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
+    common_chat_msg msg;
+    msg.role    = "user";
+    msg.content = "test";
+    inputs.messages = { msg };
+    inputs.enable_thinking = true;
+    inputs.add_generation_prompt = true;
+    if (effort) {
+        inputs.chat_template_kwargs["reasoning_effort"] = json(*effort).dump();
+    }
+
+    bool accepted = true;
+    try {
+        common_chat_templates_apply(tmpls, inputs);
+    } catch (const std::exception &) {
+        accepted = false;
+    }
+
+    std::lock_guard<std::mutex> lock(tmpls->reasoning_effort_probe_mutex);
+    tmpls->reasoning_effort_probe_cache[cache_key] = accepted;
+    return accepted;
+}
+
+common_chat_reasoning_effort_clamp common_chat_templates_clamp_reasoning_effort(
+        const common_chat_templates * chat_templates,
+        const std::string           & requested) {
+    if (chat_template_accepts_reasoning_effort(chat_templates, requested)) {
+        return { /* .drop = */ false, requested };
+    }
+
+    // The template rejected the requested value. If it also fails without the
+    // kwarg, the failure is unrelated to reasoning_effort — pass through so
+    // the real error surfaces instead of being masked by clamping.
+    if (!chat_template_accepts_reasoning_effort(chat_templates, std::nullopt)) {
+        return { /* .drop = */ false, requested };
+    }
+
+    int requested_rank = -1;
+    for (const auto & [name, rank] : REASONING_EFFORT_LADDER) {
+        if (requested == name) {
+            requested_rank = rank;
+            break;
+        }
+    }
+    if (requested_rank < 0) {
+        // Unknown value the template rejects: fall back to the template default.
+        return { /* .drop = */ true, "" };
+    }
+
+    // Nearest accepted rung by rank distance; ties resolve toward the
+    // stronger value since the client explicitly asked for reasoning.
+    const char * best      = nullptr;
+    int          best_dist = 0;
+    int          best_rank = 0;
+    for (const auto & [name, rank] : REASONING_EFFORT_LADDER) {
+        if (!chat_template_accepts_reasoning_effort(chat_templates, std::string(name))) {
+            continue;
+        }
+        const int dist = std::abs(rank - requested_rank);
+        if (!best || dist < best_dist || (dist == best_dist && rank > best_rank)) {
+            best      = name;
+            best_dist = dist;
+            best_rank = rank;
+        }
+    }
+    if (!best) {
+        return { /* .drop = */ true, "" };
+    }
+    return { /* .drop = */ false, best };
 }
 
 std::vector<common_chat_msg> common_chat_msgs_parse_oaicompat(const json & messages) {
