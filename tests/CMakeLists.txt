@@ -233,6 +233,7 @@ llama_test_cmd(
         -P ${CMAKE_CURRENT_SOURCE_DIR}/test-convert-hf-to-gguf-options.cmake
 )
 llama_build_and_test(test-chat-template.cpp)
+llama_build_and_test(test-aci-reasoning-effort-clamp.cpp WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
 llama_build_and_test(test-log.cpp)
 add_executable(test-server-task test-server-task.cpp)
 target_include_directories(test-server-task PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)

@@ -1098,6 +1098,27 @@ json oaicompat_chat_params_parse(
         throw std::invalid_argument("invalid type for \"enable_thinking\" (expected boolean, got string)");
     }
 
+    // Clamp "reasoning_effort" to a value the template accepts. Templates
+    // like tencent-Hy3 raise on effort values outside their native enum,
+    // which would turn the whole request into a hard failure.
+    auto effort_it = inputs.chat_template_kwargs.find("reasoning_effort");
+    if (effort_it != inputs.chat_template_kwargs.end()) {
+        const json effort_json = json::parse(effort_it->second, nullptr, /* allow_exceptions = */ false);
+        if (effort_json.is_string()) {
+            const std::string requested = effort_json.get<std::string>();
+            const auto clamp = common_chat_templates_clamp_reasoning_effort(opt.tmpls.get(), requested);
+            if (clamp.drop) {
+                LOG_WRN("reasoning_effort '%s' is not supported by this model's chat template; using the template default\n",
+                        requested.c_str());
+                inputs.chat_template_kwargs.erase(effort_it);
+            } else if (clamp.value != requested) {
+                LOG_WRN("reasoning_effort '%s' is not supported by this model's chat template; clamped to '%s'\n",
+                        requested.c_str(), clamp.value.c_str());
+                effort_it->second = json(clamp.value).dump();
+            }
+        }
+    }
+
     inputs.force_pure_content = opt.force_pure_content;
 
     // Apply chat template to the list of messages
