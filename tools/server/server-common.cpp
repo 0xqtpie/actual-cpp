@@ -1104,7 +1104,10 @@ json oaicompat_chat_params_parse(
     auto effort_it = inputs.chat_template_kwargs.find("reasoning_effort");
     if (effort_it != inputs.chat_template_kwargs.end()) {
         const json effort_json = json::parse(effort_it->second, nullptr, /* allow_exceptions = */ false);
-        if (effort_json.is_string()) {
+        if (effort_json.is_null()) {
+            // null means "unset", but validating templates raise on it.
+            inputs.chat_template_kwargs.erase(effort_it);
+        } else if (effort_json.is_string()) {
             const std::string requested = effort_json.get<std::string>();
             const auto clamp = common_chat_templates_clamp_reasoning_effort(opt.tmpls.get(), requested);
             if (clamp.drop) {
