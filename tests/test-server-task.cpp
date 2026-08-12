@@ -2,12 +2,15 @@
 
 #include "aci-batcher.h"
 #include "fit.h"
+#include "gguf.h"
 #include "oaicompat.h"
 #include "server-common.h"
 #include "server-context.h"
 #include "server-task.h"
 #include "speculative.h"
 
+#include <atomic>
+#include <filesystem>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -444,6 +447,136 @@ static void test_aci_batcher_prompt_state_options_are_bounded(testing & t) {
     t.assert_true("unknown stats versions must be rejected before writing",
                   !aci_batcher_get_prompt_state_stats_v1(nullptr, &stats));
     t.assert_equal("version-rejected stats snapshots must remain untouched", uint64_t(43), stats.kv_capacity_bytes);
+}
+
+struct temporary_gguf_file {
+    std::filesystem::path path;
+
+    temporary_gguf_file(
+            const std::string & architecture,
+            enum llama_ftype ftype,
+            bool dspark_tensors,
+            uint32_t block_size = 0) {
+        static std::atomic<uint64_t> sequence { 0 };
+        path = std::filesystem::temp_directory_path() /
+            ("aci-dspark-test-" + std::to_string(sequence.fetch_add(1)) + ".gguf");
+
+        gguf_context * gguf = gguf_init_empty();
+        gguf_set_val_str(gguf, "general.architecture", architecture.c_str());
+        gguf_set_val_u32(gguf, "general.file_type", static_cast<uint32_t>(ftype));
+        if (block_size > 0) {
+            gguf_set_val_u32(gguf, "dflash.block_size", block_size);
+        }
+
+        ggml_context * tensor_ctx = nullptr;
+        if (dspark_tensors) {
+            ggml_init_params init_params {};
+            init_params.mem_size = 4096;
+            tensor_ctx = ggml_init(init_params);
+            for (const char * name : { "markov_w1.weight", "markov_w2.weight", "conf_proj.weight" }) {
+                ggml_tensor * tensor = ggml_new_tensor_2d(tensor_ctx, GGML_TYPE_F32, 1, 1);
+                ggml_set_name(tensor, name);
+                gguf_add_tensor(gguf, tensor);
+            }
+        }
+
+        gguf_write_to_file(gguf, path.string().c_str(), false);
+        if (tensor_ctx != nullptr) {
+            ggml_free(tensor_ctx);
+        }
+        gguf_free(gguf);
+    }
+
+    ~temporary_gguf_file() {
+        std::error_code error;
+        std::filesystem::remove(path, error);
+    }
+};
+
+static void test_aci_batcher_dspark_options_are_versioned(testing & t) {
+    static_assert(sizeof(void *) != 8 || sizeof(aci_batcher_speculative_options_v1) == 16,
+                  "speculative options v1 must have a fixed C layout");
+
+    aci_batcher_speculative_options_v1 options = aci_batcher_default_speculative_options_v1();
+    std::string error;
+    t.assert_equal("speculative options report their complete size",
+                   uint32_t(sizeof(options)), options.struct_size);
+    t.assert_equal("speculative options use version one",
+                   uint32_t(ACI_BATCHER_SPECULATIVE_OPTIONS_VERSION_1), options.version);
+    t.assert_true("default speculative options are accepted",
+                  aci_batcher_validate_speculative_options(&options, error));
+
+    options.struct_size--;
+    t.assert_true("undersized speculative options are rejected",
+                  !aci_batcher_validate_speculative_options(&options, error));
+    options = aci_batcher_default_speculative_options_v1();
+    options.version++;
+    t.assert_true("unknown speculative option versions are rejected",
+                  !aci_batcher_validate_speculative_options(&options, error));
+}
+
+static void test_aci_batcher_dspark_policy_is_fail_closed(testing & t) {
+    temporary_gguf_file target("qwen3", LLAMA_FTYPE_MOSTLY_BF16, false);
+    temporary_gguf_file draft("dflash", LLAMA_FTYPE_MOSTLY_BF16, true, 7);
+
+    common_params params;
+    params.model.path = target.path.string();
+    params.n_gpu_layers = -1;
+
+    aci_batcher_speculative_options_v1 options = aci_batcher_default_speculative_options_v1();
+    std::string status;
+
+    const std::string draft_path = draft.path.string();
+    options.dspark_draft_path = draft_path.c_str();
+    t.assert_true("qualified CUDA target and DSpark draft enable DSpark",
+                  aci_batcher_configure_dspark(params, options, true, status));
+    t.assert_equal("qualified DSpark status is enabled", std::string("enabled"), status);
+    t.assert_equal("DSpark uses the trained seven-token block", 7, params.speculative.draft.n_max);
+    t.assert_true("DSpark replaces the speculative type",
+                  params.speculative.types == std::vector<common_speculative_type> {
+                      COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK });
+
+    params = common_params {};
+    params.model.path = target.path.string();
+    params.n_gpu_layers = -1;
+    t.assert_true("DSpark does not enable without local CUDA",
+                  !aci_batcher_configure_dspark(params, options, false, status));
+    t.assert_equal("missing CUDA reports a stable reason", std::string("local_cuda_unavailable"), status);
+
+    params.rpc_servers = "192.0.2.1:50052";
+    t.assert_true("DSpark does not enable for distributed execution",
+                  !aci_batcher_configure_dspark(params, options, true, status));
+    t.assert_equal("distributed execution reports a stable reason",
+                   std::string("distributed_execution_unsupported"), status);
+}
+
+static void test_aci_batcher_dspark_metadata_is_qualified(testing & t) {
+    temporary_gguf_file target("qwen3", LLAMA_FTYPE_MOSTLY_BF16, false);
+    temporary_gguf_file quantized_target("qwen3", LLAMA_FTYPE_MOSTLY_Q4_K_M, false);
+    temporary_gguf_file draft("dflash", LLAMA_FTYPE_MOSTLY_BF16, true, 7);
+    temporary_gguf_file plain_dflash("dflash", LLAMA_FTYPE_MOSTLY_BF16, false, 7);
+
+    const std::string draft_path = draft.path.string();
+    const std::string plain_dflash_path = plain_dflash.path.string();
+    aci_batcher_speculative_options_v1 options = aci_batcher_default_speculative_options_v1();
+    options.dspark_draft_path = draft_path.c_str();
+
+    common_params params;
+    params.model.path = quantized_target.path.string();
+    params.n_gpu_layers = -1;
+    std::string status;
+    t.assert_true("unqualified target quantization keeps DSpark disabled",
+                  !aci_batcher_configure_dspark(params, options, true, status));
+    t.assert_equal("unqualified quantization reports a stable reason",
+                   std::string("target_quantization_unqualified"), status);
+
+    params = common_params {};
+    params.model.path = target.path.string();
+    params.n_gpu_layers = -1;
+    options.dspark_draft_path = plain_dflash_path.c_str();
+    t.assert_true("plain DFlash metadata is not mistaken for DSpark",
+                  !aci_batcher_configure_dspark(params, options, true, status));
+    t.assert_equal("plain DFlash reports a stable reason", std::string("draft_not_dspark"), status);
 }
 
 static void test_prompt_cache_limit_resolution_is_exact(testing & t) {
@@ -1346,6 +1479,9 @@ int main() {
     t.test("speculative fit uses draft load params", test_speculative_fit_uses_draft_load_params);
     t.test("ACI batcher disables host prompt state", test_aci_batcher_embedded_state_is_disabled);
     t.test("ACI batcher prompt-state options stay bounded", test_aci_batcher_prompt_state_options_are_bounded);
+    t.test("ACI batcher DSpark options stay versioned", test_aci_batcher_dspark_options_are_versioned);
+    t.test("ACI batcher DSpark policy fails closed", test_aci_batcher_dspark_policy_is_fail_closed);
+    t.test("ACI batcher DSpark metadata is qualified", test_aci_batcher_dspark_metadata_is_qualified);
     t.test("prompt cache resolves exact fit limits", test_prompt_cache_limit_resolution_is_exact);
     t.test("prompt cache fit reserve follows host memory domain", test_prompt_cache_fit_reservation_uses_host_memory_domain);
     t.test("sidecar fit reservations follow target device order", test_sidecar_fit_reservations_follow_target_device_order);
