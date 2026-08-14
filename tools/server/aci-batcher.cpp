@@ -218,7 +218,70 @@ static bool model_path_layer_count(const std::string & path, uint32_t & n_layers
     return ok;
 }
 
-static bool model_path_dspark_target_supported(const std::string & path, std::string & status) {
+struct aci_dspark_target_metadata {
+    uint32_t embedding_length = 0;
+    uint32_t block_count = 0;
+    size_t vocab_size = 0;
+};
+
+static bool gguf_get_array_size_kv(
+        gguf_context * ctx,
+        const char * key,
+        enum gguf_type element_type,
+        size_t & size) {
+    const int key_id = gguf_find_key(ctx, key);
+    if (key_id < 0 || gguf_get_kv_type(ctx, key_id) != GGUF_TYPE_ARRAY ||
+            gguf_get_arr_type(ctx, key_id) != element_type) {
+        return false;
+    }
+    size = gguf_get_arr_n(ctx, key_id);
+    return true;
+}
+
+static bool gguf_get_positive_i32_array_max_kv(
+        gguf_context * ctx,
+        const char * key,
+        size_t & size,
+        uint32_t & max_value) {
+    const int key_id = gguf_find_key(ctx, key);
+    if (key_id < 0 || gguf_get_kv_type(ctx, key_id) != GGUF_TYPE_ARRAY ||
+            gguf_get_arr_type(ctx, key_id) != GGUF_TYPE_INT32) {
+        return false;
+    }
+
+    size = gguf_get_arr_n(ctx, key_id);
+    if (size == 0) {
+        return false;
+    }
+
+    const auto * values = static_cast<const int32_t *>(gguf_get_arr_data(ctx, key_id));
+    max_value = 0;
+    for (size_t i = 0; i < size; ++i) {
+        if (values[i] <= 0) {
+            return false;
+        }
+        max_value = std::max(max_value, static_cast<uint32_t>(values[i]));
+    }
+    return true;
+}
+
+static bool gguf_tensor_has_shape(
+        gguf_context * ctx,
+        const char * name,
+        int64_t ne0,
+        int64_t ne1) {
+    const int tensor_id = gguf_find_tensor(ctx, name);
+    if (tensor_id < 0) {
+        return false;
+    }
+    const int64_t * ne = gguf_get_tensor_ne(ctx, tensor_id);
+    return ne[0] == ne0 && ne[1] == ne1 && ne[2] == 1 && ne[3] == 1;
+}
+
+static bool model_path_dspark_target_supported(
+        const std::string & path,
+        aci_dspark_target_metadata & metadata,
+        std::string & status) {
     if (path.empty() || !string_ends_with(path, ".gguf")) {
         status = "target_not_gguf";
         return false;
@@ -238,16 +301,30 @@ static bool model_path_dspark_target_supported(const std::string & path, std::st
     uint32_t ftype = 0;
     const bool has_arch = gguf_get_string_kv(ctx, "general.architecture", arch);
     const bool has_ftype = gguf_get_u32_kv(ctx, "general.file_type", ftype);
-    gguf_free(ctx);
 
     if (!has_arch || arch != "qwen3") {
+        gguf_free(ctx);
         status = "target_architecture_unsupported";
         return false;
     }
     if (!has_ftype || (ftype != LLAMA_FTYPE_ALL_F32 &&
             ftype != LLAMA_FTYPE_MOSTLY_F16 &&
             ftype != LLAMA_FTYPE_MOSTLY_BF16)) {
+        gguf_free(ctx);
         status = "target_quantization_unqualified";
+        return false;
+    }
+
+    const bool has_embedding_length = gguf_get_u32_kv(
+        ctx, "qwen3.embedding_length", metadata.embedding_length);
+    const bool has_block_count = gguf_get_u32_kv(ctx, "qwen3.block_count", metadata.block_count);
+    const bool has_vocab = gguf_get_array_size_kv(
+        ctx, "tokenizer.ggml.tokens", GGUF_TYPE_STRING, metadata.vocab_size);
+    gguf_free(ctx);
+    if (!has_embedding_length || metadata.embedding_length == 0 ||
+            !has_block_count || metadata.block_count == 0 ||
+            !has_vocab || metadata.vocab_size == 0) {
+        status = "target_metadata_incomplete";
         return false;
     }
 
@@ -256,6 +333,7 @@ static bool model_path_dspark_target_supported(const std::string & path, std::st
 
 static bool model_path_dspark_draft_supported(
         const std::string & path,
+        const aci_dspark_target_metadata & target,
         uint32_t & block_size,
         std::string & status) {
     if (path.empty() || !string_ends_with(path, ".gguf")) {
@@ -276,19 +354,52 @@ static bool model_path_dspark_draft_supported(
     std::string arch;
     const bool has_arch = gguf_get_string_kv(ctx, "general.architecture", arch);
     const bool has_block_size = gguf_get_u32_kv(ctx, "dflash.block_size", block_size);
-    const bool has_markov_w1 = gguf_find_tensor(ctx, "markov_w1.weight") >= 0;
-    const bool has_markov_w2 = gguf_find_tensor(ctx, "markov_w2.weight") >= 0;
-    const bool has_conf_proj = gguf_find_tensor(ctx, "conf_proj.weight") >= 0;
-    gguf_free(ctx);
+    uint32_t embedding_length = 0;
+    const bool has_embedding_length = gguf_get_u32_kv(
+        ctx, "dflash.embedding_length", embedding_length);
+    size_t target_layer_count = 0;
+    uint32_t max_target_layer = 0;
+    const bool has_target_layers = gguf_get_positive_i32_array_max_kv(
+        ctx, "dflash.target_layers", target_layer_count, max_target_layer);
+    size_t vocab_size = 0;
+    const bool has_vocab = gguf_get_array_size_kv(
+        ctx, "tokenizer.ggml.tokens", GGUF_TYPE_STRING, vocab_size);
 
-    if (!has_arch || arch != "dflash" || !has_markov_w1 || !has_markov_w2 || !has_conf_proj) {
+    const int markov_w1_id = gguf_find_tensor(ctx, "markov_w1.weight");
+    const int64_t markov_rank = markov_w1_id < 0 ? 0 : gguf_get_tensor_ne(ctx, markov_w1_id)[0];
+    const bool head_dimensions_representable = markov_rank > 0 &&
+        markov_rank <= INT64_MAX - static_cast<int64_t>(embedding_length) &&
+        vocab_size <= static_cast<size_t>(INT64_MAX);
+    const bool head_shapes_valid = head_dimensions_representable &&
+        gguf_tensor_has_shape(
+            ctx, "markov_w1.weight", markov_rank, static_cast<int64_t>(vocab_size)) &&
+        gguf_tensor_has_shape(
+            ctx, "markov_w2.weight", markov_rank, static_cast<int64_t>(vocab_size)) &&
+        gguf_tensor_has_shape(ctx, "conf_proj.weight", embedding_length + markov_rank, 1);
+    const bool fc_shape_valid = embedding_length > 0 && target_layer_count > 0 &&
+        target_layer_count <= static_cast<size_t>(INT64_MAX / target.embedding_length) &&
+        gguf_tensor_has_shape(ctx, "fc.weight",
+            static_cast<int64_t>(target_layer_count * target.embedding_length), embedding_length);
+
+    if (!has_arch || arch != "dflash" || !head_shapes_valid) {
+        gguf_free(ctx);
         status = "draft_not_dspark";
         return false;
     }
     if (!has_block_size || block_size == 0) {
+        gguf_free(ctx);
         status = "draft_block_size_invalid";
         return false;
     }
+    if (!has_embedding_length || !has_target_layers || !has_vocab ||
+            embedding_length != target.embedding_length || vocab_size != target.vocab_size ||
+            max_target_layer > target.block_count || !fc_shape_valid) {
+        gguf_free(ctx);
+        status = "target_draft_incompatible";
+        return false;
+    }
+
+    gguf_free(ctx);
 
     return true;
 }
@@ -339,12 +450,13 @@ bool aci_batcher_configure_dspark(
         status = "local_cuda_unavailable";
         return false;
     }
-    if (!model_path_dspark_target_supported(params.model.path, status)) {
+    aci_dspark_target_metadata target_metadata;
+    if (!model_path_dspark_target_supported(params.model.path, target_metadata, status)) {
         return false;
     }
 
     uint32_t block_size = 0;
-    if (!model_path_dspark_draft_supported(draft_path, block_size, status)) {
+    if (!model_path_dspark_draft_supported(draft_path, target_metadata, block_size, status)) {
         return false;
     }
 

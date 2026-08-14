@@ -456,7 +456,8 @@ struct temporary_gguf_file {
             const std::string & architecture,
             enum llama_ftype ftype,
             bool dspark_tensors,
-            uint32_t block_size = 0) {
+            uint32_t block_size = 0,
+            uint32_t embedding_length = 4) {
         static std::atomic<uint64_t> sequence { 0 };
         path = std::filesystem::temp_directory_path() /
             ("aci-dspark-test-" + std::to_string(sequence.fetch_add(1)) + ".gguf");
@@ -464,6 +465,16 @@ struct temporary_gguf_file {
         gguf_context * gguf = gguf_init_empty();
         gguf_set_val_str(gguf, "general.architecture", architecture.c_str());
         gguf_set_val_u32(gguf, "general.file_type", static_cast<uint32_t>(ftype));
+        const char * tokens[] = { "a", "b", "c", "d", "e", "f", "g", "h" };
+        gguf_set_arr_str(gguf, "tokenizer.ggml.tokens", tokens, 8);
+        if (architecture == "qwen3") {
+            gguf_set_val_u32(gguf, "qwen3.embedding_length", embedding_length);
+            gguf_set_val_u32(gguf, "qwen3.block_count", 4);
+        } else if (architecture == "dflash") {
+            const int32_t target_layers[] = { 1, 3 };
+            gguf_set_val_u32(gguf, "dflash.embedding_length", embedding_length);
+            gguf_set_arr_data(gguf, "dflash.target_layers", GGUF_TYPE_INT32, target_layers, 2);
+        }
         if (block_size > 0) {
             gguf_set_val_u32(gguf, "dflash.block_size", block_size);
         }
@@ -471,13 +482,22 @@ struct temporary_gguf_file {
         ggml_context * tensor_ctx = nullptr;
         if (dspark_tensors) {
             ggml_init_params init_params {};
-            init_params.mem_size = 4096;
+            init_params.mem_size = 8192;
             tensor_ctx = ggml_init(init_params);
-            for (const char * name : { "markov_w1.weight", "markov_w2.weight", "conf_proj.weight" }) {
-                ggml_tensor * tensor = ggml_new_tensor_2d(tensor_ctx, GGML_TYPE_F32, 1, 1);
-                ggml_set_name(tensor, name);
-                gguf_add_tensor(gguf, tensor);
-            }
+            ggml_tensor * markov_w1 = ggml_new_tensor_2d(tensor_ctx, GGML_TYPE_F32, 2, 8);
+            ggml_tensor * markov_w2 = ggml_new_tensor_2d(tensor_ctx, GGML_TYPE_F32, 2, 8);
+            ggml_tensor * conf_proj = ggml_new_tensor_2d(
+                tensor_ctx, GGML_TYPE_F32, embedding_length + 2, 1);
+            ggml_tensor * fc = ggml_new_tensor_2d(
+                tensor_ctx, GGML_TYPE_F32, embedding_length * 2, embedding_length);
+            ggml_set_name(markov_w1, "markov_w1.weight");
+            ggml_set_name(markov_w2, "markov_w2.weight");
+            ggml_set_name(conf_proj, "conf_proj.weight");
+            ggml_set_name(fc, "fc.weight");
+            gguf_add_tensor(gguf, markov_w1);
+            gguf_add_tensor(gguf, markov_w2);
+            gguf_add_tensor(gguf, conf_proj);
+            gguf_add_tensor(gguf, fc);
         }
 
         gguf_write_to_file(gguf, path.string().c_str(), false);
@@ -554,6 +574,7 @@ static void test_aci_batcher_dspark_metadata_is_qualified(testing & t) {
     temporary_gguf_file target("qwen3", LLAMA_FTYPE_MOSTLY_BF16, false);
     temporary_gguf_file quantized_target("qwen3", LLAMA_FTYPE_MOSTLY_Q4_K_M, false);
     temporary_gguf_file draft("dflash", LLAMA_FTYPE_MOSTLY_BF16, true, 7);
+    temporary_gguf_file wrong_size_draft("dflash", LLAMA_FTYPE_MOSTLY_BF16, true, 7, 2);
     temporary_gguf_file plain_dflash("dflash", LLAMA_FTYPE_MOSTLY_BF16, false, 7);
 
     const std::string draft_path = draft.path.string();
@@ -577,6 +598,13 @@ static void test_aci_batcher_dspark_metadata_is_qualified(testing & t) {
     t.assert_true("plain DFlash metadata is not mistaken for DSpark",
                   !aci_batcher_configure_dspark(params, options, true, status));
     t.assert_equal("plain DFlash reports a stable reason", std::string("draft_not_dspark"), status);
+
+    const std::string wrong_size_draft_path = wrong_size_draft.path.string();
+    options.dspark_draft_path = wrong_size_draft_path.c_str();
+    t.assert_true("a DSpark draft trained for a different target stays disabled",
+                  !aci_batcher_configure_dspark(params, options, true, status));
+    t.assert_equal("target and draft mismatch reports a stable reason",
+                   std::string("target_draft_incompatible"), status);
 }
 
 static void test_prompt_cache_limit_resolution_is_exact(testing & t) {
