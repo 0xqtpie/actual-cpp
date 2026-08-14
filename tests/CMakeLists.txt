@@ -276,6 +276,10 @@ target_include_directories(test-aci-batcher-chat PRIVATE ${PROJECT_SOURCE_DIR}/t
 target_link_libraries(test-aci-batcher-chat PRIVATE server-context)
 set_tests_properties(test-aci-batcher-chat PROPERTIES FIXTURES_REQUIRED test-download-model)
 
+llama_build(test-aci-batcher-dspark.cpp)
+target_include_directories(test-aci-batcher-dspark PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+target_link_libraries(test-aci-batcher-dspark PRIVATE server-context)
+
 llama_build_and_test(test-thread-safety.cpp ARGS -m "${MODEL_DEST}" -ngl 99 -p "The meaning of life is" -n 128 -c 256 -ub 32 -np 4 -t 2)
 set_tests_properties(test-thread-safety PROPERTIES FIXTURES_REQUIRED test-download-model)
 

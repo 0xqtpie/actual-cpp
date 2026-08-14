@@ -1,6 +1,7 @@
 #include "aci-batcher.h"
 
 #include "common.h"
+#include "ggml-backend.h"
 #include "gguf.h"
 #include "server-context.h"
 
@@ -30,7 +31,7 @@ using json = nlohmann::ordered_json;
 
 struct aci_batcher {
     common_params params;
-    server_context ctx_server;
+    std::unique_ptr<server_context> ctx_server = std::make_unique<server_context>();
     std::unique_ptr<server_routes> routes;
     std::thread loop_thread;
     std::atomic<bool> stopping { false };
@@ -58,6 +59,8 @@ struct aci_batcher {
     bool supports_vision = false;
     bool supports_audio = false;
     bool supports_video = false;
+    std::string speculative_mode = "none";
+    std::string dspark_status = "not_configured";
 };
 
 static char * aci_strdup(const std::string & value) {
@@ -213,6 +216,256 @@ static bool model_path_layer_count(const std::string & path, uint32_t & n_layers
               gguf_get_u32_kv(ctx, arch + ".block_count", n_layers);
     gguf_free(ctx);
     return ok;
+}
+
+struct aci_dspark_target_metadata {
+    uint32_t embedding_length = 0;
+    uint32_t block_count = 0;
+    size_t vocab_size = 0;
+};
+
+static bool gguf_get_array_size_kv(
+        gguf_context * ctx,
+        const char * key,
+        enum gguf_type element_type,
+        size_t & size) {
+    const int key_id = gguf_find_key(ctx, key);
+    if (key_id < 0 || gguf_get_kv_type(ctx, key_id) != GGUF_TYPE_ARRAY ||
+            gguf_get_arr_type(ctx, key_id) != element_type) {
+        return false;
+    }
+    size = gguf_get_arr_n(ctx, key_id);
+    return true;
+}
+
+static bool gguf_get_positive_i32_array_max_kv(
+        gguf_context * ctx,
+        const char * key,
+        size_t & size,
+        uint32_t & max_value) {
+    const int key_id = gguf_find_key(ctx, key);
+    if (key_id < 0 || gguf_get_kv_type(ctx, key_id) != GGUF_TYPE_ARRAY ||
+            gguf_get_arr_type(ctx, key_id) != GGUF_TYPE_INT32) {
+        return false;
+    }
+
+    size = gguf_get_arr_n(ctx, key_id);
+    if (size == 0) {
+        return false;
+    }
+
+    const auto * values = static_cast<const int32_t *>(gguf_get_arr_data(ctx, key_id));
+    max_value = 0;
+    for (size_t i = 0; i < size; ++i) {
+        if (values[i] <= 0) {
+            return false;
+        }
+        max_value = std::max(max_value, static_cast<uint32_t>(values[i]));
+    }
+    return true;
+}
+
+static bool gguf_tensor_has_shape(
+        gguf_context * ctx,
+        const char * name,
+        int64_t ne0,
+        int64_t ne1) {
+    const int tensor_id = gguf_find_tensor(ctx, name);
+    if (tensor_id < 0) {
+        return false;
+    }
+    const int64_t * ne = gguf_get_tensor_ne(ctx, tensor_id);
+    return ne[0] == ne0 && ne[1] == ne1 && ne[2] == 1 && ne[3] == 1;
+}
+
+static bool model_path_dspark_target_supported(
+        const std::string & path,
+        aci_dspark_target_metadata & metadata,
+        std::string & status) {
+    if (path.empty() || !string_ends_with(path, ".gguf")) {
+        status = "target_not_gguf";
+        return false;
+    }
+
+    gguf_init_params params {};
+    params.no_alloc = true;
+    params.ctx      = nullptr;
+
+    gguf_context * ctx = gguf_init_from_file(path.c_str(), params);
+    if (ctx == nullptr) {
+        status = "target_metadata_unreadable";
+        return false;
+    }
+
+    std::string arch;
+    uint32_t ftype = 0;
+    const bool has_arch = gguf_get_string_kv(ctx, "general.architecture", arch);
+    const bool has_ftype = gguf_get_u32_kv(ctx, "general.file_type", ftype);
+
+    if (!has_arch || arch != "qwen3") {
+        gguf_free(ctx);
+        status = "target_architecture_unsupported";
+        return false;
+    }
+    if (!has_ftype || (ftype != LLAMA_FTYPE_ALL_F32 &&
+            ftype != LLAMA_FTYPE_MOSTLY_F16 &&
+            ftype != LLAMA_FTYPE_MOSTLY_BF16)) {
+        gguf_free(ctx);
+        status = "target_quantization_unqualified";
+        return false;
+    }
+
+    const bool has_embedding_length = gguf_get_u32_kv(
+        ctx, "qwen3.embedding_length", metadata.embedding_length);
+    const bool has_block_count = gguf_get_u32_kv(ctx, "qwen3.block_count", metadata.block_count);
+    const bool has_vocab = gguf_get_array_size_kv(
+        ctx, "tokenizer.ggml.tokens", GGUF_TYPE_STRING, metadata.vocab_size);
+    gguf_free(ctx);
+    if (!has_embedding_length || metadata.embedding_length == 0 ||
+            !has_block_count || metadata.block_count == 0 ||
+            !has_vocab || metadata.vocab_size == 0) {
+        status = "target_metadata_incomplete";
+        return false;
+    }
+
+    return true;
+}
+
+static bool model_path_dspark_draft_supported(
+        const std::string & path,
+        const aci_dspark_target_metadata & target,
+        uint32_t & block_size,
+        std::string & status) {
+    if (path.empty() || !string_ends_with(path, ".gguf")) {
+        status = "draft_not_gguf";
+        return false;
+    }
+
+    gguf_init_params params {};
+    params.no_alloc = true;
+    params.ctx      = nullptr;
+
+    gguf_context * ctx = gguf_init_from_file(path.c_str(), params);
+    if (ctx == nullptr) {
+        status = "draft_metadata_unreadable";
+        return false;
+    }
+
+    std::string arch;
+    const bool has_arch = gguf_get_string_kv(ctx, "general.architecture", arch);
+    const bool has_block_size = gguf_get_u32_kv(ctx, "dflash.block_size", block_size);
+    uint32_t embedding_length = 0;
+    const bool has_embedding_length = gguf_get_u32_kv(
+        ctx, "dflash.embedding_length", embedding_length);
+    size_t target_layer_count = 0;
+    uint32_t max_target_layer = 0;
+    const bool has_target_layers = gguf_get_positive_i32_array_max_kv(
+        ctx, "dflash.target_layers", target_layer_count, max_target_layer);
+    size_t vocab_size = 0;
+    const bool has_vocab = gguf_get_array_size_kv(
+        ctx, "tokenizer.ggml.tokens", GGUF_TYPE_STRING, vocab_size);
+
+    const int markov_w1_id = gguf_find_tensor(ctx, "markov_w1.weight");
+    const int64_t markov_rank = markov_w1_id < 0 ? 0 : gguf_get_tensor_ne(ctx, markov_w1_id)[0];
+    const bool head_dimensions_representable = markov_rank > 0 &&
+        markov_rank <= INT64_MAX - static_cast<int64_t>(embedding_length) &&
+        vocab_size <= static_cast<size_t>(INT64_MAX);
+    const bool head_shapes_valid = head_dimensions_representable &&
+        gguf_tensor_has_shape(
+            ctx, "markov_w1.weight", markov_rank, static_cast<int64_t>(vocab_size)) &&
+        gguf_tensor_has_shape(
+            ctx, "markov_w2.weight", markov_rank, static_cast<int64_t>(vocab_size)) &&
+        gguf_tensor_has_shape(ctx, "conf_proj.weight", embedding_length + markov_rank, 1);
+    const bool fc_shape_valid = embedding_length > 0 && target_layer_count > 0 &&
+        target_layer_count <= static_cast<size_t>(INT64_MAX / target.embedding_length) &&
+        gguf_tensor_has_shape(ctx, "fc.weight",
+            static_cast<int64_t>(target_layer_count * target.embedding_length), embedding_length);
+
+    if (!has_arch || arch != "dflash" || !head_shapes_valid) {
+        gguf_free(ctx);
+        status = "draft_not_dspark";
+        return false;
+    }
+    if (!has_block_size || block_size == 0) {
+        gguf_free(ctx);
+        status = "draft_block_size_invalid";
+        return false;
+    }
+    if (!has_embedding_length || !has_target_layers || !has_vocab ||
+            embedding_length != target.embedding_length || vocab_size != target.vocab_size ||
+            max_target_layer > target.block_count || !fc_shape_valid) {
+        gguf_free(ctx);
+        status = "target_draft_incompatible";
+        return false;
+    }
+
+    gguf_free(ctx);
+
+    return true;
+}
+
+static bool aci_batcher_has_local_cuda_device() {
+    if (ggml_backend_reg_count() == 0) {
+        ggml_backend_load_all();
+    }
+
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        ggml_backend_dev_t device = ggml_backend_dev_get(i);
+        const auto type = ggml_backend_dev_type(device);
+        if (type != GGML_BACKEND_DEVICE_TYPE_GPU && type != GGML_BACKEND_DEVICE_TYPE_IGPU) {
+            continue;
+        }
+
+        const ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(device);
+        const char * name = reg == nullptr ? nullptr : ggml_backend_reg_name(reg);
+        if (name != nullptr && std::strcmp(name, "CUDA") == 0) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+bool aci_batcher_configure_dspark(
+        common_params & params,
+        const aci_batcher_speculative_options_v1 & options,
+        bool has_local_cuda_device,
+        std::string & status) {
+    const std::string draft_path = options.dspark_draft_path == nullptr
+        ? ""
+        : options.dspark_draft_path;
+    if (draft_path.empty()) {
+        status = "not_configured";
+        return false;
+    }
+    if (params.n_gpu_layers == 0) {
+        status = "gpu_offload_disabled";
+        return false;
+    }
+    if (!params.rpc_servers.empty()) {
+        status = "distributed_execution_unsupported";
+        return false;
+    }
+    if (!has_local_cuda_device) {
+        status = "local_cuda_unavailable";
+        return false;
+    }
+    aci_dspark_target_metadata target_metadata;
+    if (!model_path_dspark_target_supported(params.model.path, target_metadata, status)) {
+        return false;
+    }
+
+    uint32_t block_size = 0;
+    if (!model_path_dspark_draft_supported(draft_path, target_metadata, block_size, status)) {
+        return false;
+    }
+
+    params.speculative.types = { COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK };
+    params.speculative.draft.mparams.path = draft_path;
+    params.speculative.draft.n_max = static_cast<int32_t>(std::min<uint32_t>(block_size, 7));
+    params.speculative.draft.n_min = 0;
+    status = "enabled";
+    return true;
 }
 
 static void configure_mtp_if_supported(common_params & params, const char * mtp_draft_path, int32_t n_rs_seq) {
@@ -443,6 +696,14 @@ aci_batcher_prompt_state_options_v1 aci_batcher_default_prompt_state_options_v1(
     return options;
 }
 
+aci_batcher_speculative_options_v1 aci_batcher_default_speculative_options_v1(void) {
+    aci_batcher_speculative_options_v1 options {};
+    options.struct_size = sizeof(options);
+    options.version = ACI_BATCHER_SPECULATIVE_OPTIONS_VERSION_1;
+    options.dspark_draft_path = nullptr;
+    return options;
+}
+
 bool aci_batcher_validate_prompt_state_options(
         const aci_batcher_prompt_state_options_v1 * options,
         std::string & error) {
@@ -480,9 +741,29 @@ bool aci_batcher_validate_prompt_state_options(
     return true;
 }
 
-aci_batcher * aci_batcher_init_with_options_v1(
+bool aci_batcher_validate_speculative_options(
+        const aci_batcher_speculative_options_v1 * options,
+        std::string & error) {
+    if (options == nullptr) {
+        error = "speculative options are null";
+        return false;
+    }
+    if (options->struct_size < sizeof(aci_batcher_speculative_options_v1)) {
+        error = "speculative options struct is too small";
+        return false;
+    }
+    if (options->version != ACI_BATCHER_SPECULATIVE_OPTIONS_VERSION_1) {
+        error = "unsupported speculative options version";
+        return false;
+    }
+    error.clear();
+    return true;
+}
+
+aci_batcher * aci_batcher_init_with_options_v2(
         const aci_batcher_params * params_in,
-        const aci_batcher_prompt_state_options_v1 * options) {
+        const aci_batcher_prompt_state_options_v1 * prompt_state_options,
+        const aci_batcher_speculative_options_v1 * speculative_options) {
     if (params_in == nullptr || params_in->model_path == nullptr || params_in->model_path[0] == '\0') {
         return nullptr;
     }
@@ -490,12 +771,27 @@ aci_batcher * aci_batcher_init_with_options_v1(
     std::unique_ptr<aci_batcher> batcher(new aci_batcher());
 
     std::string error;
-    if (!aci_batcher_validate_prompt_state_options(options, error)) {
+    if (!aci_batcher_validate_prompt_state_options(prompt_state_options, error)) {
+        aci_batcher_set_error(batcher.get(), error);
+        return batcher.release();
+    }
+    if (!aci_batcher_validate_speculative_options(speculative_options, error)) {
         aci_batcher_set_error(batcher.get(), error);
         return batcher.release();
     }
 
-    batcher->params = aci_batcher_common_params(*params_in, *options);
+    batcher->params = aci_batcher_common_params(*params_in, *prompt_state_options);
+    const common_params fallback_params = batcher->params;
+    const bool dspark_configured = aci_batcher_configure_dspark(
+        batcher->params, *speculative_options, aci_batcher_has_local_cuda_device(), batcher->dspark_status);
+    if (speculative_options->dspark_draft_path != nullptr &&
+            speculative_options->dspark_draft_path[0] != '\0') {
+        if (dspark_configured) {
+            LOG_INF("%s: DSpark activation status: %s\n", __func__, batcher->dspark_status.c_str());
+        } else {
+            LOG_WRN("%s: DSpark disabled: %s\n", __func__, batcher->dspark_status.c_str());
+        }
+    }
 
     if (!register_rpc_servers_for_batcher(batcher->params, error)) {
         aci_batcher_set_error(batcher.get(), error);
@@ -517,30 +813,58 @@ aci_batcher * aci_batcher_init_with_options_v1(
         return batcher.release();
     }
 
-    if (!batcher->ctx_server.load_model(batcher->params)) {
-        aci_batcher_set_error(batcher.get(), "server_context failed to load model");
-        return batcher.release();
+    if (!batcher->ctx_server->load_model(batcher->params)) {
+        if (!dspark_configured) {
+            aci_batcher_set_error(batcher.get(), "server_context failed to load model");
+            return batcher.release();
+        }
+
+        LOG_WRN("%s: DSpark load failed; retrying without DSpark\n", __func__);
+        batcher->dspark_status = "load_failed_fallback";
+        batcher->params = fallback_params;
+        batcher->ctx_server = std::make_unique<server_context>();
+        if (!batcher->ctx_server->load_model(batcher->params)) {
+            aci_batcher_set_error(batcher.get(), "server_context failed to load model after DSpark fallback");
+            return batcher.release();
+        }
     }
 
-    llama_context * ctx = batcher->ctx_server.get_llama_context();
+    if (dspark_configured && batcher->dspark_status == "enabled") {
+        batcher->speculative_mode = "dspark";
+    } else if (std::find(
+            batcher->params.speculative.types.begin(),
+            batcher->params.speculative.types.end(),
+            COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != batcher->params.speculative.types.end()) {
+        batcher->speculative_mode = "mtp";
+    }
+
+    llama_context * ctx = batcher->ctx_server->get_llama_context();
     if (ctx == nullptr) {
         aci_batcher_set_error(batcher.get(), "server_context loaded without a context");
         return batcher.release();
     }
 
     batcher->context_length = llama_n_ctx(ctx);
-    const auto meta = batcher->ctx_server.get_meta();
+    const auto meta = batcher->ctx_server->get_meta();
     batcher->supports_reasoning = meta.chat_params.enable_thinking;
     batcher->supports_vision = meta.has_inp_image;
     batcher->supports_audio = meta.has_inp_audio;
     batcher->supports_video = meta.has_inp_video;
-    batcher->routes = std::make_unique<server_routes>(batcher->params, batcher->ctx_server);
-    batcher->routes->update_meta(batcher->ctx_server);
+    batcher->routes = std::make_unique<server_routes>(batcher->params, *batcher->ctx_server);
+    batcher->routes->update_meta(*batcher->ctx_server);
     batcher->loop_thread = std::thread([ptr = batcher.get()]() {
-        ptr->ctx_server.start_loop();
+        ptr->ctx_server->start_loop();
     });
 
     return batcher.release();
+}
+
+aci_batcher * aci_batcher_init_with_options_v1(
+        const aci_batcher_params * params_in,
+        const aci_batcher_prompt_state_options_v1 * options) {
+    const aci_batcher_speculative_options_v1 speculative_options =
+        aci_batcher_default_speculative_options_v1();
+    return aci_batcher_init_with_options_v2(params_in, options, &speculative_options);
 }
 
 aci_batcher * aci_batcher_init(const aci_batcher_params * params_in) {
@@ -705,6 +1029,14 @@ bool aci_batcher_supports_video(const aci_batcher * batcher) {
     return batcher ? batcher->supports_video : false;
 }
 
+const char * aci_batcher_speculative_mode(const aci_batcher * batcher) {
+    return batcher ? batcher->speculative_mode.c_str() : "none";
+}
+
+const char * aci_batcher_dspark_status(const aci_batcher * batcher) {
+    return batcher ? batcher->dspark_status.c_str() : "not_initialized";
+}
+
 bool aci_batcher_get_prompt_state_stats_v1(
         const aci_batcher * batcher,
         aci_batcher_prompt_state_stats_v1 * stats) {
@@ -719,7 +1051,7 @@ bool aci_batcher_get_prompt_state_stats_v1(
         return false;
     }
 
-    const server_prompt_state_stats snapshot = batcher->ctx_server.get_prompt_state_stats();
+    const server_prompt_state_stats snapshot = batcher->ctx_server->get_prompt_state_stats();
     aci_batcher_prompt_state_stats_v1 result {};
     result.struct_size = sizeof(result);
     result.version = ACI_BATCHER_PROMPT_STATE_STATS_VERSION_1;
@@ -740,7 +1072,7 @@ int32_t aci_batcher_count_text_tokens(aci_batcher * batcher, const char * text) 
     if (!batcher || !text) {
         return -1;
     }
-    llama_context * ctx = batcher->ctx_server.get_llama_context();
+    llama_context * ctx = batcher->ctx_server->get_llama_context();
     if (ctx == nullptr) {
         return -1;
     }
@@ -768,7 +1100,7 @@ void aci_batcher_free(aci_batcher * batcher) {
     // (1s), so this makes the drain below bounded rather than waiting for the full
     // generation to finish.
     batcher->stopping.store(true, std::memory_order_seq_cst);
-    batcher->ctx_server.terminate();
+    batcher->ctx_server->terminate();
     if (batcher->loop_thread.joinable()) {
         batcher->loop_thread.join();
     }
