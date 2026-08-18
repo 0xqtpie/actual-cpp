@@ -113,6 +113,38 @@ typedef struct aci_batcher_prompt_state_stats_v1 {
     uint64_t kv_capacity_bytes;
 } aci_batcher_prompt_state_stats_v1;
 
+#define ACI_BATCHER_KV_OCCUPANCY_STATS_VERSION_1 1u
+
+/**
+ * KV-cell occupancy snapshot availability.
+ *
+ * Counts are meaningful only when availability is AVAILABLE. UNAVAILABLE is
+ * returned before initialization and after the scheduler releases its
+ * contexts. UNSUPPORTED means an active context has no authoritative cell
+ * accounting. Non-available snapshots return zero counts.
+ */
+enum aci_batcher_kv_occupancy_availability {
+    ACI_BATCHER_KV_OCCUPANCY_UNAVAILABLE = 0,
+    ACI_BATCHER_KV_OCCUPANCY_AVAILABLE   = 1,
+    ACI_BATCHER_KV_OCCUPANCY_UNSUPPORTED = 2,
+};
+
+/**
+ * Thread-safe logical KV-cell occupancy snapshot.
+ *
+ * Set struct_size to sizeof(aci_batcher_kv_occupancy_stats_v1) and version to
+ * ACI_BATCHER_KV_OCCUPANCY_STATS_VERSION_1 before calling the getter. The
+ * getter writes reserved as zero; callers must ignore it.
+ */
+typedef struct aci_batcher_kv_occupancy_stats_v1 {
+    uint32_t struct_size;
+    uint32_t version;
+    uint32_t availability;
+    uint32_t reserved;
+    uint64_t occupied_cells;
+    uint64_t capacity_cells;
+} aci_batcher_kv_occupancy_stats_v1;
+
 /** Streaming delta types. */
 enum aci_delta_type {
     ACI_DELTA_TEXT       = 0,  // content text
@@ -295,6 +327,19 @@ ACI_BATCHER_API bool aci_batcher_get_prompt_state_stats_v1(
     aci_batcher_prompt_state_stats_v1 * stats
 );
 
+/**
+ * Read a thread-safe KV-cell occupancy snapshot.
+ *
+ * The caller must initialize stats->struct_size and stats->version for v1.
+ * Returns false only when batcher or stats is null, or the supplied size or
+ * version is invalid; false leaves stats untouched. A true return represents
+ * AVAILABLE, UNAVAILABLE, or UNSUPPORTED explicitly through availability.
+ */
+ACI_BATCHER_API bool aci_batcher_get_kv_occupancy_stats_v1(
+    const aci_batcher * batcher,
+    aci_batcher_kv_occupancy_stats_v1 * stats
+);
+
 /** Count tokens for plain text with the loaded model vocabulary. */
 ACI_BATCHER_API int32_t aci_batcher_count_text_tokens(aci_batcher * batcher, const char * text);
 
@@ -314,7 +359,8 @@ ACI_BATCHER_API const char * aci_batcher_last_error(const aci_batcher * batcher)
  * MUST NOT call any other `aci_batcher_*` function on it after `aci_batcher_free`
  * returns. (The other read-only accessors — `aci_batcher_context_length`,
  * `aci_batcher_supports_*`, `aci_batcher_last_error`,
- * `aci_batcher_count_text_tokens`, `aci_batcher_get_prompt_state_stats_v1` — are
+ * `aci_batcher_count_text_tokens`, `aci_batcher_get_prompt_state_stats_v1`,
+ * `aci_batcher_get_kv_occupancy_stats_v1` — are
  * not drained by `aci_batcher_free`; the caller must ensure they are not called
  * concurrently with or after `aci_batcher_free`.)
  */

@@ -32,6 +32,7 @@
 #include <cinttypes>
 #include <exception>
 #include <memory>
+#include <mutex>
 #include <filesystem>
 #include <utility>
 #include <fstream>
@@ -1195,6 +1196,7 @@ private:
 
     std::unique_ptr<server_prompt_cache> prompt_cache;
     std::atomic<uint64_t> kv_capacity_bytes { 0 };
+    server_kv_occupancy_stats_store kv_occupancy;
 
     server_metrics metrics;
 
@@ -1227,6 +1229,7 @@ private:
         mctx = nullptr;
 
         kv_capacity_bytes.store(0, std::memory_order_release);
+        kv_occupancy.publish({});
     }
 
     bool update_kv_capacity() {
@@ -1256,6 +1259,21 @@ private:
 
         kv_capacity_bytes.store(static_cast<uint64_t>(total), std::memory_order_release);
         return true;
+    }
+
+    void update_kv_occupancy() {
+        if (ctx_tgt == nullptr) {
+            kv_occupancy.publish({});
+            return;
+        }
+
+        // The scheduler owns both contexts; target and draft storage are separate pools.
+        const llama_memory_kv_occupancy target = llama_get_kv_occupancy(ctx_tgt);
+        const llama_memory_kv_occupancy draft = ctx_dft == nullptr
+            ? llama_memory_kv_occupancy {}
+            : llama_get_kv_occupancy(ctx_dft);
+        kv_occupancy.publish(server_kv_occupancy_from_contexts(
+            target, ctx_dft == nullptr ? nullptr : &draft));
     }
 
     void handle_sleeping_state(bool new_state) {
@@ -1904,6 +1922,7 @@ private:
         if (!update_kv_capacity()) {
             return false;
         }
+        update_kv_occupancy();
 
         for (int i = 0; i < params_base.n_parallel; i++) {
             server_slot & slot = slots[i];
@@ -2024,6 +2043,7 @@ private:
         });
         queue_tasks.on_update_slots([this]() {
             update_slots();
+            update_kv_occupancy();
         });
         queue_tasks.on_sleeping_state([this](bool sleeping) {
             handle_sleeping_state(sleeping);
@@ -4631,6 +4651,36 @@ server_prompt_state_stats server_context::get_prompt_state_stats() const {
     }
     result.kv_capacity_bytes = impl->kv_capacity_bytes.load(std::memory_order_acquire);
     return result;
+}
+
+void server_kv_occupancy_stats_store::publish(server_kv_occupancy_stats new_value) {
+    std::lock_guard<std::mutex> lock(mutex);
+    value = new_value;
+}
+
+server_kv_occupancy_stats server_kv_occupancy_stats_store::read() const {
+    std::lock_guard<std::mutex> lock(mutex);
+    return value;
+}
+
+server_kv_occupancy_stats server_kv_occupancy_from_contexts(
+        const llama_memory_kv_occupancy & target,
+        const llama_memory_kv_occupancy * draft) {
+    llama_memory_kv_occupancy total = llama_memory_kv_occupancy::supported_cells(0, 0);
+    total.add(target);
+    if (draft != nullptr) {
+        total.add(*draft);
+    }
+
+    if (!total.supported) {
+        return { SERVER_KV_OCCUPANCY_UNSUPPORTED, 0, 0 };
+    }
+
+    return { SERVER_KV_OCCUPANCY_AVAILABLE, total.occupied_cells, total.capacity_cells };
+}
+
+server_kv_occupancy_stats server_context::get_kv_occupancy_stats() const {
+    return impl->kv_occupancy.read();
 }
 
 // generator-like API for HTTP response generation

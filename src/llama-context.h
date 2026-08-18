@@ -73,6 +73,8 @@ struct llama_context {
 
     llama_memory_t get_memory() const;
 
+    llama_memory_kv_occupancy get_kv_occupancy() const;
+
     // return true if the memory was updated
     bool memory_update(bool optimize);
 
