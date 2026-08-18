@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <string>
 #include <vector>
@@ -20,6 +21,35 @@ struct server_prompt_state_stats {
     uint64_t live_checkpoint_bytes = 0;
     uint64_t kv_capacity_bytes = 0;
 };
+
+enum server_kv_occupancy_availability {
+    SERVER_KV_OCCUPANCY_UNAVAILABLE = 0,
+    SERVER_KV_OCCUPANCY_AVAILABLE   = 1,
+    SERVER_KV_OCCUPANCY_UNSUPPORTED = 2,
+};
+
+struct server_kv_occupancy_stats {
+    uint32_t availability = SERVER_KV_OCCUPANCY_UNAVAILABLE;
+    uint64_t occupied_cells = 0;
+    uint64_t capacity_cells = 0;
+};
+
+class server_kv_occupancy_stats_store {
+public:
+    void publish(server_kv_occupancy_stats value);
+    server_kv_occupancy_stats read() const;
+
+private:
+    // Publish the logical pair under one lock so readers never mix updates.
+    mutable std::mutex mutex;
+    server_kv_occupancy_stats value;
+};
+
+struct llama_memory_kv_occupancy;
+
+server_kv_occupancy_stats server_kv_occupancy_from_contexts(
+        const llama_memory_kv_occupancy & target,
+        const llama_memory_kv_occupancy * draft);
 
 struct server_fit_memory_reservation {
     ggml_backend_dev_t device;
@@ -196,6 +226,8 @@ struct server_context {
     // Thread-safe while the context is alive. Embedded callers keep context
     // checkpoints disabled, so live_checkpoint_bytes is exactly zero.
     server_prompt_state_stats get_prompt_state_stats() const;
+
+    server_kv_occupancy_stats get_kv_occupancy_stats() const;
 
     // note: must be set before load_model() is called
     void set_state_callback(server_state_callback_t callback);

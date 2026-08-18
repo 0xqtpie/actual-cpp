@@ -9,11 +9,14 @@
 #include "server-task.h"
 #include "speculative.h"
 
+#include "../src/llama-memory.h"
+
 #include <atomic>
 #include <filesystem>
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 static std::vector<std::string> event_names(const json & events) {
@@ -366,6 +369,13 @@ static void test_aci_batcher_embedded_state_is_disabled(testing & t) {
                   "prompt-state options v1 must have a fixed C layout");
     static_assert(sizeof(aci_batcher_prompt_state_stats_v1) == 80,
                   "prompt-state stats v1 must have a fixed C layout");
+    static_assert(sizeof(aci_batcher_kv_occupancy_stats_v1) == 32,
+                  "KV occupancy stats v1 must have a fixed C layout");
+    static_assert(ACI_BATCHER_KV_OCCUPANCY_UNAVAILABLE == 0,
+                  "zeroed KV occupancy snapshots must be unavailable");
+    static_assert(ACI_BATCHER_KV_OCCUPANCY_AVAILABLE == 1 &&
+                  ACI_BATCHER_KV_OCCUPANCY_UNSUPPORTED == 2,
+                  "KV occupancy availability values must remain fixed");
 
     aci_batcher_params input{};
     input.fit_params = true;
@@ -447,6 +457,150 @@ static void test_aci_batcher_prompt_state_options_are_bounded(testing & t) {
     t.assert_true("unknown stats versions must be rejected before writing",
                   !aci_batcher_get_prompt_state_stats_v1(nullptr, &stats));
     t.assert_equal("version-rejected stats snapshots must remain untouched", uint64_t(43), stats.kv_capacity_bytes);
+
+    aci_batcher_kv_occupancy_stats_v1 occupancy {};
+    occupancy.struct_size = sizeof(occupancy) - 1;
+    occupancy.version = ACI_BATCHER_KV_OCCUPANCY_STATS_VERSION_1;
+    occupancy.occupied_cells = 44;
+    t.assert_true("undersized occupancy snapshots must be rejected before writing",
+                  !aci_batcher_get_kv_occupancy_stats_v1(nullptr, &occupancy));
+    t.assert_equal("rejected occupancy snapshots must remain untouched", uint64_t(44), occupancy.occupied_cells);
+
+    occupancy.struct_size = sizeof(occupancy);
+    occupancy.version++;
+    occupancy.capacity_cells = 45;
+    t.assert_true("unknown occupancy versions must be rejected before writing",
+                  !aci_batcher_get_kv_occupancy_stats_v1(nullptr, &occupancy));
+    t.assert_equal("version-rejected occupancy snapshots must remain untouched", uint64_t(45), occupancy.capacity_cells);
+}
+
+static void test_kv_occupancy_abi_contract(testing & t) {
+    t.assert_true("null occupancy output must be rejected",
+                  !aci_batcher_get_kv_occupancy_stats_v1(nullptr, nullptr));
+
+    aci_batcher_kv_occupancy_stats_v1 occupancy {
+        uint32_t(sizeof(occupancy)),
+        ACI_BATCHER_KV_OCCUPANCY_STATS_VERSION_1,
+        77,
+        88,
+        99,
+        100,
+    };
+    t.assert_true("null batcher must be rejected before writing",
+                  !aci_batcher_get_kv_occupancy_stats_v1(nullptr, &occupancy));
+    t.assert_equal("null batcher must preserve availability", uint32_t(77), occupancy.availability);
+    t.assert_equal("null batcher must preserve reserved", uint32_t(88), occupancy.reserved);
+    t.assert_equal("null batcher must preserve occupied cells", uint64_t(99), occupancy.occupied_cells);
+    t.assert_equal("null batcher must preserve capacity cells", uint64_t(100), occupancy.capacity_cells);
+
+    aci_batcher_params params = aci_batcher_default_params();
+    params.model_path = "unused.gguf";
+    aci_batcher_prompt_state_options_v1 invalid_options = aci_batcher_default_prompt_state_options_v1();
+    invalid_options.version++;
+    aci_batcher * batcher = aci_batcher_init_with_options_v1(&params, &invalid_options);
+    t.assert_true("invalid initialization options must still return a batcher error handle", batcher != nullptr);
+    if (batcher == nullptr) {
+        return;
+    }
+
+    occupancy = {};
+    occupancy.struct_size = sizeof(occupancy);
+    occupancy.version = ACI_BATCHER_KV_OCCUPANCY_STATS_VERSION_1;
+    t.assert_true("valid unavailable occupancy requests must succeed",
+                  aci_batcher_get_kv_occupancy_stats_v1(batcher, &occupancy));
+    t.assert_equal("uninitialized batchers must report unavailable occupancy",
+                   uint32_t(ACI_BATCHER_KV_OCCUPANCY_UNAVAILABLE), occupancy.availability);
+    t.assert_equal("unavailable occupancy must not expose occupied cells", uint64_t(0), occupancy.occupied_cells);
+    t.assert_equal("unavailable occupancy must not expose capacity cells", uint64_t(0), occupancy.capacity_cells);
+    t.assert_equal("the ABI reserved field must be cleared", uint32_t(0), occupancy.reserved);
+    aci_batcher_free(batcher);
+
+    occupancy = {};
+    occupancy.struct_size = sizeof(occupancy);
+    occupancy.version = ACI_BATCHER_KV_OCCUPANCY_STATS_VERSION_1;
+    const server_kv_occupancy_stats unsupported { SERVER_KV_OCCUPANCY_UNSUPPORTED, 0, 0 };
+    t.assert_true("valid unsupported occupancy snapshots must succeed",
+                  aci_batcher_write_kv_occupancy_stats_v1(unsupported, &occupancy));
+    t.assert_equal("unsupported occupancy must remain explicit in the ABI",
+                   uint32_t(ACI_BATCHER_KV_OCCUPANCY_UNSUPPORTED), occupancy.availability);
+    t.assert_equal("unsupported ABI snapshots must not expose occupied cells", uint64_t(0), occupancy.occupied_cells);
+    t.assert_equal("unsupported ABI snapshots must not expose capacity cells", uint64_t(0), occupancy.capacity_cells);
+}
+
+static void test_kv_occupancy_context_aggregation(testing & t) {
+    const llama_memory_kv_occupancy target = llama_memory_kv_occupancy::supported_cells(2, 8);
+    const llama_memory_kv_occupancy draft = llama_memory_kv_occupancy::supported_cells(3, 5);
+
+    const server_kv_occupancy_stats target_only = server_kv_occupancy_from_contexts(target, nullptr);
+    t.assert_equal("target-only occupancy must be available", uint32_t(SERVER_KV_OCCUPANCY_AVAILABLE), target_only.availability);
+    t.assert_equal("target-only occupancy must retain occupied cells", uint64_t(2), target_only.occupied_cells);
+    t.assert_equal("target-only occupancy must retain capacity cells", uint64_t(8), target_only.capacity_cells);
+
+    const server_kv_occupancy_stats target_and_draft = server_kv_occupancy_from_contexts(target, &draft);
+    t.assert_equal("target and draft occupancy must be available", uint32_t(SERVER_KV_OCCUPANCY_AVAILABLE), target_and_draft.availability);
+    t.assert_equal("target and draft occupancy must sum occupied cells once", uint64_t(5), target_and_draft.occupied_cells);
+    t.assert_equal("target and draft occupancy must sum capacity cells once", uint64_t(13), target_and_draft.capacity_cells);
+
+    const llama_memory_kv_occupancy unsupported {};
+    const server_kv_occupancy_stats rejected = server_kv_occupancy_from_contexts(target, &unsupported);
+    t.assert_equal("unsupported draft occupancy must reject the aggregate", uint32_t(SERVER_KV_OCCUPANCY_UNSUPPORTED), rejected.availability);
+    t.assert_equal("unsupported aggregate must not expose occupied cells", uint64_t(0), rejected.occupied_cells);
+    t.assert_equal("unsupported aggregate must not expose capacity cells", uint64_t(0), rejected.capacity_cells);
+}
+
+static void test_kv_occupancy_store_publishes_coherent_pairs(testing & t) {
+    const server_kv_occupancy_stats first { SERVER_KV_OCCUPANCY_AVAILABLE, 3, 11 };
+    const server_kv_occupancy_stats second { SERVER_KV_OCCUPANCY_AVAILABLE, 7, 19 };
+    server_kv_occupancy_stats_store store;
+    std::atomic<bool> start { false };
+    std::atomic<bool> done { false };
+    std::atomic<bool> coherent { true };
+
+    store.publish(first);
+    const server_kv_occupancy_stats initialized = store.read();
+    t.assert_equal("published occupancy must be readable", first.occupied_cells, initialized.occupied_cells);
+    store.publish({});
+    const server_kv_occupancy_stats reset = store.read();
+    t.assert_equal("reset occupancy must become unavailable", uint32_t(SERVER_KV_OCCUPANCY_UNAVAILABLE), reset.availability);
+    t.assert_equal("reset occupancy must clear occupied cells", uint64_t(0), reset.occupied_cells);
+    t.assert_equal("reset occupancy must clear capacity cells", uint64_t(0), reset.capacity_cells);
+
+    std::thread publisher([&] {
+        while (!start.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+        for (int i = 0; i < 10000; ++i) {
+            store.publish((i & 1) == 0 ? first : second);
+        }
+        done.store(true, std::memory_order_release);
+    });
+
+    std::vector<std::thread> readers;
+    for (int i = 0; i < 4; ++i) {
+        readers.emplace_back([&] {
+            start.store(true, std::memory_order_release);
+            while (!done.load(std::memory_order_acquire)) {
+                const server_kv_occupancy_stats snapshot = store.read();
+                const bool is_initial = snapshot.availability == SERVER_KV_OCCUPANCY_UNAVAILABLE &&
+                    snapshot.occupied_cells == 0 && snapshot.capacity_cells == 0;
+                const bool is_first = snapshot.availability == first.availability &&
+                    snapshot.occupied_cells == first.occupied_cells && snapshot.capacity_cells == first.capacity_cells;
+                const bool is_second = snapshot.availability == second.availability &&
+                    snapshot.occupied_cells == second.occupied_cells && snapshot.capacity_cells == second.capacity_cells;
+                if (!is_initial && !is_first && !is_second) {
+                    coherent.store(false, std::memory_order_release);
+                    return;
+                }
+            }
+        });
+    }
+
+    publisher.join();
+    for (std::thread & reader : readers) {
+        reader.join();
+    }
+    t.assert_true("concurrent readers must observe only complete occupancy pairs",
+                  coherent.load(std::memory_order_acquire));
 }
 
 struct temporary_gguf_file {
@@ -1507,6 +1661,9 @@ int main() {
     t.test("speculative fit uses draft load params", test_speculative_fit_uses_draft_load_params);
     t.test("ACI batcher disables host prompt state", test_aci_batcher_embedded_state_is_disabled);
     t.test("ACI batcher prompt-state options stay bounded", test_aci_batcher_prompt_state_options_are_bounded);
+    t.test("ACI batcher KV occupancy ABI stays versioned", test_kv_occupancy_abi_contract);
+    t.test("KV occupancy aggregates target and draft contexts", test_kv_occupancy_context_aggregation);
+    t.test("KV occupancy publication keeps pairs coherent", test_kv_occupancy_store_publishes_coherent_pairs);
     t.test("ACI batcher DSpark options stay versioned", test_aci_batcher_dspark_options_are_versioned);
     t.test("ACI batcher DSpark policy fails closed", test_aci_batcher_dspark_policy_is_fail_closed);
     t.test("ACI batcher DSpark metadata is qualified", test_aci_batcher_dspark_metadata_is_qualified);

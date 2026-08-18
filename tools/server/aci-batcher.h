@@ -23,3 +23,9 @@ bool aci_batcher_configure_dspark(
         const aci_batcher_speculative_options_v1 & options,
         bool has_local_cuda_device,
         std::string & status);
+
+struct server_kv_occupancy_stats;
+
+bool aci_batcher_write_kv_occupancy_stats_v1(
+        const server_kv_occupancy_stats & snapshot,
+        aci_batcher_kv_occupancy_stats_v1 * stats);
