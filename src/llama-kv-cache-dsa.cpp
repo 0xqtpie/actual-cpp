@@ -103,6 +103,13 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache_dsa::memory_breakdow
     return mb;
 }
 
+llama_memory_kv_occupancy llama_kv_cache_dsa::get_kv_occupancy() const {
+    return llama_memory_kv_occupancy_combine({
+        kv_mla->get_kv_occupancy(),
+        kv_lid->get_kv_occupancy(),
+    });
+}
+
 llama_memory_context_ptr llama_kv_cache_dsa::init_batch(
             llama_batch_allocr & balloc,
             uint32_t n_ubatch,

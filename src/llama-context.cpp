@@ -776,6 +776,14 @@ llama_memory_t llama_context::get_memory() const {
     return memory.get();
 }
 
+llama_memory_kv_occupancy llama_context::get_kv_occupancy() const {
+    if (!memory) {
+        return {};
+    }
+
+    return memory->get_kv_occupancy();
+}
+
 bool llama_context::memory_update(bool optimize) {
     if (!memory) {
         return false;
@@ -4180,6 +4188,14 @@ void llama_opt_epoch(
 
 llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * ctx) {
     return ctx->memory_breakdown();
+}
+
+llama_memory_kv_occupancy llama_get_kv_occupancy(const struct llama_context * ctx) {
+    if (!ctx) {
+        return {};
+    }
+
+    return ctx->get_kv_occupancy();
 }
 
 llama_context * llama_get_ctx_other(struct llama_context * ctx) {

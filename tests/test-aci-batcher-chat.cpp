@@ -77,6 +77,25 @@ static bool check_aborted_response(const char * response_ptr) {
     return true;
 }
 
+static bool check_kv_occupancy(aci_batcher * batcher, uint64_t expected_occupied_min, uint64_t expected_capacity) {
+    aci_batcher_kv_occupancy_stats_v1 stats{};
+    stats.struct_size = sizeof(stats);
+    stats.version     = ACI_BATCHER_KV_OCCUPANCY_STATS_VERSION_1;
+    if (!aci_batcher_get_kv_occupancy_stats_v1(batcher, &stats)) {
+        std::fprintf(stderr, "aci_batcher_get_kv_occupancy_stats_v1 rejected a valid request\n");
+        return false;
+    }
+    if (stats.availability != ACI_BATCHER_KV_OCCUPANCY_AVAILABLE || stats.capacity_cells == 0 ||
+        stats.occupied_cells > stats.capacity_cells || stats.occupied_cells < expected_occupied_min ||
+        (expected_capacity != 0 && stats.capacity_cells != expected_capacity)) {
+        std::fprintf(stderr, "invalid KV occupancy snapshot: availability=%u occupied=%llu capacity=%llu\n",
+                     stats.availability, (unsigned long long) stats.occupied_cells,
+                     (unsigned long long) stats.capacity_cells);
+        return false;
+    }
+    return true;
+}
+
 int main(int argc, char ** argv) {
     if (argc != 2) {
         std::fprintf(stderr, "usage: %s MODEL\n", argv[0]);
@@ -105,6 +124,14 @@ int main(int argc, char ** argv) {
         return 1;
     }
 
+    begin_phase("initial occupancy");
+    aci_batcher_kv_occupancy_stats_v1 initial_occupancy{};
+    initial_occupancy.struct_size   = sizeof(initial_occupancy);
+    initial_occupancy.version       = ACI_BATCHER_KV_OCCUPANCY_STATS_VERSION_1;
+    const bool initial_occupancy_ok = aci_batcher_get_kv_occupancy_stats_v1(batcher, &initial_occupancy) &&
+                                      initial_occupancy.occupied_cells == 0 &&
+                                      check_kv_occupancy(batcher, 0, initial_occupancy.capacity_cells);
+
     const char * chat_request =
         "{\"messages\":[{\"role\":\"user\",\"content\":\"Say hi.\"}],"
         "\"max_tokens\":1,\"temperature\":0.0,\"stream\":false,"
@@ -113,6 +140,12 @@ int main(int argc, char ** argv) {
     const bool legacy_ok = check_chat_response(
         aci_batcher_chat(batcher, chat_request, nullptr, nullptr),
         "aci_batcher_chat");
+    begin_phase("post-chat occupancy");
+    aci_batcher_kv_occupancy_stats_v1 occupancy{};
+    occupancy.struct_size             = sizeof(occupancy);
+    occupancy.version                 = ACI_BATCHER_KV_OCCUPANCY_STATS_VERSION_1;
+    const bool occupancy_read         = aci_batcher_get_kv_occupancy_stats_v1(batcher, &occupancy);
+    const bool post_chat_occupancy_ok = occupancy_read && check_kv_occupancy(batcher, 1, occupancy.capacity_cells);
     begin_phase("abortable chat");
     const bool abortable_ok = check_chat_response(
         aci_batcher_chat_with_abort(
@@ -134,5 +167,7 @@ int main(int argc, char ** argv) {
     begin_phase("teardown");
     aci_batcher_free(batcher);
     begin_phase("complete");
-    return legacy_ok && abortable_ok && abort_ok && responses_ok ? 0 : 1;
+    const bool all_ok =
+        initial_occupancy_ok && legacy_ok && post_chat_occupancy_ok && abortable_ok && abort_ok && responses_ok;
+    return all_ok ? 0 : 1;
 }

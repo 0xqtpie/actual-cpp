@@ -404,6 +404,10 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_memory_recurrent::memory_brea
     return ret;
 }
 
+llama_memory_kv_occupancy llama_memory_recurrent::get_kv_occupancy() const {
+    return llama_memory_kv_occupancy::supported_cells(used, size);
+}
+
 llama_memory_context_ptr llama_memory_recurrent::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
     do {
         balloc.split_reset();

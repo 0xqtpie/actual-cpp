@@ -1,11 +1,14 @@
 #pragma once
 
-#include "llama.h"
 #include "llama-graph.h"
+#include "llama.h"
 
+#include <cstdint>
+#include <functional>
+#include <initializer_list>
+#include <limits>
 #include <map>
 #include <memory>
-#include <functional>
 
 struct llama_ubatch;
 
@@ -40,6 +43,43 @@ llama_memory_status llama_memory_status_combine(llama_memory_status s0, llama_me
 
 // helper function for checking if a memory status indicates a failure
 bool llama_memory_status_is_fail(llama_memory_status status);
+
+struct llama_memory_kv_occupancy {
+    uint64_t occupied_cells = 0;
+    uint64_t capacity_cells = 0;
+    bool     supported      = false;
+
+    static llama_memory_kv_occupancy supported_cells(uint64_t occupied, uint64_t capacity) {
+        if (occupied > capacity) {
+            return {};
+        }
+        return { occupied, capacity, true };
+    }
+
+    void add(const llama_memory_kv_occupancy & other) {
+        if (!supported || occupied_cells > capacity_cells || !other.supported ||
+            other.occupied_cells > other.capacity_cells ||
+            other.occupied_cells > std::numeric_limits<uint64_t>::max() - occupied_cells ||
+            other.capacity_cells > std::numeric_limits<uint64_t>::max() - capacity_cells) {
+            occupied_cells = 0;
+            capacity_cells = 0;
+            supported      = false;
+            return;
+        }
+
+        occupied_cells += other.occupied_cells;
+        capacity_cells += other.capacity_cells;
+    }
+};
+
+inline llama_memory_kv_occupancy llama_memory_kv_occupancy_combine(
+    std::initializer_list<llama_memory_kv_occupancy> children) {
+    llama_memory_kv_occupancy result = llama_memory_kv_occupancy::supported_cells(0, 0);
+    for (const llama_memory_kv_occupancy & child : children) {
+        result.add(child);
+    }
+    return result;
+}
 
 // the interface for managing the memory context during batch processing
 // this interface is implemented per memory type. see:
@@ -117,6 +157,8 @@ struct llama_memory_i {
     virtual llama_pos seq_pos_max(llama_seq_id seq_id) const = 0;
 
     virtual std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const = 0;
+
+    virtual llama_memory_kv_occupancy get_kv_occupancy() const = 0;
 
     //
     // state write/read
