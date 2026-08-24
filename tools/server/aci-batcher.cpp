@@ -1072,6 +1072,48 @@ bool aci_batcher_get_prompt_state_stats_v1(
     return true;
 }
 
+bool aci_batcher_write_kv_occupancy_stats_v1(const server_kv_occupancy_stats &   snapshot,
+                                             aci_batcher_kv_occupancy_stats_v1 * stats) {
+    if (stats == nullptr) {
+        return false;
+    }
+    if (stats->struct_size < sizeof(aci_batcher_kv_occupancy_stats_v1) ||
+        stats->version != ACI_BATCHER_KV_OCCUPANCY_STATS_VERSION_1) {
+        return false;
+    }
+    aci_batcher_kv_occupancy_stats_v1 result{};
+    result.struct_size = sizeof(result);
+    result.version     = ACI_BATCHER_KV_OCCUPANCY_STATS_VERSION_1;
+    switch (snapshot.availability) {
+        case SERVER_KV_OCCUPANCY_UNAVAILABLE:
+            result.availability = ACI_BATCHER_KV_OCCUPANCY_UNAVAILABLE;
+            break;
+        case SERVER_KV_OCCUPANCY_AVAILABLE:
+            if (snapshot.capacity_cells == 0 || snapshot.occupied_cells > snapshot.capacity_cells) {
+                result.availability = ACI_BATCHER_KV_OCCUPANCY_UNSUPPORTED;
+                break;
+            }
+            result.availability   = ACI_BATCHER_KV_OCCUPANCY_AVAILABLE;
+            result.occupied_cells = snapshot.occupied_cells;
+            result.capacity_cells = snapshot.capacity_cells;
+            break;
+        case SERVER_KV_OCCUPANCY_UNSUPPORTED:
+        default:
+            result.availability = ACI_BATCHER_KV_OCCUPANCY_UNSUPPORTED;
+            break;
+    }
+    *stats = result;
+    return true;
+}
+
+bool aci_batcher_get_kv_occupancy_stats_v1(const aci_batcher * batcher, aci_batcher_kv_occupancy_stats_v1 * stats) {
+    if (stats == nullptr || batcher == nullptr) {
+        return false;
+    }
+
+    return aci_batcher_write_kv_occupancy_stats_v1(batcher->ctx_server->get_kv_occupancy_stats(), stats);
+}
+
 int32_t aci_batcher_count_text_tokens(aci_batcher * batcher, const char * text) {
     if (!batcher || !text) {
         return -1;

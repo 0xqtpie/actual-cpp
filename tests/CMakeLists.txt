@@ -234,6 +234,7 @@ llama_test_cmd(
 )
 llama_build_and_test(test-chat-template.cpp)
 llama_build_and_test(test-aci-reasoning-effort-clamp.cpp WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+llama_build_and_test(test-kv-occupancy.cpp)
 llama_build_and_test(test-log.cpp)
 add_executable(test-server-task test-server-task.cpp)
 target_include_directories(test-server-task PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)

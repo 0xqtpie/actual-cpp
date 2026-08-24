@@ -4,6 +4,7 @@
 // breaking changes and C++ are allowed. everything here should be considered WIP
 // try as much as possible to not include this header in the rest of the codebase
 
+#include "llama-memory.h"
 #include "llama.h"
 
 #include <cstdint>
@@ -89,6 +90,9 @@ LLAMA_API int32_t llama_model_n_devices(const struct llama_model * model);
 LLAMA_API ggml_backend_dev_t llama_model_get_device(const struct llama_model * model, int i);
 
 LLAMA_API llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * ctx);
+
+// Logical occupancy counts non-empty memory cells, independent of tensor type.
+LLAMA_API llama_memory_kv_occupancy llama_get_kv_occupancy(const struct llama_context * ctx);
 
 // Set whether the context outputs nextn embeddings or not
 // If masked == true,  output the embeddings only for the tokens with batch.logits != 0

@@ -695,6 +695,17 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache::memory_breakdown() 
     return ret;
 }
 
+llama_memory_kv_occupancy llama_kv_cache::get_kv_occupancy() const {
+    llama_memory_kv_occupancy result = llama_memory_kv_occupancy::supported_cells(0, 0);
+
+    // Each stream keeps its used-cell set incrementally; do not inspect cell arrays here.
+    for (const auto & cells : v_cells) {
+        result.add(llama_memory_kv_occupancy::supported_cells(cells.get_used(), cells.size()));
+    }
+
+    return result;
+}
+
 llama_memory_context_ptr llama_kv_cache::init_batch(
             llama_batch_allocr & balloc,
             uint32_t n_ubatch,
