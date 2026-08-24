@@ -80,6 +80,22 @@ typedef struct aci_batcher_prompt_state_options_v1 {
     uint32_t max_checkpoints_per_slot;
 } aci_batcher_prompt_state_options_v1;
 
+#define ACI_BATCHER_SPECULATIVE_OPTIONS_VERSION_1 1u
+
+/**
+ * Optional speculative-decoding controls for aci_batcher_init_with_options_v2().
+ *
+ * A DSpark draft is considered only when this path is non-empty. The embedded
+ * runtime additionally requires local NVIDIA CUDA offload and compatible target
+ * and draft GGUF metadata. Unsupported configurations fall back to the existing
+ * MTP or non-speculative path.
+ */
+typedef struct aci_batcher_speculative_options_v1 {
+    uint32_t struct_size;
+    uint32_t version;
+    const char * dspark_draft_path;
+} aci_batcher_speculative_options_v1;
+
 #define ACI_BATCHER_PROMPT_STATE_STATS_VERSION_1 1u
 
 /** Thread-safe prompt-state accounting snapshot. */
@@ -171,6 +187,9 @@ ACI_BATCHER_API aci_batcher_params aci_batcher_default_params(void);
 /** Default embedded prompt-state options. Prompt cache and checkpoints are off. */
 ACI_BATCHER_API aci_batcher_prompt_state_options_v1 aci_batcher_default_prompt_state_options_v1(void);
 
+/** Default speculative options. DSpark is disabled. */
+ACI_BATCHER_API aci_batcher_speculative_options_v1 aci_batcher_default_speculative_options_v1(void);
+
 /**
  * Create an embedded llama.cpp server scheduler with continuous batching.
  *
@@ -187,6 +206,16 @@ ACI_BATCHER_API aci_batcher * aci_batcher_init(const aci_batcher_params * params
 ACI_BATCHER_API aci_batcher * aci_batcher_init_with_options_v1(
     const aci_batcher_params * params,
     const aci_batcher_prompt_state_options_v1 * options
+);
+
+/**
+ * Create an embedded batcher with versioned prompt-state and speculative
+ * controls. Legacy initializers delegate here with DSpark disabled.
+ */
+ACI_BATCHER_API aci_batcher * aci_batcher_init_with_options_v2(
+    const aci_batcher_params * params,
+    const aci_batcher_prompt_state_options_v1 * prompt_state_options,
+    const aci_batcher_speculative_options_v1 * speculative_options
 );
 
 /**
@@ -249,6 +278,12 @@ ACI_BATCHER_API bool aci_batcher_supports_audio(const aci_batcher * batcher);
  *  Reflects the engine build and model only; decoding additionally requires
  *  ffmpeg/ffprobe on the host at request time. */
 ACI_BATCHER_API bool aci_batcher_supports_video(const aci_batcher * batcher);
+
+/** Active internal speculative mode: "dspark", "mtp", or "none". */
+ACI_BATCHER_API const char * aci_batcher_speculative_mode(const aci_batcher * batcher);
+
+/** Structured DSpark activation or fallback reason. */
+ACI_BATCHER_API const char * aci_batcher_dspark_status(const aci_batcher * batcher);
 
 /**
  * Read a thread-safe prompt-state accounting snapshot.

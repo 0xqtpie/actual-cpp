@@ -233,6 +233,7 @@ llama_test_cmd(
         -P ${CMAKE_CURRENT_SOURCE_DIR}/test-convert-hf-to-gguf-options.cmake
 )
 llama_build_and_test(test-chat-template.cpp)
+llama_build_and_test(test-aci-reasoning-effort-clamp.cpp WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
 llama_build_and_test(test-log.cpp)
 add_executable(test-server-task test-server-task.cpp)
 target_include_directories(test-server-task PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
@@ -274,6 +275,10 @@ llama_build_and_test(test-aci-batcher-chat.cpp ARGS "${MODEL_DEST}")
 target_include_directories(test-aci-batcher-chat PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
 target_link_libraries(test-aci-batcher-chat PRIVATE server-context)
 set_tests_properties(test-aci-batcher-chat PROPERTIES FIXTURES_REQUIRED test-download-model)
+
+llama_build(test-aci-batcher-dspark.cpp)
+target_include_directories(test-aci-batcher-dspark PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+target_link_libraries(test-aci-batcher-dspark PRIVATE server-context)
 
 llama_build_and_test(test-thread-safety.cpp ARGS -m "${MODEL_DEST}" -ngl 99 -p "The meaning of life is" -n 128 -c 256 -ub 32 -np 4 -t 2)
 set_tests_properties(test-thread-safety PROPERTIES FIXTURES_REQUIRED test-download-model)

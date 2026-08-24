@@ -349,6 +349,24 @@ common_chat_tool_choice common_chat_tool_choice_parse_oaicompat(const std::strin
 
 bool common_chat_templates_support_enable_thinking(const common_chat_templates * chat_templates);
 
+// Outcome of clamping a requested `reasoning_effort` against the loaded template.
+struct common_chat_reasoning_effort_clamp {
+    bool        drop;   // template accepts no usable effort value; callers should omit the kwarg
+    std::string value;  // effort value to forward when !drop
+};
+
+// Clamp a requested `chat_template_kwargs.reasoning_effort` to a value the
+// template accepts. Some templates raise on enum values outside their native
+// set (e.g. tencent-Hy3 only accepts no_think/low/high), so unfiltered client
+// values turn into hard request failures. Acceptance is probed with test
+// renders (cached per template). Accepted values pass through unchanged;
+// rejected values on the canonical ladder map to the nearest accepted rung
+// (above-max aliases such as "ultra" land on the strongest accepted value);
+// rejected values off the ladder are dropped so the template default applies.
+common_chat_reasoning_effort_clamp common_chat_templates_clamp_reasoning_effort(
+    const common_chat_templates * chat_templates,
+    const std::string           & requested);
+
 // Parses a JSON array of messages in OpenAI's chat completion API format.
 std::vector<common_chat_msg> common_chat_msgs_parse_oaicompat(const nlohmann::ordered_json & messages);
 
