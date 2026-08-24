@@ -1447,7 +1447,6 @@ static void test_nemotron_required_tool_parser(testing & t) {
     }
     t.assert_true("required tool parser rejects generated reasoning before tool call", rejected_prefixed_reasoning);
 }
-
 // ============================================================================
 // Laguna Template Analysis Tests
 // ============================================================================
