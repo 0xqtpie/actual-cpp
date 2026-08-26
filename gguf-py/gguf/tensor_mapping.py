@@ -2569,6 +2569,18 @@ class TensorNameMap:
         MODEL_TENSOR.NEXTN_SHARED_HEAD_NORM: (
             "model.layers.{bid}.shared_head.norm",
         ),
+
+        MODEL_TENSOR.NEXTN_HC_HEAD_NORM: (
+            "model.layers.{bid}.nextn.hc_head_norm",
+        ),
+
+        MODEL_TENSOR.NEXTN_HC_HEAD_DOWN: (
+            "model.layers.{bid}.nextn.hc_head_down",
+        ),
+
+        MODEL_TENSOR.NEXTN_HC_HEAD_UP: (
+            "model.layers.{bid}.nextn.hc_head_up",
+        ),
     }
 
     # architecture-specific block mappings

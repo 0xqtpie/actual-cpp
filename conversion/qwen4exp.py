@@ -9,7 +9,7 @@ from torch import Tensor
 import gguf
 import numpy as np
 
-from .base import ModelBase, MmprojModel
+from .base import LazyTorchTensor, ModelBase, MmprojModel
 from .qwen import _LinearAttentionVReorderBase, _Qwen35MRopeMixin
 from .qwen3vl import Qwen3VLVisionModel
 
@@ -25,10 +25,6 @@ class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
     """
 
     model_arch = gguf.MODEL_ARCH.QWEN4EXP
-
-    # the MTP block is a separate draft head; vLLM drops it too
-    supports_mtp_export = False
-    no_mtp = True
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -61,6 +57,12 @@ class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
 
         self.gguf_writer.add_hyper_connection_count(hp["hc_count"])
         self.gguf_writer.add_hyper_connection_low_rank(hp["hc_lowrank"])
+        self.gguf_writer.add_embedding_length_out(hp["hc_count"] * hp["hidden_size"])
+
+        if hp.get("output_gate_type") != "sigmoid":
+            raise ValueError(
+                f"unsupported output_gate_type {hp.get('output_gate_type')!r}; expected 'sigmoid'"
+            )
 
         n_layer = hp["num_hidden_layers"]
         self.gguf_writer.add_indexer_head_count(hp["indexer_n_heads"])
@@ -70,11 +72,12 @@ class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
         layer_types = hp["layer_types"]
         self.gguf_writer.add_attention_compress_ratios(
             [ratio if layer_types[i] == "full_attention" else 0 for i in range(n_layer)]
+            + [ratio] * (self.block_count - n_layer)
         )
 
         # ple_layer_ids is 1-based in the HF config; empty means no n-gram table,
         # so emit no PLE keys rather than optional ones
-        ple_layers = [i - 1 for i in hp["ple_layer_ids"]]
+        ple_layers = [] if self.mtp_only else [i - 1 for i in hp["ple_layer_ids"]]
         if not ple_layers:
             return
         self.gguf_writer.add_ple_layers(ple_layers)
@@ -88,8 +91,14 @@ class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
         _img = self._image_token_id()
         if _img is not None:
             self.gguf_writer.add_ple_image_token_id(int(_img))
-        if self._ple_row_dim is not None:
-            self.gguf_writer.add_embedding_length_per_layer_input(self._ple_row_dim)
+        n_ple_heads = (hp["ngram_size"] - 1) * hp["heads_per_ngram"]
+        ple_embed_dim = hp.get("ple_embed_dim", hp["hidden_size"])
+        if ple_embed_dim % n_ple_heads != 0:
+            raise ValueError(
+                f"ple_embed_dim {ple_embed_dim} is not divisible by {n_ple_heads} PLE heads"
+            )
+        self._ple_row_dim = ple_embed_dim // n_ple_heads
+        self.gguf_writer.add_embedding_length_per_layer_input(self._ple_row_dim)
 
         self.gguf_writer.add_ple_layer_multipliers(
             self._read_hash_constants("ple_embedding.layer_multipliers"))
@@ -153,6 +162,50 @@ class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
 
         return super().modify_tensors(data_torch, name, bid)
 
+    def generate_extra_tensors(self) -> Iterable[tuple[str, Tensor]]:
+        yield from super().generate_extra_tensors()
+
+        e_name = "mtp.fc_embedding.weight"
+        h_name = "mtp.fc_hidden.weight"
+        have_e = e_name in self.model_tensors
+        have_h = h_name in self.model_tensors
+        if not have_e and not have_h:
+            return
+        if not have_e or not have_h:
+            raise KeyError(f"unpaired MTP input projection: need both {e_name} and {h_name}")
+
+        e = LazyTorchTensor.to_eager(self.model_tensors.pop(e_name)())
+        h = LazyTorchTensor.to_eager(self.model_tensors.pop(h_name)())
+        yield (
+            self.format_tensor_name(
+                gguf.MODEL_TENSOR.NEXTN_EH_PROJ,
+                self.hparams["num_hidden_layers"],
+            ),
+            torch.cat([e, h], dim=1).contiguous(),
+        )
+
+    @classmethod
+    def filter_tensors(cls, item):
+        name, generator = item
+        prefix = "mtp.hyper_connection_mixer."
+        if name.startswith(prefix):
+            if cls.no_mtp:
+                return None
+            assert cls._original_block_count is not None
+            suffixes = {
+                "hc_norm.weight": "hc_head_norm.weight",
+                "input_mix_weight_down.weight": "hc_head_down.weight",
+                "input_mix_weight_up.weight": "hc_head_up.weight",
+            }
+            suffix = name.removeprefix(prefix)
+            if suffix not in suffixes:
+                raise ValueError(f"unsupported MTP hyper-connection mixer tensor {name!r}")
+            return (
+                f"model.layers.{cls._original_block_count}.nextn.{suffixes[suffix]}",
+                generator,
+            )
+        return super().filter_tensors(item)
+
     # -- the PLE table ----------------------------------------------------
     #
     # 128 shards concatenate into one enormous tensor. Holding them all and then
@@ -172,6 +225,8 @@ class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
         n_parts = self.hparams["split_ngram_parts"]
         rows, row_dim = int(data_torch.shape[0]), int(data_torch.shape[-1])
 
+        if self._ple_row_dim is not None and row_dim != self._ple_row_dim:
+            raise ValueError(f"PLE shard row width {row_dim} does not match metadata width {self._ple_row_dim}")
         self._ple_row_dim = row_dim
         self._ple_shard_rows[idx] = rows
 

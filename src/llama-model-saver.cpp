@@ -292,7 +292,13 @@ void llama_model_saver::add_kv_from_model() {
     add_kv(LLM_KV_ATTENTION_INDEXER_BLOCK_SIZE,      hparams.indexer_block_size);
     add_kv(LLM_KV_ATTENTION_INDEXER_LOCAL_BLOCKS,    hparams.indexer_local_blocks);
     add_kv(LLM_KV_ATTENTION_INDEXER_TYPES,           hparams.is_indexer_full_impl, true);
-    add_kv(LLM_KV_ATTENTION_RECURRENT_LAYERS,        hparams.is_recr_impl, true);
+    if (hparams.n_layer_nextn > 0) {
+        const std::vector<uint32_t> recurrent_layers(
+                hparams.is_recr_impl.begin(), hparams.is_recr_impl.begin() + hparams.n_layer_all);
+        add_kv(LLM_KV_ATTENTION_RECURRENT_LAYERS, recurrent_layers);
+    } else {
+        add_kv(LLM_KV_ATTENTION_RECURRENT_LAYERS, hparams.is_recr_impl, true);
+    }
     if (model->arch == LLM_ARCH_QWEN4EXP) {
         const std::vector<uint32_t> compress_ratios(
                 hparams.dsv4_compress_ratios.begin(), hparams.dsv4_compress_ratios.begin() + hparams.n_layer_all);
