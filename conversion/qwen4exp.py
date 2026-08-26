@@ -35,6 +35,15 @@ class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
         self._ple_rows_per_shard: int | None = None
         self._ple_map = None
         self._ple_path = None
+        if self.ftype == gguf.LlamaFileType.MOSTLY_BF16:
+            self._ple_storage_np_dtype = np.uint16
+            self._ple_storage_torch_dtype = torch.bfloat16
+        elif self.ftype == gguf.LlamaFileType.MOSTLY_F16:
+            self._ple_storage_np_dtype = np.float16
+            self._ple_storage_torch_dtype = torch.float16
+        else:
+            self._ple_storage_np_dtype = np.float32
+            self._ple_storage_torch_dtype = torch.float32
 
     def _read_hash_constants(self, suffix: str) -> list[int]:
         """Read an int64 PLE constant straight from the checkpoint.
@@ -215,9 +224,8 @@ class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
     # the peak is one shard and the rest is the page cache's problem. The trade
     # is a temporary file beside the output, removed when the write finishes.
     #
-    # The file holds float32 because that is what base.py has already cast the
-    # shards to by the time modify_tensors sees them, and what it calls .numpy()
-    # on afterwards.
+    # BF16 uses its raw uint16 representation because NumPy has no native BF16
+    # dtype. This preserves every source bit while halving the staging footprint.
 
     def _place_ple_shard(self, data_torch: Tensor, name: str) -> Iterable[tuple[str, Tensor]]:
 
@@ -239,7 +247,7 @@ class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
             self._ple_rows_per_shard = rows
             self._ple_path = self.fname_out.parent / f".{self.fname_out.stem}.ple.tmp"
             self._ple_map = np.memmap(
-                self._ple_path, dtype=np.float32, mode="w+",
+                self._ple_path, dtype=self._ple_storage_np_dtype, mode="w+",
                 shape=(n_parts * rows, row_dim))
 
         for i, held in list(self._ple_pending.items()):
@@ -270,8 +278,11 @@ class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
         # is that exactly one shard is resident at a time
         from .base import LazyTorchTensor
 
-        eager = LazyTorchTensor.to_eager(shard).to(torch.float32).contiguous()
-        self._ple_map[start:start + rows] = eager.numpy()
+        eager = LazyTorchTensor.to_eager(shard).to(self._ple_storage_torch_dtype).contiguous()
+        if self._ple_storage_torch_dtype == torch.bfloat16:
+            self._ple_map[start:start + rows] = eager.view(torch.uint16).numpy()
+        else:
+            self._ple_map[start:start + rows] = eager.numpy()
         del eager
 
     def _finish_ple_table(self, total_rows: int):
@@ -281,14 +292,18 @@ class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
         self._ple_map = None
 
         # trim the tail if the last shard came up short of a full stride
-        want = total_rows * self._ple_row_dim * 4
+        itemsize = np.dtype(self._ple_storage_np_dtype).itemsize
+        want = total_rows * self._ple_row_dim * itemsize
         if self._ple_path.stat().st_size != want:
             with open(self._ple_path, "r+b") as f:
                 f.truncate(want)
 
-        raw = np.memmap(self._ple_path, dtype=np.float32, mode="r+",
+        raw = np.memmap(self._ple_path, dtype=self._ple_storage_np_dtype, mode="r+",
                         shape=(total_rows, self._ple_row_dim))
-        return torch.from_numpy(np.asarray(raw))
+        table = torch.from_numpy(np.asarray(raw))
+        if self._ple_storage_torch_dtype == torch.bfloat16:
+            table = table.view(torch.bfloat16)
+        return table
 
     def prepare_tensors(self):
         super().prepare_tensors()
