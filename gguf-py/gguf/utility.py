@@ -1,13 +1,17 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 from urllib.parse import quote
 
 import numpy as np
+
+logger = logging.getLogger(__name__)
 
 
 def fill_templated_filename(filename: str, output_type: str | None) -> str:
@@ -111,6 +115,10 @@ class SafetensorRemote:
     """
 
     BASE_DOMAIN = "https://huggingface.co"
+    REQUEST_MAX_ATTEMPTS = 8
+    REQUEST_BACKOFF_INITIAL_SECONDS = 5.0
+    REQUEST_BACKOFF_MAX_SECONDS = 60.0
+    RETRYABLE_STATUS_CODES = frozenset({408, 425, 429, 500, 502, 503, 504})
 
     @classmethod
     def get_list_tensors_hf_model(
@@ -233,8 +241,9 @@ class SafetensorRemote:
         Get raw byte data from a remote file by range.
         If size is not specified, it will read the entire file.
         """
-        import requests
         from urllib.parse import urlparse
+
+        import requests
 
         parsed_url = urlparse(url)
         if not parsed_url.scheme or not parsed_url.netloc:
@@ -243,11 +252,68 @@ class SafetensorRemote:
         headers = cls._get_request_headers()
         if size > -1:
             headers["Range"] = f"bytes={start}-{start + size}"
-        response = requests.get(url, allow_redirects=True, headers=headers)
-        response.raise_for_status()
+        for attempt in range(1, cls.REQUEST_MAX_ATTEMPTS + 1):
+            response = None
+            try:
+                response = requests.get(
+                    url,
+                    allow_redirects=True,
+                    headers=headers,
+                    timeout=(30, 180),
+                )
+                if (
+                    response.status_code not in cls.RETRYABLE_STATUS_CODES
+                    or attempt == cls.REQUEST_MAX_ATTEMPTS
+                ):
+                    response.raise_for_status()
+                    return response.content[slice(size if size > -1 else None)]
 
-        # Get raw byte data
-        return response.content[slice(size if size > -1 else None)]
+                delay = cls._request_retry_delay(
+                    attempt, response.headers.get("Retry-After")
+                )
+                logger.warning(
+                    "Remote range request returned HTTP %s (attempt %s/%s); "
+                    "retrying in %.1f seconds",
+                    response.status_code,
+                    attempt,
+                    cls.REQUEST_MAX_ATTEMPTS,
+                    delay,
+                )
+            except requests.RequestException as error:
+                if error.response is not None or attempt == cls.REQUEST_MAX_ATTEMPTS:
+                    raise
+                delay = cls._request_retry_delay(attempt)
+                logger.warning(
+                    "Remote range request failed (attempt %s/%s): %s; "
+                    "retrying in %.1f seconds",
+                    attempt,
+                    cls.REQUEST_MAX_ATTEMPTS,
+                    error,
+                    delay,
+                )
+            finally:
+                if response is not None:
+                    response.close()
+
+            time.sleep(delay)
+
+        raise AssertionError("remote range request retry loop exhausted unexpectedly")
+
+    @classmethod
+    def _request_retry_delay(cls, attempt: int, retry_after: str | None = None) -> float:
+        if retry_after is not None:
+            try:
+                return min(
+                    max(float(retry_after), 0.0),
+                    cls.REQUEST_BACKOFF_MAX_SECONDS,
+                )
+            except ValueError:
+                pass
+
+        return min(
+            cls.REQUEST_BACKOFF_INITIAL_SECONDS * (2 ** (attempt - 1)),
+            cls.REQUEST_BACKOFF_MAX_SECONDS,
+        )
 
     @classmethod
     def check_file_exist(cls, url: str) -> bool:
@@ -255,8 +321,9 @@ class SafetensorRemote:
         Check if a file exists at the given URL.
         Returns True if the file exists, False otherwise.
         """
-        import requests
         from urllib.parse import urlparse
+
+        import requests
 
         parsed_url = urlparse(url)
         if not parsed_url.scheme or not parsed_url.netloc:

@@ -1,11 +1,66 @@
 import json
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, call, patch
 
+import requests
 from gguf.utility import SafetensorRemote
 
 
 class TestSafetensorRemote(unittest.TestCase):
+    def test_range_read_retries_rate_limit_using_retry_after(self) -> None:
+        throttled = MagicMock()
+        throttled.status_code = 429
+        throttled.headers = {"Retry-After": "17"}
+
+        success = MagicMock()
+        success.status_code = 206
+        success.headers = {}
+        success.content = b"data-extra"
+
+        with (
+            patch("requests.get", side_effect=[throttled, success]) as get,
+            patch("gguf.utility.time.sleep") as sleep,
+        ):
+            self.assertEqual(
+                SafetensorRemote.get_data_by_range(
+                    "https://example.com/model.safetensors", 10, 4
+                ),
+                b"data",
+            )
+
+        self.assertEqual(get.call_count, 2)
+        self.assertEqual(get.call_args_list[0].kwargs["headers"]["Range"], "bytes=10-14")
+        self.assertEqual(get.call_args_list[0].kwargs["timeout"], (30, 180))
+        sleep.assert_called_once_with(17.0)
+        throttled.close.assert_called_once_with()
+        success.close.assert_called_once_with()
+
+    def test_range_read_retries_transport_errors_with_bounded_backoff(self) -> None:
+        success = MagicMock()
+        success.status_code = 206
+        success.headers = {}
+        success.content = b"ok"
+
+        with (
+            patch(
+                "requests.get",
+                side_effect=[requests.ConnectionError("reset"), requests.Timeout(), success],
+            ),
+            patch("gguf.utility.time.sleep") as sleep,
+        ):
+            self.assertEqual(
+                SafetensorRemote.get_data_by_range(
+                    "https://example.com/model.safetensors", 0
+                ),
+                b"ok",
+            )
+
+        self.assertEqual(sleep.call_args_list, [call(5.0), call(10.0)])
+
+    def test_range_read_retry_delay_is_capped(self) -> None:
+        self.assertEqual(SafetensorRemote._request_retry_delay(8), 60.0)
+        self.assertEqual(SafetensorRemote._request_retry_delay(1, "300"), 60.0)
+
     def test_single_file_uses_pinned_revision(self) -> None:
         revision = "refs/pr/42"
         expected = (
