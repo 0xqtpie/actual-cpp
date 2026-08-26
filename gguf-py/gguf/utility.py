@@ -1,11 +1,12 @@
 from __future__ import annotations
 
+import json
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
+from urllib.parse import quote
 
-import os
-import json
 import numpy as np
 
 
@@ -112,21 +113,30 @@ class SafetensorRemote:
     BASE_DOMAIN = "https://huggingface.co"
 
     @classmethod
-    def get_list_tensors_hf_model(cls, model_id: str) -> dict[str, RemoteTensor]:
+    def get_list_tensors_hf_model(
+        cls, model_id: str, revision: str = "main"
+    ) -> dict[str, RemoteTensor]:
         """
         Get list of tensors from a Hugging Face model repository.
 
         Returns a dictionary of tensor names and their metadata.
         Each tensor is represented as a tuple of (dtype, shape, offset_start, size, remote_safetensor_url)
         """
+        resolved_revision = quote(revision, safe="")
+
         # case 1: model has only one single model.safetensor file
-        is_single_file = cls.check_file_exist(f"{cls.BASE_DOMAIN}/{model_id}/resolve/main/model.safetensors")
+        single_file_url = (
+            f"{cls.BASE_DOMAIN}/{model_id}/resolve/{resolved_revision}/model.safetensors"
+        )
+        is_single_file = cls.check_file_exist(single_file_url)
         if is_single_file:
-            url = f"{cls.BASE_DOMAIN}/{model_id}/resolve/main/model.safetensors"
-            return cls.get_list_tensors(url)
+            return cls.get_list_tensors(single_file_url)
 
         # case 2: model has multiple files
-        index_url = f"{cls.BASE_DOMAIN}/{model_id}/resolve/main/model.safetensors.index.json"
+        index_url = (
+            f"{cls.BASE_DOMAIN}/{model_id}/resolve/{resolved_revision}/"
+            "model.safetensors.index.json"
+        )
         is_multiple_files = cls.check_file_exist(index_url)
         if is_multiple_files:
             # read the index file
@@ -141,7 +151,7 @@ class SafetensorRemote:
             # get the list of tensors
             tensors: dict[str, RemoteTensor] = {}
             for file in all_files:
-                url = f"{cls.BASE_DOMAIN}/{model_id}/resolve/main/{file}"
+                url = f"{cls.BASE_DOMAIN}/{model_id}/resolve/{resolved_revision}/{file}"
                 for key, val in cls.get_list_tensors(url).items():
                     tensors[key] = val
             return tensors
