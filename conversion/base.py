@@ -886,11 +886,7 @@ class ModelBase:
                     break
 
             for new_name, data_torch in (self.modify_tensors(data_torch, name, bid)):
-                # TODO: why do we squeeze here?
-                # data = data_torch.squeeze().numpy()
-                data = data_torch.numpy()
-
-                n_dims = len(data.shape)
+                n_dims = len(data_torch.shape)
                 data_qtype: gguf.GGMLQuantizationType | bool = self.tensor_force_quant(name, new_name, bid, n_dims)
 
                 # Most of the codebase that takes in 1D tensors or norms only handles F32 tensors
@@ -968,12 +964,7 @@ class ModelBase:
                     else:
                         raise ValueError(f"Unknown file type: {self.ftype.name}")
 
-                try:
-                    data = gguf.quants.quantize(data, data_qtype)
-                except gguf.QuantError as e:
-                    logger.warning("%s, %s", e, "falling back to F16")
-                    data_qtype = gguf.GGMLQuantizationType.F16
-                    data = gguf.quants.quantize(data, data_qtype)
+                data, data_qtype = _tensor_to_quantized_numpy(data_torch, data_qtype)
 
                 shape = gguf.quant_shape_from_byte_shape(data.shape, data_qtype) if data.dtype == np.uint8 else data.shape
 
@@ -2500,6 +2491,23 @@ class MmprojModel(ModelBase):
         if ".patch_embd.weight" in new_name or ".patch_merger.weight" in new_name:
             return gguf.GGMLQuantizationType.F16 if self.ftype == gguf.LlamaFileType.MOSTLY_F16 else gguf.GGMLQuantizationType.F32
         return super().tensor_force_quant(name, new_name, bid, n_dims)
+
+
+def _tensor_to_quantized_numpy(
+    data_torch: Tensor,
+    data_qtype: gguf.GGMLQuantizationType,
+) -> tuple[np.ndarray, gguf.GGMLQuantizationType]:
+    if data_torch.dtype == torch.bfloat16 and data_qtype == gguf.GGMLQuantizationType.BF16:
+        data = data_torch.view(torch.uint16).numpy().view(np.uint8)
+        return data, data_qtype
+
+    data = data_torch.numpy()
+    try:
+        return gguf.quants.quantize(data, data_qtype), data_qtype
+    except gguf.QuantError as error:
+        logger.warning("%s, %s", error, "falling back to F16")
+        data_qtype = gguf.GGMLQuantizationType.F16
+        return gguf.quants.quantize(data, data_qtype), data_qtype
 
 
 class LazyTorchTensor(gguf.LazyBase):
