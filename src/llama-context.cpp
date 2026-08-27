@@ -3035,7 +3035,11 @@ bool llama_context::state_load_file(const char * filepath, llama_token * tokens_
         const uint32_t magic   = file.read_u32();
         const uint32_t version = file.read_u32();
 
-        if (magic != LLAMA_SESSION_MAGIC || version != LLAMA_SESSION_VERSION) {
+        const bool compatible_version =
+            version == LLAMA_SESSION_VERSION ||
+            (version == LLAMA_SESSION_VERSION - 1 && model.arch != LLM_ARCH_QWEN4EXP);
+
+        if (magic != LLAMA_SESSION_MAGIC || !compatible_version) {
             LLAMA_LOG_ERROR("%s: unknown (magic, version) for session file: %08x, %08x\n", __func__, magic, version);
             return false;
         }
@@ -3095,7 +3099,11 @@ size_t llama_context::state_seq_load_file(llama_seq_id seq_id, const char * file
         const uint32_t magic   = file.read_u32();
         const uint32_t version = file.read_u32();
 
-        if (magic != LLAMA_STATE_SEQ_MAGIC || version != LLAMA_STATE_SEQ_VERSION) {
+        const bool compatible_version =
+            version == LLAMA_STATE_SEQ_VERSION ||
+            (version == LLAMA_STATE_SEQ_VERSION - 1 && model.arch != LLM_ARCH_QWEN4EXP);
+
+        if (magic != LLAMA_STATE_SEQ_MAGIC || !compatible_version) {
             LLAMA_LOG_ERROR("%s: unknown (magic, version) for sequence state file: %08x, %08x\n", __func__, magic, version);
             return 0;
         }
