@@ -384,6 +384,8 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
     if (inp_out_ids && cparams.embeddings_nextn_masked) {
         h_nextn = ggml_get_rows(ctx0, h_nextn, inp_out_ids);
         res_hc = ggml_reshape_3d(ctx0, h_nextn, n_embd, hc, n_outputs);
+    } else if (cparams.embeddings_nextn) {
+        res_hc = ggml_reshape_3d(ctx0, h_nextn, n_embd, hc, n_tokens);
     }
     cb(h_nextn, "h_nextn", -1);
     res->t_h_nextn = h_nextn;
