@@ -29,7 +29,9 @@ class TestSafetensorRemote(unittest.TestCase):
             )
 
         self.assertEqual(get.call_count, 2)
-        self.assertEqual(get.call_args_list[0].kwargs["headers"]["Range"], "bytes=10-14")
+        self.assertEqual(
+            get.call_args_list[0].kwargs["headers"]["Range"], "bytes=10-14"
+        )
         self.assertEqual(get.call_args_list[0].kwargs["timeout"], (30, 180))
         sleep.assert_called_once_with(17.0)
         throttled.close.assert_called_once_with()
@@ -44,7 +46,11 @@ class TestSafetensorRemote(unittest.TestCase):
         with (
             patch(
                 "requests.get",
-                side_effect=[requests.ConnectionError("reset"), requests.Timeout(), success],
+                side_effect=[
+                    requests.ConnectionError("reset"),
+                    requests.Timeout(),
+                    success,
+                ],
             ),
             patch("gguf.utility.time.sleep") as sleep,
         ):
@@ -77,9 +83,7 @@ class TestSafetensorRemote(unittest.TestCase):
             ) as tensors,
         ):
             self.assertEqual(
-                SafetensorRemote.get_list_tensors_hf_model(
-                    "example/model", revision
-                ),
+                SafetensorRemote.get_list_tensors_hf_model("example/model", revision),
                 {},
             )
 
@@ -111,9 +115,7 @@ class TestSafetensorRemote(unittest.TestCase):
             ) as tensors,
         ):
             self.assertEqual(
-                SafetensorRemote.get_list_tensors_hf_model(
-                    "example/model", "abc123"
-                ),
+                SafetensorRemote.get_list_tensors_hf_model("example/model", "abc123"),
                 {},
             )
 

@@ -1,13 +1,12 @@
 from __future__ import annotations
 
+from collections.abc import Iterable
 from pathlib import Path
-from typing import Iterable
-
-import torch
-from torch import Tensor
 
 import gguf
 import numpy as np
+import torch
+from torch import Tensor
 
 from .base import LazyTorchTensor, ModelBase
 from .qwen import _LinearAttentionVReorderBase, _Qwen35MRopeMixin
@@ -109,11 +108,14 @@ class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
         self.gguf_writer.add_embedding_length_per_layer_input(self._ple_row_dim)
 
         self.gguf_writer.add_ple_layer_multipliers(
-            self._read_hash_constants("ple_embedding.layer_multipliers"))
+            self._read_hash_constants("ple_embedding.layer_multipliers")
+        )
         self.gguf_writer.add_ple_head_offsets(
-            self._read_hash_constants("ple_embedding.ngram_heads_offsets"))
+            self._read_hash_constants("ple_embedding.ngram_heads_offsets")
+        )
         self.gguf_writer.add_ple_head_vocab_sizes(
-            self._read_hash_constants("ple_embedding.ngram_heads_vocab_sizes"))
+            self._read_hash_constants("ple_embedding.ngram_heads_vocab_sizes")
+        )
 
     def _image_token_id(self) -> int | None:
         # base.py merges text_config into the root of hparams, where image_token_id already is
@@ -126,10 +128,14 @@ class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
             # the PLE hash resets n-grams on the primary EOS
             return int(eos[-1])
         if eos is None:
-            raise ValueError("eos_token_id is required: the PLE hash resets its n-grams on it")
+            raise ValueError(
+                "eos_token_id is required: the PLE hash resets its n-grams on it"
+            )
         return int(eos)
 
-    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+    def modify_tensors(
+        self, data_torch: Tensor, name: str, bid: int | None
+    ) -> Iterable[tuple[str, Tensor]]:
         # int64 hash constants must stay exact; 1-D tensors force F32, so use KV
         if name.endswith("ple_embedding.layer_multipliers"):
             self._ple_multipliers = [int(x) for x in data_torch.tolist()]
@@ -150,13 +156,30 @@ class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
             q = data_torch[:n_q]
             k = data_torch[n_q:]
             return [
-                (self.format_tensor_name(gguf.MODEL_TENSOR.INDEXER_Q_PROJ, bid, ".weight"), q),
-                (self.format_tensor_name(gguf.MODEL_TENSOR.INDEXER_K_PROJ, bid, ".weight"), k),
+                (
+                    self.format_tensor_name(
+                        gguf.MODEL_TENSOR.INDEXER_Q_PROJ, bid, ".weight"
+                    ),
+                    q,
+                ),
+                (
+                    self.format_tensor_name(
+                        gguf.MODEL_TENSOR.INDEXER_K_PROJ, bid, ".weight"
+                    ),
+                    k,
+                ),
             ]
 
         # Gemma zero-centred gammas the inherited norm.weight rule misses
-        if name.endswith((".ple.norm_key.weight", ".ple.norm_query.weight", ".ple.norm_conv.weight",
-                          ".indexer.q_layernorm.weight", ".indexer.k_layernorm.weight")):
+        if name.endswith(
+            (
+                ".ple.norm_key.weight",
+                ".ple.norm_query.weight",
+                ".ple.norm_conv.weight",
+                ".indexer.q_layernorm.weight",
+                ".indexer.k_layernorm.weight",
+            )
+        ):
             return [(self.map_tensor_name(name), data_torch + 1)]
 
         if name.endswith(".ple.conv1d.weight"):
@@ -174,7 +197,9 @@ class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
         if not have_e and not have_h:
             return
         if not have_e or not have_h:
-            raise KeyError(f"unpaired MTP input projection: need both {e_name} and {h_name}")
+            raise KeyError(
+                f"unpaired MTP input projection: need both {e_name} and {h_name}"
+            )
 
         e = LazyTorchTensor.to_eager(self.model_tensors.pop(e_name)())
         h = LazyTorchTensor.to_eager(self.model_tensors.pop(h_name)())
@@ -201,7 +226,9 @@ class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
             }
             suffix = name.removeprefix(prefix)
             if suffix not in suffixes:
-                raise ValueError(f"unsupported MTP hyper-connection mixer tensor {name!r}")
+                raise ValueError(
+                    f"unsupported MTP hyper-connection mixer tensor {name!r}"
+                )
             return (
                 f"model.layers.{cls._original_block_count}.nextn.{suffixes[suffix]}",
                 generator,
@@ -213,14 +240,18 @@ class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
     # Stream the 128 shards to a memory map so only one is resident at a time.
     # BF16 uses raw uint16 storage because NumPy has no native BF16 dtype.
 
-    def _place_ple_shard(self, data_torch: Tensor, name: str) -> Iterable[tuple[str, Tensor]]:
+    def _place_ple_shard(
+        self, data_torch: Tensor, name: str
+    ) -> Iterable[tuple[str, Tensor]]:
 
         idx = int(name.rpartition(".shard_")[2].partition(".")[0])
         n_parts = self.hparams["split_ngram_parts"]
         rows, row_dim = int(data_torch.shape[0]), int(data_torch.shape[-1])
 
         if self._ple_row_dim is not None and row_dim != self._ple_row_dim:
-            raise ValueError(f"PLE shard row width {row_dim} does not match metadata width {self._ple_row_dim}")
+            raise ValueError(
+                f"PLE shard row width {row_dim} does not match metadata width {self._ple_row_dim}"
+            )
         self._ple_row_dim = row_dim
         self._ple_shard_rows[idx] = rows
 
@@ -233,8 +264,11 @@ class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
             self._ple_rows_per_shard = rows
             self._ple_path = self.fname_out.parent / f".{self.fname_out.stem}.ple.tmp"
             self._ple_map = np.memmap(
-                self._ple_path, dtype=self._ple_storage_np_dtype, mode="w+",
-                shape=(n_parts * rows, row_dim))
+                self._ple_path,
+                dtype=self._ple_storage_np_dtype,
+                mode="w+",
+                shape=(n_parts * rows, row_dim),
+            )
 
         for i, held in list(self._ple_pending.items()):
             self._ple_pending.pop(i)
@@ -255,7 +289,10 @@ class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
         assert self._ple_map is not None and self._ple_rows_per_shard is not None
 
         rows = int(shard.shape[0])
-        if idx != self.hparams["split_ngram_parts"] - 1 and rows != self._ple_rows_per_shard:
+        if (
+            idx != self.hparams["split_ngram_parts"] - 1
+            and rows != self._ple_rows_per_shard
+        ):
             raise ValueError(
                 f"PLE shard {idx} has {rows} rows, expected {self._ple_rows_per_shard}; "
                 "shards other than the last must be uniform for direct placement"
@@ -265,11 +302,15 @@ class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
         # the shard is still lazy here; force it, so exactly one shard is resident
         from .base import LazyTorchTensor
 
-        eager = LazyTorchTensor.to_eager(shard).to(self._ple_storage_torch_dtype).contiguous()
+        eager = (
+            LazyTorchTensor.to_eager(shard)
+            .to(self._ple_storage_torch_dtype)
+            .contiguous()
+        )
         if self._ple_storage_torch_dtype == torch.bfloat16:
-            self._ple_map[start:start + rows] = eager.view(torch.uint16).numpy()
+            self._ple_map[start : start + rows] = eager.view(torch.uint16).numpy()
         else:
-            self._ple_map[start:start + rows] = eager.numpy()
+            self._ple_map[start : start + rows] = eager.numpy()
         del eager
 
     def _finish_ple_table(self, total_rows: int):
@@ -288,8 +329,12 @@ class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
             with open(self._ple_path, "r+b") as f:
                 f.truncate(want)
 
-        raw = np.memmap(self._ple_path, dtype=self._ple_storage_np_dtype, mode="r+",
-                        shape=(total_rows, self._ple_row_dim))
+        raw = np.memmap(
+            self._ple_path,
+            dtype=self._ple_storage_np_dtype,
+            mode="r+",
+            shape=(total_rows, self._ple_row_dim),
+        )
         table = torch.from_numpy(np.asarray(raw))
         if self._ple_storage_torch_dtype == torch.bfloat16:
             table = table.view(torch.bfloat16)
