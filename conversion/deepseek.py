@@ -956,7 +956,13 @@ class DeepseekV4DSparkModel(DeepseekV4Model):
             from huggingface_hub import hf_hub_download
 
             logger.info("gguf: caching remote DSpark part '%s'", part_name)
-            part_path = Path(hf_hub_download(repo_id=remote_hf_model_id, filename=part_name))
+            part_path = Path(
+                hf_hub_download(
+                    repo_id=remote_hf_model_id,
+                    filename=part_name,
+                    revision=self.remote_hf_revision,
+                )
+            )
             with gguf.utility.SafetensorsLocal(part_path) as model_part:
                 for name in model_part:
                     data = model_part[name]

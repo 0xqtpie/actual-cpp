@@ -94,6 +94,7 @@ class ModelBase:
     metadata: gguf.Metadata
     dir_model_card: Path
     remote_hf_model_id: str | None
+    remote_hf_revision: str
     target_model_dir: Path | None
 
     # subclasses should define this!
@@ -120,6 +121,7 @@ class ModelBase:
                  metadata_override: Path | None = None, model_name: str | None = None,
                  split_max_tensors: int = 0, split_max_size: int = 0, dry_run: bool = False,
                  small_first_shard: bool = False, hparams: dict[str, Any] | None = None, remote_hf_model_id: str | None = None,
+                 remote_hf_revision: str = "main",
                  disable_mistral_community_chat_template: bool = False,
                  sentence_transformers_dense_modules: bool = False,
                  target_model_dir: Path | None = None,
@@ -142,6 +144,7 @@ class ModelBase:
         self.lazy = not eager or (remote_hf_model_id is not None)
         self.dry_run = dry_run
         self.remote_hf_model_id = remote_hf_model_id
+        self.remote_hf_revision = remote_hf_revision
         self.sentence_transformers_dense_modules = sentence_transformers_dense_modules
         self.target_model_dir = target_model_dir
         self.fuse_gate_up_exps = fuse_gate_up_exps
@@ -204,7 +207,9 @@ class ModelBase:
             is_safetensors = True
 
             logger.info(f"Using remote model with HuggingFace id: {remote_hf_model_id}")
-            remote_tensors = gguf.utility.SafetensorRemote.get_list_tensors_hf_model(remote_hf_model_id)
+            remote_tensors = gguf.utility.SafetensorRemote.get_list_tensors_hf_model(
+                remote_hf_model_id, self.remote_hf_revision
+            )
             for name, remote_tensor in remote_tensors.items():
                 data_gen = lambda r=remote_tensor: LazyTorchTensor.from_remote_tensor(r)  # noqa: E731
                 if titem := self.filter_tensors((name, data_gen)):
@@ -881,11 +886,7 @@ class ModelBase:
                     break
 
             for new_name, data_torch in (self.modify_tensors(data_torch, name, bid)):
-                # TODO: why do we squeeze here?
-                # data = data_torch.squeeze().numpy()
-                data = data_torch.numpy()
-
-                n_dims = len(data.shape)
+                n_dims = len(data_torch.shape)
                 data_qtype: gguf.GGMLQuantizationType | bool = self.tensor_force_quant(name, new_name, bid, n_dims)
 
                 # Most of the codebase that takes in 1D tensors or norms only handles F32 tensors
@@ -963,12 +964,7 @@ class ModelBase:
                     else:
                         raise ValueError(f"Unknown file type: {self.ftype.name}")
 
-                try:
-                    data = gguf.quants.quantize(data, data_qtype)
-                except gguf.QuantError as e:
-                    logger.warning("%s, %s", e, "falling back to F16")
-                    data_qtype = gguf.GGMLQuantizationType.F16
-                    data = gguf.quants.quantize(data, data_qtype)
+                data, data_qtype = _tensor_to_quantized_numpy(data_torch, data_qtype)
 
                 shape = gguf.quant_shape_from_byte_shape(data.shape, data_qtype) if data.dtype == np.uint8 else data.shape
 
@@ -1081,6 +1077,14 @@ class ModelBase:
             model_type = ModelType.MMPROJ if modelcls.model_arch == gguf.MODEL_ARCH.MMPROJ else ModelType.TEXT
             for name in names:
                 cls._model_classes[model_type][name] = modelcls
+            return modelcls
+        return func
+
+    @classmethod
+    def example(cls, *hf_repos: str) -> Callable[[AnyModel], AnyModel]:
+        del hf_repos  # unused
+
+        def func(modelcls: AnyModel) -> AnyModel:
             return modelcls
         return func
 
@@ -2487,6 +2491,23 @@ class MmprojModel(ModelBase):
         if ".patch_embd.weight" in new_name or ".patch_merger.weight" in new_name:
             return gguf.GGMLQuantizationType.F16 if self.ftype == gguf.LlamaFileType.MOSTLY_F16 else gguf.GGMLQuantizationType.F32
         return super().tensor_force_quant(name, new_name, bid, n_dims)
+
+
+def _tensor_to_quantized_numpy(
+    data_torch: Tensor,
+    data_qtype: gguf.GGMLQuantizationType,
+) -> tuple[np.ndarray, gguf.GGMLQuantizationType]:
+    if data_torch.dtype == torch.bfloat16 and data_qtype == gguf.GGMLQuantizationType.BF16:
+        data = data_torch.view(torch.uint16).numpy().view(np.uint8)
+        return data, data_qtype
+
+    data = data_torch.numpy()
+    try:
+        return gguf.quants.quantize(data, data_qtype), data_qtype
+    except gguf.QuantError as error:
+        logger.warning("%s, %s", error, "falling back to F16")
+        data_qtype = gguf.GGMLQuantizationType.F16
+        return gguf.quants.quantize(data, data_qtype), data_qtype
 
 
 class LazyTorchTensor(gguf.LazyBase):
