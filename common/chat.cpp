@@ -18,8 +18,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
+#include <cstring>
 #include <exception>
 #include <functional>
+#include <iterator>
 #include <map>
 #include <mutex>
 
@@ -334,15 +336,22 @@ std::vector<common_chat_msg_diff> common_chat_msg_diff::compute_diffs(const comm
 using chat_template_caps = jinja::caps;
 
 struct common_chat_templates {
+    struct reasoning_effort_probe {
+        bool accepted = false;
+        std::string prompt;
+    };
+
     bool add_bos;
     bool add_eos;
     bool has_explicit_template;  // Model had builtin template or template overridden was specified.
     std::unique_ptr<common_chat_template> template_default;  // always set (defaults to chatml)
     std::unique_ptr<common_chat_template> template_tool_use;
-    // Probed reasoning_effort acceptance, keyed by effort value. Guarded by
-    // the mutex because clamping runs on concurrent request threads.
+    // Probed reasoning_effort renders, keyed by effort value. Guarded by the
+    // mutex because request handling and capability reporting can be concurrent.
     mutable std::mutex reasoning_effort_probe_mutex;
-    mutable std::map<std::string, bool> reasoning_effort_probe_cache;
+    mutable std::map<std::string, reasoning_effort_probe> reasoning_effort_probe_cache;
+    mutable std::mutex reasoning_capabilities_mutex;
+    mutable std::optional<common_chat_reasoning_capabilities> reasoning_capabilities_cache;
 };
 
 common_chat_tool_choice common_chat_tool_choice_parse_oaicompat(const std::string & tool_choice) {
@@ -385,13 +394,19 @@ static const std::pair<const char *, int> REASONING_EFFORT_LADDER[] = {
     { "high",     4 },
     { "xhigh",    5 },
     { "ultra",    6 },
+    { "max",      7 },
+};
+
+static const char * const REASONING_EFFORT_CAPABILITY_CANDIDATES[] = {
+    "none", "no_think", "minimal", "low", "medium", "high", "xhigh", "ultra", "max",
 };
 
 // Probe whether rendering with the given reasoning_effort (or without the
 // kwarg, when unset) succeeds. Results are cached per template; the empty
 // string keys the baseline no-kwarg render.
-static bool chat_template_accepts_reasoning_effort(const common_chat_templates *      tmpls,
-                                                   const std::optional<std::string> & effort) {
+static common_chat_templates::reasoning_effort_probe chat_template_probe_reasoning_effort(
+        const common_chat_templates *      tmpls,
+        const std::optional<std::string> & effort) {
     const std::string cache_key = effort ? *effort : std::string();
     {
         std::lock_guard<std::mutex> lock(tmpls->reasoning_effort_probe_mutex);
@@ -409,20 +424,133 @@ static bool chat_template_accepts_reasoning_effort(const common_chat_templates *
     inputs.messages = { msg };
     inputs.enable_thinking = true;
     inputs.add_generation_prompt = true;
+    inputs.now = std::chrono::system_clock::time_point {};
     if (effort) {
         inputs.chat_template_kwargs["reasoning_effort"] = json(*effort).dump();
     }
 
-    bool accepted = true;
+    common_chat_templates::reasoning_effort_probe result;
+    result.accepted = true;
     try {
-        common_chat_templates_apply(tmpls, inputs);
+        result.prompt = common_chat_templates_apply(tmpls, inputs).prompt;
     } catch (const std::exception &) {
-        accepted = false;
+        result.accepted = false;
     }
 
     std::lock_guard<std::mutex> lock(tmpls->reasoning_effort_probe_mutex);
-    tmpls->reasoning_effort_probe_cache[cache_key] = accepted;
-    return accepted;
+    tmpls->reasoning_effort_probe_cache[cache_key] = result;
+    return result;
+}
+
+static bool chat_template_accepts_reasoning_effort(const common_chat_templates *      tmpls,
+                                                   const std::optional<std::string> & effort) {
+    return chat_template_probe_reasoning_effort(tmpls, effort).accepted;
+}
+
+static bool chat_template_supports_enable_thinking_toggle(const common_chat_templates * tmpls) {
+    common_chat_templates_inputs inputs;
+    inputs.reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
+    common_chat_msg msg;
+    msg.role = "user";
+    msg.content = "test";
+    inputs.messages = { msg };
+    inputs.add_generation_prompt = true;
+    inputs.now = std::chrono::system_clock::time_point {};
+
+    try {
+        inputs.enable_thinking = true;
+        const auto enabled = common_chat_templates_apply(tmpls, inputs).prompt;
+        inputs.enable_thinking = false;
+        const auto disabled = common_chat_templates_apply(tmpls, inputs).prompt;
+        return enabled != disabled;
+    } catch (const std::exception &) {
+        return false;
+    }
+}
+
+common_chat_reasoning_capabilities common_chat_templates_reasoning_capabilities(
+        const common_chat_templates * chat_templates) {
+    common_chat_reasoning_capabilities result;
+    if (chat_templates == nullptr) {
+        return result;
+    }
+    {
+        std::lock_guard<std::mutex> lock(chat_templates->reasoning_capabilities_mutex);
+        if (chat_templates->reasoning_capabilities_cache) {
+            return *chat_templates->reasoning_capabilities_cache;
+        }
+    }
+
+    const auto baseline = chat_template_probe_reasoning_effort(chat_templates, std::nullopt);
+    struct candidate {
+        const char * name;
+        common_chat_templates::reasoning_effort_probe probe;
+    };
+    std::vector<candidate> candidates;
+    candidates.reserve(std::size(REASONING_EFFORT_CAPABILITY_CANDIDATES));
+    bool strict = false;
+    for (const char * name : REASONING_EFFORT_CAPABILITY_CANDIDATES) {
+        auto probe = chat_template_probe_reasoning_effort(chat_templates, std::string(name));
+        strict = strict || !probe.accepted;
+        candidates.push_back({ name, std::move(probe) });
+    }
+
+    size_t baseline_matching_active = 0;
+    const char * baseline_matching_name = nullptr;
+    for (const auto & candidate : candidates) {
+        if (!candidate.probe.accepted || std::strcmp(candidate.name, "none") == 0 ||
+                std::strcmp(candidate.name, "no_think") == 0) {
+            continue;
+        }
+        const bool meaningful = !baseline.accepted || candidate.probe.prompt != baseline.prompt;
+        if (!meaningful) {
+            ++baseline_matching_active;
+            baseline_matching_name = candidate.name;
+        }
+    }
+    if (baseline_matching_active == 1) {
+        result.default_effort = baseline_matching_name;
+    }
+    for (const auto & candidate : candidates) {
+        if (!candidate.probe.accepted || std::strcmp(candidate.name, "none") == 0 ||
+                std::strcmp(candidate.name, "no_think") == 0) {
+            continue;
+        }
+        const bool meaningful = !baseline.accepted || candidate.probe.prompt != baseline.prompt;
+        if (strict || meaningful || (result.default_effort && *result.default_effort == candidate.name)) {
+            result.efforts.emplace_back(candidate.name);
+        }
+    }
+
+    bool has_meaningful_off_alias = false;
+    for (const auto & candidate : candidates) {
+        if (!candidate.probe.accepted ||
+                (std::strcmp(candidate.name, "none") != 0 && std::strcmp(candidate.name, "no_think") != 0)) {
+            continue;
+        }
+        for (const auto & active : candidates) {
+            if (active.probe.accepted && std::strcmp(active.name, "none") != 0 &&
+                    std::strcmp(active.name, "no_think") != 0 && active.probe.prompt != candidate.probe.prompt) {
+                has_meaningful_off_alias = true;
+                break;
+            }
+        }
+        if (has_meaningful_off_alias) {
+            break;
+        }
+    }
+
+    try {
+        result.can_disable = chat_template_supports_enable_thinking_toggle(chat_templates) ||
+                             has_meaningful_off_alias;
+    } catch (const std::exception &) {
+        result.can_disable = has_meaningful_off_alias;
+    }
+    {
+        std::lock_guard<std::mutex> lock(chat_templates->reasoning_capabilities_mutex);
+        chat_templates->reasoning_capabilities_cache = result;
+    }
+    return result;
 }
 
 common_chat_reasoning_effort_clamp common_chat_templates_clamp_reasoning_effort(

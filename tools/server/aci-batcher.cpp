@@ -56,6 +56,8 @@ struct aci_batcher {
     bool shutting_down = false;
     uint32_t context_length = 0;
     bool supports_reasoning = false;
+    std::string reasoning_capabilities_json =
+        R"({"efforts":[],"defaultEffort":null,"canDisable":false})";
     bool supports_vision = false;
     bool supports_audio = false;
     bool supports_video = false;
@@ -847,6 +849,17 @@ aci_batcher * aci_batcher_init_with_options_v2(
     batcher->context_length = llama_n_ctx(ctx);
     const auto meta = batcher->ctx_server->get_meta();
     batcher->supports_reasoning = meta.chat_params.enable_thinking;
+    if (meta.chat_params.use_jinja) {
+        const auto capabilities = common_chat_templates_reasoning_capabilities(meta.chat_params.tmpls.get());
+        batcher->supports_reasoning = batcher->supports_reasoning || !capabilities.efforts.empty() ||
+                                      capabilities.can_disable;
+        json capabilities_json {
+            { "efforts",       capabilities.efforts },
+            { "defaultEffort", capabilities.default_effort ? json(*capabilities.default_effort) : json(nullptr) },
+            { "canDisable",    capabilities.can_disable },
+        };
+        batcher->reasoning_capabilities_json = capabilities_json.dump();
+    }
     batcher->supports_vision = meta.has_inp_image;
     batcher->supports_audio = meta.has_inp_audio;
     batcher->supports_video = meta.has_inp_video;
@@ -1015,6 +1028,12 @@ uint32_t aci_batcher_context_length(const aci_batcher * batcher) {
 
 bool aci_batcher_supports_reasoning(const aci_batcher * batcher) {
     return batcher ? batcher->supports_reasoning : false;
+}
+
+const char * aci_batcher_reasoning_capabilities_json(const aci_batcher * batcher) {
+    static constexpr char EMPTY_CAPABILITIES[] =
+        R"({"efforts":[],"defaultEffort":null,"canDisable":false})";
+    return batcher ? batcher->reasoning_capabilities_json.c_str() : EMPTY_CAPABILITIES;
 }
 
 bool aci_batcher_supports_vision(const aci_batcher * batcher) {

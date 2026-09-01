@@ -1088,6 +1088,19 @@ json oaicompat_chat_params_parse(
         inputs.chat_template_kwargs[item.key()] = item.value().dump();
     }
 
+    // Normalize the standard OpenAI reasoning fields into the template kwarg
+    // consumed by existing templates. Explicit nested kwargs take precedence.
+    const bool has_request_reasoning_effort = chat_template_kwargs_object.is_object() &&
+                                              chat_template_kwargs_object.contains("reasoning_effort");
+    if (!has_request_reasoning_effort) {
+        if (body.contains("reasoning_effort") && body.at("reasoning_effort").is_string()) {
+            inputs.chat_template_kwargs["reasoning_effort"] = body.at("reasoning_effort").dump();
+        } else if (body.contains("reasoning") && body.at("reasoning").is_object() &&
+                   body.at("reasoning").contains("effort") && body.at("reasoning").at("effort").is_string()) {
+            inputs.chat_template_kwargs["reasoning_effort"] = body.at("reasoning").at("effort").dump();
+        }
+    }
+
     // parse the "enable_thinking" kwarg to override the default value
     auto enable_thinking_kwarg = json_value(inputs.chat_template_kwargs, "enable_thinking", std::string(""));
     if (enable_thinking_kwarg == "true") {

@@ -29,6 +29,10 @@ static common_chat_templates_ptr load_template(const std::string & path) {
     return common_chat_templates_ptr(common_chat_templates_init(/* model = */ nullptr, read_file(path)));
 }
 
+static common_chat_templates_ptr load_template_source(const std::string & source) {
+    return common_chat_templates_ptr(common_chat_templates_init(/* model = */ nullptr, source));
+}
+
 static void expect_clamp(const common_chat_templates * tmpls,
                          const std::string &           requested,
                          const std::string &           expected) {
@@ -48,10 +52,22 @@ static void expect_drop(const common_chat_templates * tmpls, const std::string &
     }
 }
 
+static void expect_capabilities(const common_chat_templates * tmpls,
+                                const std::vector<std::string> & efforts,
+                                const std::optional<std::string> & default_effort,
+                                bool can_disable) {
+    const auto capabilities = common_chat_templates_reasoning_capabilities(tmpls);
+    assert(capabilities.efforts == efforts);
+    assert(capabilities.default_effort == default_effort);
+    assert(capabilities.can_disable == can_disable);
+}
+
 int main() {
     // tencent-Hy3 validates: reasoning_effort must be no_think/low/high.
     {
         auto tmpls = load_template("models/templates/tencent-Hy3.jinja");
+
+        expect_capabilities(tmpls.get(), { "low", "high" }, std::nullopt, true);
 
         // Native values pass through unchanged.
         expect_clamp(tmpls.get(), "no_think", "no_think");
@@ -65,6 +81,7 @@ int main() {
         expect_clamp(tmpls.get(), "medium", "high");
         expect_clamp(tmpls.get(), "xhigh", "high");
         expect_clamp(tmpls.get(), "ultra", "high");
+        expect_clamp(tmpls.get(), "max", "high");
 
         // Values off the ladder fall back to the template default.
         expect_drop(tmpls.get(), "banana");
@@ -84,6 +101,34 @@ int main() {
         auto tmpls = load_template("models/templates/google-gemma-2-2b-it.jinja");
         expect_clamp(tmpls.get(), "high", "high");
         expect_clamp(tmpls.get(), "ultra", "ultra");
+    }
+
+    // A template that accepts the kwarg but never reads it has no effort
+    // capabilities, even though all probes render successfully.
+    {
+        auto tmpls = load_template_source(
+            "{{ messages[0].content }}{% if add_generation_prompt %}assistant{% endif %}");
+        expect_capabilities(tmpls.get(), {}, std::nullopt, false);
+    }
+
+    // A permissive template exposes only values that change its output. The
+    // one active value matching the omitted-effort baseline is its default.
+    {
+        auto tmpls = load_template_source(
+            "{% set effort = reasoning_effort if reasoning_effort is defined else 'medium' %}"
+            "{{ effort }}");
+        expect_capabilities(tmpls.get(),
+                            { "minimal", "low", "medium", "high", "xhigh", "ultra", "max" },
+                            std::optional<std::string>("medium"), true);
+    }
+
+    // A strict template can still identify its native default when exactly one
+    // accepted active candidate matches the omitted-effort render.
+    {
+        auto tmpls = load_template_source(
+            "{% set effort = reasoning_effort if reasoning_effort is defined else 'xhigh' %}"
+            "{% if effort not in ['low', 'medium', 'xhigh'] %}{{ raise_exception('unsupported') }}{% endif %}{{ effort }}");
+        expect_capabilities(tmpls.get(), { "low", "medium", "xhigh" }, std::optional<std::string>("xhigh"), false);
     }
 
     std::cout << "test-aci-reasoning-effort-clamp: all tests passed\n";

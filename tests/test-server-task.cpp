@@ -376,6 +376,9 @@ static void test_aci_batcher_embedded_state_is_disabled(testing & t) {
     static_assert(ACI_BATCHER_KV_OCCUPANCY_AVAILABLE == 1 &&
                   ACI_BATCHER_KV_OCCUPANCY_UNSUPPORTED == 2,
                   "KV occupancy availability values must remain fixed");
+    t.assert_equal("null batchers must expose stable empty reasoning capabilities",
+                   std::string(R"({"efforts":[],"defaultEffort":null,"canDisable":false})"),
+                   std::string(aci_batcher_reasoning_capabilities_json(nullptr)));
 
     aci_batcher_params input{};
     input.fit_params = true;
@@ -1643,6 +1646,45 @@ static void test_data_urls_still_accepted_when_remote_fetch_disabled(testing & t
     t.assert_equal("inline data: URL decodes into one media buffer", size_t(1), out_files.size());
 }
 
+static server_chat_params reasoning_effort_parse_options() {
+    server_chat_params opt {};
+    opt.use_jinja = true;
+    opt.prefill_assistant = false;
+    opt.reasoning_format = COMMON_REASONING_FORMAT_NONE;
+    opt.enable_thinking = true;
+    opt.chat_template_kwargs["reasoning_effort"] = json("default").dump();
+    opt.tmpls = common_chat_templates_init(nullptr,
+        "{% set effort = reasoning_effort if reasoning_effort is defined else 'unset' %}{{ effort }}");
+    return opt;
+}
+
+static std::string parse_reasoning_effort_prompt(const server_chat_params & opt, json body) {
+    std::vector<raw_buffer> out_files;
+    const json parsed = oaicompat_chat_params_parse(body, opt, out_files);
+    return parsed.at("prompt").get<std::string>();
+}
+
+static void test_standard_reasoning_effort_fields_are_normalized(testing & t) {
+    const server_chat_params opt = reasoning_effort_parse_options();
+    const json messages = json::array({ json{{"role", "user"}, {"content", "test"}} });
+
+    t.assert_equal("chat reasoning_effort should reach the template", std::string("low"),
+                   parse_reasoning_effort_prompt(opt, json{{"messages", messages}, {"reasoning_effort", "low"}}));
+    t.assert_equal("responses reasoning.effort should reach the template", std::string("high"),
+                   parse_reasoning_effort_prompt(opt, json{{"messages", messages}, {"reasoning", json{{"effort", "high"}}}}));
+    t.assert_equal("nested reasoning_effort should override standard fields", std::string("medium"),
+                   parse_reasoning_effort_prompt(opt, json{
+                       {"messages", messages},
+                       {"reasoning_effort", "low"},
+                       {"reasoning", json{{"effort", "high"}}},
+                       {"chat_template_kwargs", json{{"reasoning_effort", "medium"}}},
+                   }));
+    t.assert_equal("standard fields should override server defaults", std::string("high"),
+                   parse_reasoning_effort_prompt(opt, json{{"messages", messages}, {"reasoning", json{{"effort", "high"}}}}));
+    t.assert_equal("server defaults should remain when no standard field is present", std::string("default"),
+                   parse_reasoning_effort_prompt(opt, json{{"messages", messages}}));
+}
+
 int main() {
     testing t;
 
@@ -1681,6 +1723,7 @@ int main() {
     t.test("MTP fit context references target context", test_mtp_fit_context_references_target_context);
     t.test("remote media URLs rejected when fetch disabled", test_remote_media_urls_rejected_when_fetch_disabled);
     t.test("data: URLs accepted when remote fetch disabled", test_data_urls_still_accepted_when_remote_fetch_disabled);
+    t.test("standard reasoning effort fields are normalized", test_standard_reasoning_effort_fields_are_normalized);
     t.test("responses non-stream canonicalizes mixed tool turn", test_responses_nonstream_omits_message_output_for_tool_calls);
     t.test("responses non-stream preserves reasoning output", test_responses_nonstream_preserves_reasoning_output);
     t.test("responses stream preserves reasoning output", test_responses_stream_preserves_reasoning_output);

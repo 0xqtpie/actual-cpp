@@ -13,6 +13,7 @@
 #include <chrono>
 #include <functional>
 #include <map>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -353,6 +354,15 @@ struct common_chat_reasoning_effort_clamp {
     bool        drop;   // template accepts no usable effort value; callers should omit the kwarg
     std::string value;  // effort value to forward when !drop
 };
+
+struct common_chat_reasoning_capabilities {
+    std::vector<std::string> efforts;
+    std::optional<std::string> default_effort;
+    bool can_disable = false;
+};
+
+common_chat_reasoning_capabilities common_chat_templates_reasoning_capabilities(
+    const common_chat_templates * chat_templates);
 
 // Clamp a requested `chat_template_kwargs.reasoning_effort` to a value the
 // template accepts. Some templates raise on enum values outside their native
