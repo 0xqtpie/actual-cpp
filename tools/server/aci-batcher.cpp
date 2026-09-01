@@ -851,8 +851,7 @@ aci_batcher * aci_batcher_init_with_options_v2(
     batcher->supports_reasoning = meta.chat_params.enable_thinking;
     if (meta.chat_params.use_jinja) {
         const auto capabilities = common_chat_templates_reasoning_capabilities(meta.chat_params.tmpls.get());
-        batcher->supports_reasoning = batcher->supports_reasoning || !capabilities.efforts.empty() ||
-                                      capabilities.can_disable;
+        batcher->supports_reasoning = batcher->supports_reasoning || !capabilities.efforts.empty();
         json capabilities_json {
             { "efforts",       capabilities.efforts },
             { "defaultEffort", capabilities.default_effort ? json(*capabilities.default_effort) : json(nullptr) },

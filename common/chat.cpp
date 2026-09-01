@@ -495,17 +495,34 @@ common_chat_reasoning_capabilities common_chat_templates_reasoning_capabilities(
         candidates.push_back({ name, std::move(probe) });
     }
 
-    size_t baseline_matching_active = 0;
+    bool active_prompt_varies = false;
+    const std::string * first_active_prompt = nullptr;
     const char * baseline_matching_name = nullptr;
     for (const auto & candidate : candidates) {
         if (!candidate.probe.accepted || std::strcmp(candidate.name, "none") == 0 ||
                 std::strcmp(candidate.name, "no_think") == 0) {
             continue;
         }
-        const bool meaningful = !baseline.accepted || candidate.probe.prompt != baseline.prompt;
-        if (!meaningful) {
-            ++baseline_matching_active;
-            baseline_matching_name = candidate.name;
+        if ((baseline.accepted && candidate.probe.prompt != baseline.prompt) ||
+                (first_active_prompt != nullptr && candidate.probe.prompt != *first_active_prompt)) {
+            active_prompt_varies = true;
+        }
+        if (first_active_prompt == nullptr) {
+            first_active_prompt = &candidate.probe.prompt;
+        }
+    }
+
+    size_t baseline_matching_active = 0;
+    if (active_prompt_varies && baseline.accepted) {
+        for (const auto & candidate : candidates) {
+            if (!candidate.probe.accepted || std::strcmp(candidate.name, "none") == 0 ||
+                    std::strcmp(candidate.name, "no_think") == 0) {
+                continue;
+            }
+            if (candidate.probe.prompt == baseline.prompt) {
+                ++baseline_matching_active;
+                baseline_matching_name = candidate.name;
+            }
         }
     }
     if (baseline_matching_active == 1) {
@@ -517,7 +534,8 @@ common_chat_reasoning_capabilities common_chat_templates_reasoning_capabilities(
             continue;
         }
         const bool meaningful = !baseline.accepted || candidate.probe.prompt != baseline.prompt;
-        if (strict || meaningful || (result.default_effort && *result.default_effort == candidate.name)) {
+        if (active_prompt_varies &&
+                (strict || meaningful || (result.default_effort && *result.default_effort == candidate.name))) {
             result.efforts.emplace_back(candidate.name);
         }
     }
@@ -599,6 +617,49 @@ common_chat_reasoning_effort_clamp common_chat_templates_clamp_reasoning_effort(
         return { /* .drop = */ true, "" };
     }
     return { /* .drop = */ false, best };
+}
+
+void common_chat_templates_normalize_reasoning_effort(
+        const common_chat_templates *        chat_templates,
+        const json &                         body,
+        std::map<std::string, std::string> & chat_template_kwargs) {
+    const auto request_kwargs = body.contains("chat_template_kwargs") && body.at("chat_template_kwargs").is_object()
+                                    ? body.at("chat_template_kwargs")
+                                    : json::object();
+    if (!request_kwargs.contains("reasoning_effort")) {
+        if (body.contains("reasoning_effort") && body.at("reasoning_effort").is_string()) {
+            chat_template_kwargs["reasoning_effort"] = body.at("reasoning_effort").dump();
+        } else if (body.contains("reasoning") && body.at("reasoning").is_object() &&
+                   body.at("reasoning").contains("effort") && body.at("reasoning").at("effort").is_string()) {
+            chat_template_kwargs["reasoning_effort"] = body.at("reasoning").at("effort").dump();
+        }
+    }
+
+    auto effort_it = chat_template_kwargs.find("reasoning_effort");
+    if (effort_it == chat_template_kwargs.end()) {
+        return;
+    }
+
+    const json effort_json = json::parse(effort_it->second, nullptr, /* allow_exceptions = */ false);
+    if (effort_json.is_null()) {
+        chat_template_kwargs.erase(effort_it);
+        return;
+    }
+    if (!effort_json.is_string()) {
+        return;
+    }
+
+    const std::string requested = effort_json.get<std::string>();
+    const auto clamp = common_chat_templates_clamp_reasoning_effort(chat_templates, requested);
+    if (clamp.drop) {
+        LOG_WRN("reasoning_effort '%s' is not supported by this model's chat template; using the template default\n",
+                requested.c_str());
+        chat_template_kwargs.erase(effort_it);
+    } else if (clamp.value != requested) {
+        LOG_WRN("reasoning_effort '%s' is not supported by this model's chat template; clamped to '%s'\n",
+                requested.c_str(), clamp.value.c_str());
+        effort_it->second = json(clamp.value).dump();
+    }
 }
 
 std::vector<common_chat_msg> common_chat_msgs_parse_oaicompat(const json & messages) {

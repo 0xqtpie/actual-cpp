@@ -14,6 +14,7 @@
 #include <cassert>
 
 #include "chat.h"
+#include "nlohmann/json.hpp"
 
 static std::string read_file(const std::string & path) {
     std::ifstream fs(path, std::ios_base::binary);
@@ -129,6 +130,38 @@ int main() {
             "{% set effort = reasoning_effort if reasoning_effort is defined else 'xhigh' %}"
             "{% if effort not in ['low', 'medium', 'xhigh'] %}{{ raise_exception('unsupported') }}{% endif %}{{ effort }}");
         expect_capabilities(tmpls.get(), { "low", "medium", "xhigh" }, std::optional<std::string>("xhigh"), false);
+    }
+
+    // Validation alone is not enough to advertise a capability. If every
+    // accepted enum value renders the same prompt, changing the selection has
+    // no effect on inference.
+    {
+        auto tmpls = load_template_source(
+            "{% set effort = reasoning_effort if reasoning_effort is defined else 'low' %}"
+            "{% if effort not in ['low', 'high'] %}{{ raise_exception('unsupported') }}{% endif %}constant");
+        expect_capabilities(tmpls.get(), {}, std::nullopt, false);
+    }
+
+    // The shared request normalizer is used by both the server and native FFI
+    // session paths. Nested kwargs win, and rejected values are clamped.
+    {
+        auto tmpls = load_template_source(
+            "{% set effort = reasoning_effort if reasoning_effort is defined else 'low' %}"
+            "{% if effort not in ['low', 'high'] %}{{ raise_exception('unsupported') }}{% endif %}{{ effort }}");
+        std::map<std::string, std::string> kwargs;
+        common_chat_templates_normalize_reasoning_effort(
+            tmpls.get(), nlohmann::ordered_json{{"reasoning", {{"effort", "max"}}}}, kwargs);
+        assert(kwargs.at("reasoning_effort") == nlohmann::ordered_json("high").dump());
+
+        kwargs["reasoning_effort"] = nlohmann::ordered_json("low").dump();
+        common_chat_templates_normalize_reasoning_effort(
+            tmpls.get(),
+            nlohmann::ordered_json{
+                {"reasoning_effort", "high"},
+                {"chat_template_kwargs", {{"reasoning_effort", "low"}}},
+            },
+            kwargs);
+        assert(kwargs.at("reasoning_effort") == nlohmann::ordered_json("low").dump());
     }
 
     std::cout << "test-aci-reasoning-effort-clamp: all tests passed\n";
