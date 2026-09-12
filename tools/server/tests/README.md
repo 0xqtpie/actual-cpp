@@ -72,14 +72,6 @@ which will cause the test to skip starting a llama-server itself. Instead, the
 server can be started in a debugger.
 
 Example using `gdb`:
-```console
-$ gdb --args ../../../build/bin/llama-server \
-    --host 127.0.0.1 --port 8080 \
-    --temp 0.8 --seed 42 \
-    --hf-repo ggml-org/models --hf-file tinyllamas/stories260K.gguf \
-    --batch-size 32 --no-slots --alias tinyllama-2 --ctx-size 512 \
-    --parallel 2 --n-predict 64
-```
 And a break point can be set in before running:
 ```console
 (gdb) br server.cpp:4604

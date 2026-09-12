@@ -38,7 +38,6 @@ Fully supported models:
   [unsloth/SmolLM2-135M-Instruct-GGUF:q8_0](https://huggingface.co/unsloth/SmolLM2-135M-Instruct-GGUF/blob/main/SmolLM2-135M-Instruct-Q8_0.gguf)
 - Llama 3.1 model family.
 - RWKV v7 model family.
-- TinyLLaMA
 
 
 ## Build

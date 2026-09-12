@@ -96,7 +96,7 @@ if __name__ == '__main__':
             '--no-warmup',
             '--log-disable',
             '-st']
-        if m.hf_file != 'tinyllamas/stories260K.gguf' and 'Mistral-Nemo' not in m.hf_repo:
+        if 'Mistral-Nemo' not in m.hf_repo:
             cmd += ('-fa', 'on')
         try:
             subprocess.check_call(cmd)

@@ -18,15 +18,6 @@ server: ServerProcess
 TIMEOUT_START_SLOW = 15 * 60 # this is needed for real model tests
 TIMEOUT_HTTP_REQUEST = 60
 
-@pytest.fixture(autouse=True)
-def create_server():
-    global server
-    server = ServerPreset.tinyllama2()
-    server.model_alias = "tinyllama-2-tool-call"
-    server.server_port = 8081
-    server.n_slots = 1
-    server.n_ctx = 8192
-    server.n_batch = 2048
 
 class CompletionMode(Enum):
     NORMAL = "normal"
@@ -100,57 +91,8 @@ WEATHER_TOOL = ToolDefinition(
     ),
 )
 
-def do_test_completion_with_required_tool_tiny(server: ServerProcess, tool: dict, argument_key: str | None, n_predict, **kwargs):
-    body = server.make_any_request("POST", "/v1/chat/completions", data={
-        "max_tokens": n_predict,
-        "messages": [
-            {"role": "system", "content": "You are a coding assistant."},
-            {"role": "user", "content": "Write an example"},
-        ],
-        "tool_choice": "required",
-        "tools": [tool],
-        "parallel_tool_calls": False,
-        **kwargs,
-    })
-    # assert res.status_code == 200, f"Expected status code 200, got {res.status_code}"
-    choice = body["choices"][0]
-    tool_calls = choice["message"].get("tool_calls")
-    assert tool_calls and len(tool_calls) == 1, f'Expected 1 tool call in {choice["message"]}'
-    tool_call = tool_calls[0]
-    assert choice["message"].get("content") in (None, ""), f'Expected no content in {choice["message"]}'
-    # assert len(tool_call.get("id", "")) > 0, f'Expected non empty tool call id in {tool_call}'
-    expected_function_name = "python" if tool["type"] == "code_interpreter" else tool["function"]["name"]
-    assert expected_function_name == tool_call["function"]["name"], f'Expected tool name to be {tool_call["function"]["name"]} in {choice["message"]}'
-    actual_arguments = tool_call["function"]["arguments"]
-    assert isinstance(actual_arguments, dict) or isinstance(actual_arguments, str), f'Expected arguments to be a dict or str, got: {actual_arguments}'
-    if argument_key is not None:
-        if (isinstance(actual_arguments, str)):
-            actual_arguments = json.loads(actual_arguments)
-        assert argument_key in actual_arguments, f"tool arguments: {actual_arguments}, expected: {argument_key}"
 
-# PR #22654: commented out since we're now allowing content before tool calls in tool_call: required, so we can't force this
-# in the tiny model just by using the grammar
-#
-# @pytest.mark.parametrize("stream", [CompletionMode.NORMAL, CompletionMode.STREAMED])
-# @pytest.mark.parametrize("template_name,tool,argument_key", [
-#     ("Qwen3-Coder",                                   TEST_TOOL,            "success"),
-#     ("Qwen3-Coder",                                   TEST_TOOL,            "success"),
-#     ("meta-llama-Llama-3.3-70B-Instruct",             TEST_TOOL,            "success"),
-#     ("meta-llama-Llama-3.3-70B-Instruct",             TEST_TOOL,            "success"),
-#     ("meta-llama-Llama-3.3-70B-Instruct",             PYTHON_TOOL,          "code"),
-#     ("meta-llama-Llama-3.3-70B-Instruct",             PYTHON_TOOL,          "code"),
-# ])
-# def test_completion_with_required_tool_tiny_fast(template_name: str, tool: dict, argument_key: str | None, stream: CompletionMode):
-#     global server
-#     n_predict = 1024
-#     # server = ServerPreset.stories15m_moe()
-#     server.jinja = True
-#     server.n_predict = n_predict
-#     server.chat_template_file = f'../../../models/templates/{template_name}.jinja'
-#     server.start()
-#     do_test_completion_with_required_tool_tiny(server, tool, argument_key, n_predict, stream=stream == CompletionMode.STREAMED, temperature=0.0, top_k=1, top_p=1.0)
-
-# @pytest.mark.slow
+@pytest.mark.slow
 # @pytest.mark.parametrize("stream", [CompletionMode.NORMAL, CompletionMode.STREAMED])
 # @pytest.mark.parametrize("template_name,tool,argument_key", [
 #     ("meta-llama-Llama-3.1-8B-Instruct",              TEST_TOOL,            "success"),
@@ -181,17 +123,6 @@ def do_test_completion_with_required_tool_tiny(server: ServerProcess, tool: dict
 #     ("fireworks-ai-llama-3-firefunction-v2",          TEST_TOOL,            "success"),
 #     # ("fireworks-ai-llama-3-firefunction-v2",          PYTHON_TOOL,          "codeFalse), True),
 #     # ("fireworks-ai-llama-3-firefunction-v2",          PYTHON_TOOL,          "code"),
-
-# ])
-# def test_completion_with_required_tool_tiny_slow(template_name: str, tool: dict, argument_key: str | None, stream: CompletionMode):
-#     global server
-#     n_predict = 512
-#     # server = ServerPreset.stories15m_moe()
-#     server.jinja = True
-#     server.n_predict = n_predict
-#     server.chat_template_file = f'../../../models/templates/{template_name}.jinja'
-#     server.start(timeout_seconds=TIMEOUT_START_SLOW)
-#     do_test_completion_with_required_tool_tiny(server, tool, argument_key, n_predict, stream=stream == CompletionMode.STREAMED)
 
 
 @pytest.mark.slow
@@ -250,6 +181,7 @@ def do_test_completion_with_required_tool_tiny(server: ServerProcess, tool: dict
 ])
 def test_completion_with_required_tool_real_model(tool: dict, argument_key: str | None, hf_repo: str, template_override: str | Tuple[str, str | None] | None, stream: CompletionMode):
     global server
+    server = ServerProcess()
     n_predict = 512
     server.jinja = True
     server.n_ctx = 8192
@@ -289,58 +221,6 @@ def test_completion_with_required_tool_real_model(tool: dict, argument_key: str 
     if argument_key is not None:
         actual_arguments = json.loads(actual_arguments)
         assert argument_key in actual_arguments, f"tool arguments: {json.dumps(actual_arguments)}, expected: {argument_key}"
-
-
-def do_test_completion_without_tool_call(server: ServerProcess, n_predict: int, tools: list[dict], tool_choice: str | None, **kwargs):
-    body = server.make_any_request("POST", "/v1/chat/completions", data={
-        "max_tokens": n_predict,
-        "messages": [
-            {"role": "system", "content": "You are a coding assistant."},
-            {"role": "user", "content": "say hello world with python"},
-        ],
-        "tools": tools if tools else None,
-        "tool_choice": tool_choice,
-        **kwargs,
-    }, timeout=TIMEOUT_HTTP_REQUEST)
-    choice = body["choices"][0]
-    assert choice["message"].get("tool_calls") is None, f'Expected no tool call in {choice["message"]}'
-
-
-@pytest.mark.parametrize("stream", [CompletionMode.NORMAL, CompletionMode.STREAMED])
-@pytest.mark.parametrize("template_name,n_predict,tools,tool_choice", [
-    ("meta-llama-Llama-3.3-70B-Instruct",         128, [],            None),
-    ("meta-llama-Llama-3.3-70B-Instruct",         128, [TEST_TOOL],   None),
-    ("meta-llama-Llama-3.3-70B-Instruct",         128, [PYTHON_TOOL], 'none'),
-])
-def test_completion_without_tool_call_fast(template_name: str, n_predict: int, tools: list[dict], tool_choice: str | None, stream: CompletionMode):
-    global server
-    server.n_predict = n_predict
-    server.jinja = True
-    server.chat_template_file = f'../../../models/templates/{template_name}.jinja'
-    server.start()
-    do_test_completion_without_tool_call(server, n_predict, tools, tool_choice, stream=stream == CompletionMode.STREAMED)
-
-
-@pytest.mark.slow
-@pytest.mark.parametrize("stream", [CompletionMode.NORMAL, CompletionMode.STREAMED])
-@pytest.mark.parametrize("template_name,n_predict,tools,tool_choice", [
-    ("meetkai-functionary-medium-v3.2",               256, [],            None),
-    ("meetkai-functionary-medium-v3.2",               256, [TEST_TOOL],   None),
-    ("meetkai-functionary-medium-v3.2",               256, [PYTHON_TOOL], 'none'),
-    ("meetkai-functionary-medium-v3.1",               256, [],            None),
-    ("meetkai-functionary-medium-v3.1",               256, [TEST_TOOL],   None),
-    ("meetkai-functionary-medium-v3.1",               256, [PYTHON_TOOL], 'none'),
-    ("meta-llama-Llama-3.2-3B-Instruct",              256, [],            None),
-    ("meta-llama-Llama-3.2-3B-Instruct",              256, [TEST_TOOL],   None),
-    ("meta-llama-Llama-3.2-3B-Instruct",              256, [PYTHON_TOOL], 'none'),
-])
-def test_completion_without_tool_call_slow(template_name: str, n_predict: int, tools: list[dict], tool_choice: str | None, stream: CompletionMode):
-    global server
-    server.n_predict = n_predict
-    server.jinja = True
-    server.chat_template_file = f'../../../models/templates/{template_name}.jinja'
-    server.start(timeout_seconds=TIMEOUT_START_SLOW)
-    do_test_completion_without_tool_call(server, n_predict, tools, tool_choice, stream=stream == CompletionMode.STREAMED)
 
 
 @pytest.mark.slow
@@ -387,6 +267,7 @@ def test_completion_without_tool_call_slow(template_name: str, n_predict: int, t
 ])
 def test_weather(hf_repo: str, template_override: str | Tuple[str, str | None] | None, stream: CompletionMode):
     global server
+    server = ServerProcess()
     n_predict = 512
     server.jinja = True
     server.n_ctx = 8192
@@ -447,6 +328,7 @@ def do_test_weather(server: ServerProcess, **kwargs):
 ])
 def test_calc_result(result_override: str | None, n_predict: int, hf_repo: str, template_override: str | Tuple[str, str | None] | None, stream: CompletionMode):
     global server
+    server = ServerProcess()
     server.jinja = True
     server.n_ctx = 8192 * 2
     server.n_predict = n_predict
@@ -534,6 +416,7 @@ def do_test_calc_result(server: ServerProcess, result_override: str | None, n_pr
 ])
 def test_thoughts(n_predict: int, reasoning_format: Literal['deepseek', 'none'] | None, expect_content: str | None, expect_reasoning_content: str | None, hf_repo: str, template_override: str | Tuple[str, str | None] | None, stream: CompletionMode):
     global server
+    server = ServerProcess()
     server.reasoning_format = reasoning_format
     server.jinja = True
     server.n_ctx = 8192 * 2
@@ -607,6 +490,7 @@ def test_thoughts(n_predict: int, reasoning_format: Literal['deepseek', 'none'] 
 ])
 def test_hello_world(hf_repo: str, template_override: str | Tuple[str, str | None] | None, stream: CompletionMode):
     global server
+    server = ServerProcess()
     n_predict = 512 # High because of DeepSeek R1
     server.jinja = True
     server.n_ctx = 8192

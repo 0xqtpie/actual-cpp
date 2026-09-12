@@ -52,9 +52,8 @@ class ServerProcess:
     debug: bool = False
     server_port: int = 8080
     server_host: str = "127.0.0.1"
-    model_hf_repo: str | None = "ggml-org/models"
-    model_hf_file: str | None = "tinyllamas/stories260K.gguf"
-    model_alias: str = "tinyllama-2"
+    model_hf_repo: str | None = None
+    model_hf_file: str | None = None
     temperature: float = 0.8
     seed: int = 42
     offline: bool = False
@@ -492,7 +491,6 @@ class ServerProcess:
             return response.body
 
 
-
 server_instances: Set[ServerProcess] = set()
 
 
@@ -510,19 +508,6 @@ class ServerPreset:
             server.start()
             server.stop()
 
-    @staticmethod
-    def tinyllama2() -> ServerProcess:
-        server = ServerProcess()
-        server.offline = True # will be downloaded by load_all()
-        server.model_hf_repo = "ggml-org/test-model-stories260K"
-        server.model_hf_file = None
-        server.model_alias = "tinyllama-2"
-        server.n_ctx = 512
-        server.n_batch = 32
-        server.n_slots = 2
-        server.n_predict = 64
-        server.seed = 42
-        return server
 
     @staticmethod
     def bert_bge_small() -> ServerProcess:
@@ -555,35 +540,6 @@ class ServerPreset:
         server.server_embeddings = True
         return server
 
-    @staticmethod
-    def tinyllama_infill() -> ServerProcess:
-        server = ServerProcess()
-        server.offline = True # will be downloaded by load_all()
-        server.model_hf_repo = "ggml-org/test-model-stories260K-infill"
-        server.model_hf_file = None
-        server.model_alias = "tinyllama-infill"
-        server.n_ctx = 2048
-        server.n_batch = 1024
-        server.n_slots = 1
-        server.n_predict = 64
-        server.temperature = 0.0
-        server.seed = 42
-        return server
-
-    @staticmethod
-    def stories15m_moe() -> ServerProcess:
-        server = ServerProcess()
-        server.offline = True # will be downloaded by load_all()
-        server.model_hf_repo = "ggml-org/stories15M_MOE"
-        server.model_hf_file = "stories15M_MOE-F16.gguf"
-        server.model_alias = "stories15m-moe"
-        server.n_ctx = 2048
-        server.n_batch = 1024
-        server.n_slots = 1
-        server.n_predict = 64
-        server.temperature = 0.0
-        server.seed = 42
-        return server
 
     @staticmethod
     def jina_reranker_tiny() -> ServerProcess:
