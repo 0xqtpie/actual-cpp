@@ -132,23 +132,7 @@ class RemoteTensor:
 
 
 class SafetensorRemote:
-    """
-    Uility class to handle remote safetensor files.
-    This class is designed to work with Hugging Face model repositories.
-
-    Example (one model has single safetensor file, the other has multiple):
-        for model_id in ["ngxson/TEST-Tiny-Llama4", "Qwen/Qwen2.5-7B-Instruct"]:
-            tensors = SafetensorRemote.get_list_tensors_hf_model(model_id)
-            print(tensors)
-
-    Example reading tensor data:
-        tensors = SafetensorRemote.get_list_tensors_hf_model(model_id)
-        for name, meta in tensors.items():
-            dtype, shape, offset_start, size, remote_safetensor_url = meta
-            # read the tensor data
-            data = SafetensorRemote.get_data_by_range(remote_safetensor_url, offset_start, size)
-            print(data)
-    """
+    """Read tensor metadata and ranges from remote safetensor files."""
 
     BASE_DOMAIN = "https://huggingface.co"
     REQUEST_MAX_ATTEMPTS = 8
