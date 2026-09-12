@@ -50,7 +50,6 @@ Function calling is supported for all models (see https://github.com/ggml-org/ll
 | INSAIT-Institute-BgGPT-Gemma-2-27B-IT-v1.0.jinja | Generic |
 | Ihor-Text2Graph-R1-Qwen2.5-0.5b.jinja | Hermes 2 Pro |
 | Infinigence-Megrez-3B-Instruct.jinja | Generic |
-| Josephgflowers-TinyLlama_v1.1_math_code-world-test-1.jinja | Generic |
 | LGAI-EXAONE-EXAONE-3.5-2.4B-Instruct.jinja | Generic |
 | LGAI-EXAONE-EXAONE-3.5-7.8B-Instruct.jinja | Generic |
 | LatitudeGames-Wayfarer-12B.jinja | Generic |
@@ -111,7 +110,6 @@ Function calling is supported for all models (see https://github.com/ggml-org/ll
 | THUDM-glm-edge-1.5b-chat.jinja | Generic |
 | Tarek07-Progenitor-V1.1-LLaMa-70B.jinja | Llama 3.x |
 | TheBloke-FusionNet_34Bx2_MoE-AWQ.jinja | Generic |
-| TinyLlama-TinyLlama-1.1B-Chat-v1.0.jinja | Generic |
 | UCLA-AGI-Mistral7B-PairRM-SPPO-Iter3.jinja | Generic |
 | ValiantLabs-Llama3.1-8B-Enigma.jinja | Llama 3.x |
 | abacusai-Fewshot-Metamath-OrcaVicuna-Mistral.jinja | Generic |

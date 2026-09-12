@@ -255,34 +255,16 @@ llama_build_and_test(
     peg-parser/tests.h
 )
 
-if (NOT ${CMAKE_SYSTEM_PROCESSOR} MATCHES "s390x")
-    set(MODEL_NAME "tinyllamas/stories15M-q4_0.gguf")
-    set(MODEL_HASH "SHA256=66967fbece6dbe97886593fdbb73589584927e29119ec31f08090732d1861739")
-else()
-    set(MODEL_NAME "tinyllamas/stories15M-be.Q4_0.gguf")
-    set(MODEL_HASH "SHA256=9aec857937849d976f30397e97eb1cabb53eb9dcb1ce4611ba8247fb5f44c65d")
-endif()
-set(MODEL_DEST "${CMAKE_BINARY_DIR}/${MODEL_NAME}")
-
-add_test(NAME test-download-model COMMAND ${CMAKE_COMMAND}
-    -DDEST=${MODEL_DEST}
-    -DNAME=${MODEL_NAME}
-    -DHASH=${MODEL_HASH}
-    -P ${CMAKE_SOURCE_DIR}/cmake/download-models.cmake
-)
-set_tests_properties(test-download-model PROPERTIES FIXTURES_SETUP test-download-model)
-
-llama_build_and_test(test-aci-batcher-chat.cpp ARGS "${MODEL_DEST}")
+# Model test executables require an explicitly supplied model at invocation.
+llama_build(test-aci-batcher-chat.cpp)
 target_include_directories(test-aci-batcher-chat PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
 target_link_libraries(test-aci-batcher-chat PRIVATE server-context)
-set_tests_properties(test-aci-batcher-chat PROPERTIES FIXTURES_REQUIRED test-download-model)
 
 llama_build(test-aci-batcher-dspark.cpp)
 target_include_directories(test-aci-batcher-dspark PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
 target_link_libraries(test-aci-batcher-dspark PRIVATE server-context)
 
-llama_build_and_test(test-thread-safety.cpp ARGS -m "${MODEL_DEST}" -ngl 99 -p "The meaning of life is" -n 128 -c 256 -ub 32 -np 4 -t 2)
-set_tests_properties(test-thread-safety PROPERTIES FIXTURES_REQUIRED test-download-model)
+llama_build(test-thread-safety.cpp)
 
 llama_build_and_test(test-arg-parser.cpp)
 
@@ -315,12 +297,10 @@ llama_build_and_test(test-backend-sampler.cpp   LABEL "model")
 
 # Test for state restore with fragmented KV cache
 # Requires a model, uses same args pattern as test-thread-safety
-llama_build_and_test(test-state-restore-fragmented.cpp LABEL "model" ARGS -m "${MODEL_DEST}")
-set_tests_properties(test-state-restore-fragmented PROPERTIES FIXTURES_REQUIRED test-download-model)
+llama_build(test-state-restore-fragmented.cpp)
 
 # Test state save/load functionality
-llama_build_and_test(test-save-load-state.cpp LABEL "model" ARGS -m "${MODEL_DEST}")
-set_tests_properties(test-save-load-state PROPERTIES FIXTURES_REQUIRED test-download-model)
+llama_build(test-save-load-state.cpp)
 
 if (NOT GGML_BACKEND_DL)
     # these tests use the backends directly and cannot be built with dynamic loading

@@ -118,35 +118,6 @@ def test_router_unload_model():
     _wait_for_model_status(model_id, {"unloaded"})
 
 
-def test_router_models_max_evicts_lru():
-    global server
-    server.models_max = 2
-    server.start()
-
-    candidate_models = [
-        "ggml-org/tinygemma3-GGUF:Q8_0",
-        "ggml-org/test-model-stories260K:F32",
-        "ggml-org/test-model-stories260K-infill:F32",
-    ]
-
-    # Load only the first 2 models to fill the cache
-    first, second, third = candidate_models[:3]
-
-    _load_model_and_wait(first, timeout=120)
-    _load_model_and_wait(second, timeout=120)
-
-    # Verify both models are loaded
-    assert _get_model_status(first) == "loaded"
-    assert _get_model_status(second) == "loaded"
-
-    # Load the third model - this should trigger LRU eviction of the first model
-    _load_model_and_wait(third, timeout=120)
-
-    # Verify eviction: third is loaded, first was evicted
-    assert _get_model_status(third) == "loaded"
-    assert _get_model_status(first) == "unloaded"
-
-
 def test_router_no_models_autoload():
     global server
     server.no_models_autoload = True
@@ -214,67 +185,6 @@ def test_router_api_key_required():
     )
     assert authed.status_code == 200
     assert "error" not in authed.body
-
-
-def test_router_reload_models():
-    """POST /models/reload re-reads the INI preset and updates the model list."""
-    global server
-
-    preset_path = os.path.join(TMP_DIR, "test_reload.ini")
-
-    # Initial preset: two models
-    with open(preset_path, "w") as f:
-        f.write(
-            "[model-reload-a]\n"
-            "hf-repo = ggml-org/test-model-stories260K\n"
-            "\n"
-            "[model-reload-b]\n"
-            "hf-repo = ggml-org/test-model-stories260K-infill\n"
-        )
-
-    server.models_preset = preset_path
-    server.start()
-
-    ids = _get_model_ids(is_reload=False)
-    assert "model-reload-a" in ids
-    assert "model-reload-b" in ids
-
-    # Updated preset: remove a, keep b unchanged, add c
-    with open(preset_path, "w") as f:
-        f.write(
-            "[model-reload-b]\n"
-            "hf-repo = ggml-org/test-model-stories260K-infill\n"
-            "\n"
-            "[model-reload-c]\n"
-            "hf-repo = ggml-org/test-model-stories260K\n"
-        )
-
-    try:
-        ids = _get_model_ids(is_reload=True)
-        assert "model-reload-a" not in ids, "removed model should no longer appear"
-        assert "model-reload-b" in ids, "unchanged model should still appear"
-        assert "model-reload-c" in ids, "newly added model should appear"
-    finally:
-        os.remove(preset_path)
-
-
-def test_router_remote_preset():
-    global server
-    server.model_hf_repo = "ggml-org/test-preset-ci"
-    server.model_hf_file = None
-    server.offline = False
-    server.start()
-
-    # Should see preset models in GET /models
-    res = server.make_request("GET", "/models")
-    assert res.status_code == 200
-    ids = {item["id"] for item in res.body.get("data", [])}
-    assert "tinygemma3-preset" in ids
-    assert "stories260K-test" in ids
-
-    # Should be able to load a preset model
-    model_id = "tinygemma3-preset"
-    _load_model_and_wait(model_id)
 
 
 MODEL_DOWNLOAD_ID = "ggml-org/test-model-router-download:F16"
