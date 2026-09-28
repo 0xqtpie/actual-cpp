@@ -27,8 +27,8 @@ build-laya/bin/test-aci-laya .laya-model/laya-f16.gguf tests/laya/golden/mixed_u
 ```
 
 Use F16. The initial Q8_0 experiment (F16 embeddings and scorer/action weights)
-exceeded the 0.1 scorer-logit tolerance and is not qualified. CUDA has not been
-qualified by these Mac checks. `--device gpu` chooses an available ggml GPU,
+exceeded the 0.1 scorer-logit tolerance and is not qualified. CUDA F16 is qualified
+on NVIDIA GB10 with CUDA 13.0 and driver 580.142. `--device gpu` chooses an available ggml GPU,
 falling back to CPU if none is available; inspect backend logs when qualifying.
 
 ## Contract
@@ -64,3 +64,32 @@ absolute tolerance 0.01. Action logits near magnitude 1,500 use absolute toleran
 
 The batcher test exercises ordinary responses, both streaming serializers,
 concurrent calls, malformed requests and cancellation through the production FFI.
+
+## CUDA qualification
+
+On 2026-09-28, all eight fixtures and the embedded API test passed on a
+DGX Spark (NVIDIA GB10, compute capability 12.1, CUDA 13.0.88, driver 580.142).
+The F16 artifact SHA-256 is
+`11832e526b0b8fb85354e2b66f80410688f7b73aad04d6bced89de642d2d6fdc`.
+Maximum absolute errors were 0.004292 for scorer logits, 0.0008 for
+probabilities/confidence, 0.0002 for scores, and 0.299439 for raw action logits.
+No tolerances were relaxed. Nsight Systems recorded CUDA matrix multiplication,
+softmax, and other kernels during decision execution.
+
+```sh
+CUDACXX=/usr/local/cuda/bin/nvcc cmake -S . -B build-cuda \
+  -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=121 \
+  -DLLAMA_BUILD_TESTS=ON -DLLAMA_BUILD_SERVER=ON \
+  -DLLAMA_BUILD_UI=OFF -DLLAMA_BUILD_APP=OFF -DCMAKE_BUILD_TYPE=Release
+cmake --build build-cuda --target llama-laya-cli test-aci-laya -j4
+uv run --no-project --python 3.13 python tests/laya/check_parity.py \
+  build-cuda/bin/llama-laya-cli .laya-model/laya-f16.gguf \
+  --device gpu --require-backend CUDA0
+build-cuda/bin/test-aci-laya .laya-model/laya-f16.gguf \
+  tests/laya/golden/mixed_unicode.json --gpu
+```
+
+The backend assertion rejects silent CPU fallback. GB10 is classified by ggml
+as an integrated GPU, so selection uses `ggml_backend_init_best()` to include
+both integrated and discrete GPUs. Use the architecture appropriate to the
+target card when rebuilding; other CUDA GPU families still need qualification.

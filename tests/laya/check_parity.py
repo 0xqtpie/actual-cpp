@@ -12,6 +12,10 @@ def main():
     parser.add_argument("cli", type=Path)
     parser.add_argument("model", type=Path)
     parser.add_argument("--device", choices=("cpu", "gpu"), default="cpu")
+    parser.add_argument(
+        "--require-backend",
+        help="fail if a fixture uses a different backend, e.g. CUDA0",
+    )
     parser.add_argument("--logit-atol", type=float, default=0.04)
     parser.add_argument("--probability-atol", type=float, default=0.01)
     args = parser.parse_args()
@@ -49,6 +53,13 @@ def main():
             raise AssertionError(
                 f"{fixture_path.name}: runtime failed: {run.stderr[-2000:]}"
             )
+        if args.require_backend:
+            selected = [
+                line.split("Laya backend: ", 1)[1].strip()
+                for line in run.stderr.splitlines()
+                if "Laya backend: " in line
+            ]
+            assert selected == [args.require_backend], (fixture_path.name, selected)
         actual = json.loads(run.stdout)
         for qid, expected in fixture["per_question"].items():
             observed = actual["per_question"][qid]
@@ -120,6 +131,7 @@ def main():
             {
                 "model": str(args.model),
                 "device": args.device,
+                "required_backend": args.require_backend,
                 "max_absolute_error": maximum,
             }
         )

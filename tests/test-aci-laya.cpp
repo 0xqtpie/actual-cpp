@@ -29,14 +29,19 @@ static bool capture(aci_delta_type kind, const char * text, int32_t, const char 
 
 int main(int argc, char ** argv) {
     try {
-        require(argc == 3, "usage: test-aci-laya MODEL FIXTURE");
+        require(argc == 3 || (argc == 4 && std::string(argv[3]) == "--gpu"),
+                "usage: test-aci-laya MODEL FIXTURE [--gpu]");
+        const bool gpu = argc == 4;
         std::ifstream file(argv[2]);
         json fixture;
         file >> fixture;
         const json payload = {{"state", fixture.at("state")}, {"questions", fixture.at("questions")}};
         ggml_backend_load_all();
+        require(!gpu || ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU) ||
+                ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_IGPU), "GPU backend unavailable");
         aci_batcher_params params {};
         params.model_path = argv[1];
+        params.n_gpu_layers = gpu ? -1 : 0;
         params.n_threads = 4;
         params.n_threads_batch = 4;
         params.n_parallel = 1;

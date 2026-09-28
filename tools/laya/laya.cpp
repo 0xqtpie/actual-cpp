@@ -443,11 +443,12 @@ laya_model * laya_model_load_from_file(const char * fname, bool use_gpu) {
     model->act_head_2_b = get_tensor("act_head.2.bias");
 
     // backend
-    if (use_gpu) model->backend.reset(ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_GPU, nullptr));
+    if (use_gpu) model->backend.reset(ggml_backend_init_best());
     if (!model->backend) model->backend.reset(ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr));
     if (!model->backend) {
         throw std::runtime_error("failed to initialize CPU backend");
     }
+    laya_log("Laya backend: %s\n", ggml_backend_name(model->backend.get()));
 
     // alloc weights and read tensor data from file
     {
