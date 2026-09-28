@@ -1,4 +1,5 @@
 #include "aci-batcher.h"
+#include "aci-laya.h"
 
 #include "common.h"
 #include "ggml-backend.h"
@@ -30,6 +31,8 @@
 using json = nlohmann::ordered_json;
 
 struct aci_batcher {
+    std::unique_ptr<aci_laya> laya;
+    uint64_t decision_cache_limit_bytes = 0;
     common_params params;
     std::unique_ptr<server_context> ctx_server = std::make_unique<server_context>();
     std::unique_ptr<server_routes> routes;
@@ -783,6 +786,19 @@ aci_batcher * aci_batcher_init_with_options_v2(
     }
 
     batcher->params = aci_batcher_common_params(*params_in, *prompt_state_options);
+    if (aci_laya_model_file(params_in->model_path)) {
+        try {
+            if (speculative_options->dspark_draft_path && speculative_options->dspark_draft_path[0]) {
+                throw std::invalid_argument("Laya does not support DSpark");
+            }
+            batcher->laya = std::make_unique<aci_laya>(*params_in);
+            batcher->decision_cache_limit_bytes = prompt_state_options->prompt_cache_limit_bytes;
+            batcher->context_length = laya_model_hparams(batcher->laya->model.get()).max_len;
+        } catch (const std::exception & e) {
+            aci_batcher_set_error(batcher.get(), e.what());
+        }
+        return batcher.release();
+    }
     const common_params fallback_params = batcher->params;
     const bool dspark_configured = aci_batcher_configure_dspark(
         batcher->params, *speculative_options, aci_batcher_has_local_cuda_device(), batcher->dspark_status);
@@ -900,7 +916,7 @@ const char * aci_batcher_chat_with_abort(
         void * stream_user_data,
         aci_abort_callback abort_callback,
         void * abort_user_data) {
-    if (batcher == nullptr || !batcher->routes) {
+    if (batcher == nullptr || (!batcher->routes && !batcher->laya)) {
         return aci_strdup("{\"error\":\"aci_batcher is not initialized\"}");
     }
     if (request_json == nullptr) {
@@ -957,6 +973,10 @@ const char * aci_batcher_chat_with_abort(
             return aci_strdup(aborted.load(std::memory_order_seq_cst)
                 ? "{\"error\":\"aborted\"}"
                 : "{\"error\":\"aci_batcher is shutting down\"}");
+        }
+
+        if (batcher->laya) {
+            return aci_strdup(batcher->laya->chat(body, callback, stream_user_data, should_stop).dump());
         }
 
         server_http_req req {
@@ -1025,6 +1045,10 @@ uint32_t aci_batcher_context_length(const aci_batcher * batcher) {
     return batcher ? batcher->context_length : 0;
 }
 
+bool aci_batcher_is_decision_model(const aci_batcher * batcher) {
+    return batcher && batcher->laya != nullptr;
+}
+
 bool aci_batcher_supports_reasoning(const aci_batcher * batcher) {
     return batcher ? batcher->supports_reasoning : false;
 }
@@ -1075,6 +1099,7 @@ bool aci_batcher_get_prompt_state_stats_v1(
     result.version = ACI_BATCHER_PROMPT_STATE_STATS_VERSION_1;
     result.prompt_cache_bytes = snapshot.prompt_cache.current_bytes;
     result.prompt_cache_limit_bytes = snapshot.prompt_cache.limit_bytes;
+    if (batcher->laya) result.prompt_cache_limit_bytes = batcher->decision_cache_limit_bytes;
     result.live_checkpoint_bytes = snapshot.live_checkpoint_bytes;
     result.prompt_cache_entries = snapshot.prompt_cache.entries;
     result.prompt_cache_evictions = snapshot.prompt_cache.evictions;
@@ -1120,6 +1145,13 @@ bool aci_batcher_get_kv_occupancy_stats_v1(
 int32_t aci_batcher_count_text_tokens(aci_batcher * batcher, const char * text) {
     if (!batcher || !text) {
         return -1;
+    }
+    if (batcher->laya) {
+        try {
+            return static_cast<int32_t>(laya_tokenize(batcher->laya->model.get(), text).size());
+        } catch (...) {
+            return -1;
+        }
     }
     llama_context * ctx = batcher->ctx_server->get_llama_context();
     if (ctx == nullptr) {

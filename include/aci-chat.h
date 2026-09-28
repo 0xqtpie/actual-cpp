@@ -297,6 +297,9 @@ ACI_BATCHER_API const char * aci_batcher_chat_with_abort(
 /** Actual shared context length of the embedded batcher. */
 ACI_BATCHER_API uint32_t aci_batcher_context_length(const aci_batcher * batcher);
 
+/** True for non-autoregressive models whose prompt state has no KV cache. */
+ACI_BATCHER_API bool aci_batcher_is_decision_model(const aci_batcher * batcher);
+
 /** Whether the loaded model/chat template supports reasoning. */
 ACI_BATCHER_API bool aci_batcher_supports_reasoning(const aci_batcher * batcher);
 
