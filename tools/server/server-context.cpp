@@ -3684,6 +3684,18 @@ private:
         // next, batch any pending prompts without exceeding n_batch
         if (params_base.cont_batching || batch.size() == 0) {
             bool add_ok = true; // false means the batch is full, skip remaining slots
+            auto * prompt_reference = slot_batched;
+            const auto n_prefilling = std::count_if(slots.begin(), slots.end(), [&](server_slot & slot) {
+                if (slot.state != SLOT_STATE_PROCESSING_PROMPT && slot.state != SLOT_STATE_STARTED) {
+                    return false;
+                }
+                if (!prompt_reference) {
+                    prompt_reference = &slot;
+                }
+                return prompt_reference->can_batch_with(slot);
+            });
+            const int32_t prompt_budget = std::max<int32_t>(1,
+                (n_batch - batch.size()) / std::max<int32_t>(1, n_prefilling));
 
             iterate(slots, [&](server_slot & slot) {
                 if (!add_ok || batch.size() >= n_batch) {
@@ -4090,7 +4102,10 @@ private:
                     const auto last_user_pos = spans.last_user_message_pos();
 
                     // add prompt tokens for processing in the current batch
-                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
+                    const int32_t slot_batch_end = slot.can_split()
+                        ? std::min<int32_t>(n_batch, n_tokens_prev + prompt_budget)
+                        : n_batch;
+                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < slot_batch_end) {
                         // get next token to process
                         llama_token cur_tok = input_tokens[slot.prompt.n_tokens()];
                         if (cur_tok == LLAMA_TOKEN_NULL) {
