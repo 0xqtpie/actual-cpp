@@ -198,6 +198,13 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
 
     llama_build_and_test(test-llama-archs.cpp)
 
+    if (GGML_METAL)
+        llama_test(test-llama-archs NAME test-qwen4exp-mtp-metal
+            ARGS -a qwen4exp -s 1068021971)
+        set_tests_properties(test-qwen4exp-mtp-metal PROPERTIES
+            ENVIRONMENT "GGML_METAL_TENSOR_DISABLE=1")
+    endif()
+
     set(MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-models/")
     file(MAKE_DIRECTORY "${MODEL_DIR}")
 

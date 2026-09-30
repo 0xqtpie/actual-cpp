@@ -46,7 +46,11 @@ static void set_tensor_data(struct ggml_tensor * tensor, void * userdata) {
     std::hash<std::string> hasher;
     seed ^= hasher(tensor->name);
     std::mt19937 gen(seed);
-    std::normal_distribution<float> dis(0.0f, 1.0e-2f);
+    // Near-zero MTP input gains collapse the synthetic activations into FP16
+    // subnormals on simdgroup Metal kernels. Use unit-centered RMSNorm gains.
+    const bool mtp_input_norm = strstr(tensor->name, ".nextn.enorm.weight") ||
+                                strstr(tensor->name, ".nextn.hnorm.weight");
+    std::normal_distribution<float> dis(mtp_input_norm ? 1.0f : 0.0f, 1.0e-2f);
 
     const int64_t ne = ggml_nelements(tensor);
     if (tensor->type == GGML_TYPE_F32) {
