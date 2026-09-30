@@ -1088,6 +1088,8 @@ json oaicompat_chat_params_parse(
         inputs.chat_template_kwargs[item.key()] = item.value().dump();
     }
 
+    common_chat_templates_normalize_reasoning_effort(opt.tmpls.get(), body, inputs.chat_template_kwargs);
+
     // parse the "enable_thinking" kwarg to override the default value
     auto enable_thinking_kwarg = json_value(inputs.chat_template_kwargs, "enable_thinking", std::string(""));
     if (enable_thinking_kwarg == "true") {
@@ -1096,38 +1098,6 @@ json oaicompat_chat_params_parse(
         inputs.enable_thinking = false;
     } else if (!enable_thinking_kwarg.empty() && enable_thinking_kwarg[0] == '"') {
         throw std::invalid_argument("invalid type for \"enable_thinking\" (expected boolean, got string)");
-    }
-
-    // Parse also the OAI "reasoning_effort": "none" specific value
-    if (body.contains("reasoning_effort")) {
-        auto reasoning_effort = json_value(body, "reasoning_effort", std::string(""));
-        if (reasoning_effort == "none") {
-            inputs.enable_thinking = false;
-        } // other reasoning_effort values are model-specific and not yet handled
-    }
-
-    // Clamp "reasoning_effort" to a value the template accepts. Templates
-    // like tencent-Hy3 raise on effort values outside their native enum,
-    // which would turn the whole request into a hard failure.
-    auto effort_it = inputs.chat_template_kwargs.find("reasoning_effort");
-    if (effort_it != inputs.chat_template_kwargs.end()) {
-        const json effort_json = json::parse(effort_it->second, nullptr, /* allow_exceptions = */ false);
-        if (effort_json.is_null()) {
-            // null means "unset", but validating templates raise on it.
-            inputs.chat_template_kwargs.erase(effort_it);
-        } else if (effort_json.is_string()) {
-            const std::string requested = effort_json.get<std::string>();
-            const auto clamp = common_chat_templates_clamp_reasoning_effort(opt.tmpls.get(), requested);
-            if (clamp.drop) {
-                LOG_WRN("reasoning_effort '%s' is not supported by this model's chat template; using the template default\n",
-                        requested.c_str());
-                inputs.chat_template_kwargs.erase(effort_it);
-            } else if (clamp.value != requested) {
-                LOG_WRN("reasoning_effort '%s' is not supported by this model's chat template; clamped to '%s'\n",
-                        requested.c_str(), clamp.value.c_str());
-                effort_it->second = json(clamp.value).dump();
-            }
-        }
     }
 
     inputs.force_pure_content = opt.force_pure_content;

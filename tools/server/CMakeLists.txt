@@ -6,6 +6,9 @@ set(TARGET server-context)
 
 add_library(${TARGET} STATIC
     aci-batcher.cpp
+    aci-laya.cpp
+    ../laya/laya.cpp
+    ../laya/laya-decision.cpp
     aci-batcher.h
     server-chat.cpp
     server-chat.h
@@ -32,6 +35,7 @@ if (BUILD_SHARED_LIBS)
 endif()
 
 target_include_directories(${TARGET} PRIVATE ../mtmd)
+target_include_directories(${TARGET} PRIVATE ../laya)
 target_include_directories(${TARGET} PRIVATE ${CMAKE_SOURCE_DIR}/include)
 target_include_directories(${TARGET} PRIVATE ${CMAKE_SOURCE_DIR})
 target_link_libraries(${TARGET} PUBLIC llama-common mtmd ${CMAKE_THREAD_LIBS_INIT})

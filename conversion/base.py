@@ -1038,6 +1038,10 @@ class ModelBase:
 
     @staticmethod
     def load_hparams(dir_model: Path, is_mistral_format: bool):
+        if (dir_model / "rl_agent_config.json").is_file():
+            from .laya import _load_laya_hparams
+
+            return _load_laya_hparams(dir_model)
         if is_mistral_format:
             with open(dir_model / "params.json", "r", encoding="utf-8") as f:
                 config = json.load(f)
