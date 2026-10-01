@@ -297,8 +297,20 @@ ACI_BATCHER_API const char * aci_batcher_chat_with_abort(
 /** Actual shared context length of the embedded batcher. */
 ACI_BATCHER_API uint32_t aci_batcher_context_length(const aci_batcher * batcher);
 
+/** True for non-autoregressive models whose prompt state has no KV cache. */
+ACI_BATCHER_API bool aci_batcher_is_decision_model(const aci_batcher * batcher);
+
 /** Whether the loaded model/chat template supports reasoning. */
 ACI_BATCHER_API bool aci_batcher_supports_reasoning(const aci_batcher * batcher);
+
+/**
+ * Return the batcher-owned JSON reasoning capability object.
+ *
+ * The returned pointer remains valid until aci_batcher_free() and must not be
+ * freed by the caller. The object has the shape
+ * {"efforts":string[],"defaultEffort":string|null,"canDisable":boolean}.
+ */
+ACI_BATCHER_API const char * aci_batcher_reasoning_capabilities_json(const aci_batcher * batcher);
 
 /** Whether the loaded model+mmproj accepts image (vision) input. */
 ACI_BATCHER_API bool aci_batcher_supports_vision(const aci_batcher * batcher);

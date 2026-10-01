@@ -6,6 +6,7 @@
 
 #include "llama-memory.h"
 #include "llama.h"
+#include "llama-memory.h"
 
 #include <cstdint>
 #include <map>

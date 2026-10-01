@@ -274,6 +274,9 @@ llama_build_and_test(
 
 # Model test executables require an explicitly supplied model at invocation.
 llama_build(test-aci-batcher-chat.cpp)
+llama_build(test-aci-laya.cpp)
+target_include_directories(test-aci-laya PRIVATE ${PROJECT_SOURCE_DIR}/tools/laya)
+target_link_libraries(test-aci-laya PRIVATE server-context)
 target_include_directories(test-aci-batcher-chat PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
 target_link_libraries(test-aci-batcher-chat PRIVATE server-context)
 

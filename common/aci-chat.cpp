@@ -472,6 +472,27 @@ const char * aci_session_chat_with_abort(
             inputs.enable_thinking = chat_body.at("enable_thinking").get<bool>();
         }
 
+        const auto request_kwargs = chat_body.contains("chat_template_kwargs") &&
+                                            chat_body.at("chat_template_kwargs").is_object()
+                                        ? chat_body.at("chat_template_kwargs")
+                                        : json::object();
+        for (const auto & item : request_kwargs.items()) {
+            inputs.chat_template_kwargs[item.key()] = item.value().dump();
+        }
+        common_chat_templates_normalize_reasoning_effort(
+            session->tmpls->ptr.get(), chat_body, inputs.chat_template_kwargs);
+
+        const auto enable_thinking_it = inputs.chat_template_kwargs.find("enable_thinking");
+        if (enable_thinking_it != inputs.chat_template_kwargs.end()) {
+            const auto enable_thinking = json::parse(
+                enable_thinking_it->second, nullptr, /* allow_exceptions = */ false);
+            if (enable_thinking.is_boolean()) {
+                inputs.enable_thinking = enable_thinking.get<bool>();
+            } else if (enable_thinking.is_string()) {
+                throw std::invalid_argument("invalid type for \"enable_thinking\" (expected boolean, got string)");
+            }
+        }
+
         if (chat_body.contains("messages")) {
             inputs.messages = common_chat_msgs_parse_oaicompat(chat_body.at("messages"));
         }

@@ -13,6 +13,7 @@
 #include <chrono>
 #include <functional>
 #include <map>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -355,6 +356,15 @@ struct common_chat_reasoning_effort_clamp {
     std::string value;  // effort value to forward when !drop
 };
 
+struct common_chat_reasoning_capabilities {
+    std::vector<std::string> efforts;
+    std::optional<std::string> default_effort;
+    bool can_disable = false;
+};
+
+common_chat_reasoning_capabilities common_chat_templates_reasoning_capabilities(
+    const common_chat_templates * chat_templates);
+
 // Clamp a requested `chat_template_kwargs.reasoning_effort` to a value the
 // template accepts. Some templates raise on enum values outside their native
 // set (e.g. tencent-Hy3 only accepts no_think/low/high), so unfiltered client
@@ -366,6 +376,15 @@ struct common_chat_reasoning_effort_clamp {
 common_chat_reasoning_effort_clamp common_chat_templates_clamp_reasoning_effort(
     const common_chat_templates * chat_templates,
     const std::string           & requested);
+
+// Merge the standard OpenAI reasoning-effort fields into template kwargs and
+// clamp the selected value to the loaded template's accepted enum. Explicit
+// chat_template_kwargs.reasoning_effort takes precedence over top-level
+// reasoning_effort and Responses API reasoning.effort.
+void common_chat_templates_normalize_reasoning_effort(
+    const common_chat_templates *        chat_templates,
+    const nlohmann::ordered_json &       body,
+    std::map<std::string, std::string> & chat_template_kwargs);
 
 // Parses a JSON array of messages in OpenAI's chat completion API format.
 std::vector<common_chat_msg> common_chat_msgs_parse_oaicompat(const nlohmann::ordered_json & messages);
