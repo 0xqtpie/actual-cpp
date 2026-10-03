@@ -1294,9 +1294,9 @@ static void mul_mat_vec_q_switch_type(
     }
 }
 
-void ggml_cuda_mul_mat_vec_q(
+static void ggml_cuda_mul_mat_vec_q_shared(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
-        const ggml_cuda_mm_fusion_args_host * fusion) {
+        const ggml_cuda_mm_fusion_args_host * fusion, ggml_cuda_pool_alloc<char> & src1_q8_1) {
     GGML_ASSERT(        src1->type == GGML_TYPE_F32);
     GGML_ASSERT(        dst->type  == GGML_TYPE_F32);
     GGML_ASSERT(!ids || ids->type  == GGML_TYPE_I32); // Optional, used for batched GGML_MUL_MAT_ID.
@@ -1372,8 +1372,8 @@ void ggml_cuda_mul_mat_vec_q(
     }
 
     const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
-    ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool(), ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1);
-    {
+    if (src1_q8_1.get() == nullptr) {
+        src1_q8_1.alloc(ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1);
         const int64_t s11 = src1->nb[1] / ts_src1;
         const int64_t s12 = src1->nb[2] / ts_src1;
         const int64_t s13 = src1->nb[3] / ts_src1;
@@ -1407,6 +1407,63 @@ void ggml_cuda_mul_mat_vec_q(
         ne01,              ncols_dst,     s01, stride_col_y,     stride_col_dst,
         ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
         ne03,              ne3,           s03, s13,              s3,               ids_stride, stream);
+}
+
+void ggml_cuda_mul_mat_vec_q(
+        ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
+        const ggml_tensor * ids, ggml_tensor * dst, const ggml_cuda_mm_fusion_args_host * fusion) {
+    ggml_cuda_pool_alloc<char> quantized(ctx.pool());
+    ggml_cuda_mul_mat_vec_q_shared(ctx, src0, src1, ids, dst, fusion, quantized);
+}
+
+bool ggml_cuda_try_mul_mat_vec_q_pair(ggml_backend_cuda_context & ctx, ggml_tensor * a, ggml_tensor * b) {
+    if (a->op != GGML_OP_MUL_MAT || b->op != GGML_OP_MUL_MAT ||
+        !(b->flags & GGML_TENSOR_FLAG_COMPUTE) || ggml_is_empty(a) || ggml_is_empty(b) ||
+        ggml_cuda_info().devices[ctx.device].cc != GGML_CUDA_CC_BLACKWELL ||
+        a->src[1] != b->src[1] || !ggml_are_same_shape(a, b)) {
+        return false;
+    }
+    const ggml_tensor * input = a->src[1];
+    if (input->type != GGML_TYPE_F32 || input->ne[1] != 5 || input->ne[2] != 1 || input->ne[3] != 1 ||
+        !ggml_is_contiguous(input)) {
+        return false;
+    }
+    for (const ggml_tensor * node : {a, b}) {
+        const ggml_tensor * weight = node->src[0];
+        if (node->type != GGML_TYPE_F32 || node->ne[2] != 1 || node->ne[3] != 1 ||
+            !ggml_is_contiguous(node) || !weight->buffer || weight->type != GGML_TYPE_Q4_K ||
+            weight->ne[2] != 1 || weight->ne[3] != 1 || !ggml_is_contiguous(weight) ||
+            ggml_backend_buffer_get_usage(weight->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+            return false;
+        }
+    }
+    const auto device_type = ggml_backend_cuda_buffer_type(ctx.device);
+    for (const ggml_tensor * tensor : {a, b, a->src[0], b->src[0], a->src[1]}) {
+        if (!tensor->buffer || ggml_backend_buffer_get_type(tensor->buffer) != device_type || !tensor->data) {
+            return false;
+        }
+    }
+    const auto overlaps = [](const ggml_tensor * x, const ggml_tensor * y) {
+        const uintptr_t xs = reinterpret_cast<uintptr_t>(x->data);
+        const uintptr_t ys = reinterpret_cast<uintptr_t>(y->data);
+        const size_t xn = ggml_backend_buffer_get_alloc_size(x->buffer, x);
+        const size_t yn = ggml_backend_buffer_get_alloc_size(y->buffer, y);
+        return xs <= ys ? ys - xs < xn : xs - ys < yn;
+    };
+    if (overlaps(a, b)) {
+        return false;
+    }
+    for (const ggml_tensor * output : {a, b}) {
+        for (const ggml_tensor * source : {a->src[0], b->src[0], a->src[1]}) {
+            if (overlaps(output, source)) {
+                return false;
+            }
+        }
+    }
+    ggml_cuda_pool_alloc<char> quantized(ctx.pool());
+    ggml_cuda_mul_mat_vec_q_shared(ctx, a->src[0], input, nullptr, a, nullptr, quantized);
+    ggml_cuda_mul_mat_vec_q_shared(ctx, b->src[0], input, nullptr, b, nullptr, quantized);
+    return true;
 }
 
 void ggml_cuda_op_mul_mat_vec_q(
