@@ -462,13 +462,6 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
 template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_q8_0(
         const char * __restrict__ x, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
-#ifdef GGML_CUDA_MMQ_Q8_PACKED
-    static_assert(type == GGML_TYPE_Q8_0 && J == 128);
-    const size_t row = kbx0 / stride;
-    const size_t kb = kbx0 % stride;
-    const int * packed = reinterpret_cast<const int *>(x) + ((row/128)*(stride/8) + kb/8)*128*68;
-    const int tid = threadIdx.y*32 + threadIdx.x;
-#else
     constexpr int warp_size   = ggml_cuda_get_physical_warp_size();
     constexpr int nwarps      = ggml_cuda_mmq_get_nthreads(type, J, fallback) / warp_size;
     constexpr int I           = ggml_cuda_mmq_get_I(type, J, fallback);
@@ -490,12 +483,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     const int kbx  = txi / QI8_0;
     const int kqsx = txi % QI8_0;
 
-#endif
 #pragma unroll
-#ifdef GGML_CUDA_MMQ_Q8_PACKED
-    for (int v = tid; v < 128*68/4; v += 256) {
-        cp_async_cg_16<0>(ggml_cuda_cvta_generic_to_shared(x_tile + 4*v), packed + 4*v);
-#else
     for (int i0 = 0; i0 < I; i0 += nrows*nwarps) {
         int i = i0 + (nrows == 1 ? threadIdx.y : threadIdx.y*nrows + threadIdx.x/threads_per_row);
 
@@ -512,11 +500,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
         x_qs[i*(2*MMQ_TILE_NE_K + 1) + 0             + txi] = get_int_b2(bxi[0].qs,                   kqsx);
         x_qs[i*(2*MMQ_TILE_NE_K + 1) + MMQ_TILE_NE_K + txi] = get_int_b2(bxi[MMQ_TILE_NE_K/QI8_0].qs, kqsx);
 #endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
-#endif
     }
-#ifdef GGML_CUDA_MMQ_Q8_PACKED
-    return;
-#else
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200
     constexpr bool paired_scales = type == GGML_TYPE_Q8_0 && J == 128;
@@ -550,7 +534,6 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
         x_df[i*(2*MMQ_TILE_NE_K/QI8_0) + i/(QI8_0/2) + kbxd] = bxi->d;
 #endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
     }
-#endif
 }
 
 // ---------------------------------------------------------------------------------------------

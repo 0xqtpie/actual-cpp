@@ -19,14 +19,14 @@ struct fixture {
     ggml_backend_buffer_t weights_buffer;
     ggml_backend_buffer_t compute_buffer;
 
-    fixture(ggml_backend_t backend, int rows, int cols, int width, bool cached) {
+    fixture(ggml_backend_t backend, int rows, int cols, int width, bool weight_usage) {
         weights_ctx = ggml_init({ggml_tensor_overhead()*4, nullptr, true});
         compute_ctx = ggml_init({ggml_tensor_overhead()*8 + 2*ggml_graph_overhead(), nullptr, true});
         weights = ggml_new_tensor_2d(weights_ctx, GGML_TYPE_Q8_0, cols, rows);
         alias = ggml_view_1d(weights_ctx, weights, rows*cols, 0);
         weights_buffer = ggml_backend_alloc_ctx_tensors(weights_ctx, backend);
         GGML_ASSERT(weights_buffer);
-        ggml_backend_buffer_set_usage(weights_buffer, cached ? GGML_BACKEND_BUFFER_USAGE_WEIGHTS : GGML_BACKEND_BUFFER_USAGE_COMPUTE);
+        ggml_backend_buffer_set_usage(weights_buffer, weight_usage ? GGML_BACKEND_BUFFER_USAGE_WEIGHTS : GGML_BACKEND_BUFFER_USAGE_COMPUTE);
         input = ggml_new_tensor_2d(compute_ctx, GGML_TYPE_F32, cols, width);
         output = ggml_mul_mat(compute_ctx, weights, input);
         graph = ggml_new_graph(compute_ctx);
@@ -76,7 +76,7 @@ static void compare(fixture & candidate, fixture & reference, ggml_backend_t a, 
         }
         if (error > 1e-10*std::max(1.0, scale)) {
             fprintf(stderr, "%s: normalized squared error %.9g\n", name, error/std::max(1.0, scale));
-            GGML_ABORT("cached output differs from uncached output");
+            GGML_ABORT("weight buffer output differs from reference");
         }
     }
     printf("PASS %s\n", name);
@@ -147,7 +147,7 @@ int main(int argc, char ** argv) {
         candidate.graph = ggml_new_graph(candidate.compute_ctx);
         ggml_build_forward_expand(candidate.graph, copy);
         ggml_build_forward_expand(candidate.graph, candidate.output);
-        compare(candidate, reference, a, b, "graph writes cached weights");
+        compare(candidate, reference, a, b, "graph writes weights");
     }
     if (pressure) {
         fixture candidate(a, 128, 256, 512, true);
@@ -155,16 +155,16 @@ int main(int argc, char ** argv) {
         auto data = weights(128, 256, 3);
         ggml_backend_tensor_set(candidate.weights, data.data(), 0, data.size());
         ggml_backend_tensor_set(reference.weights, data.data(), 0, data.size());
-        compare(candidate, reference, a, b, "before pressure eviction");
+        compare(candidate, reference, a, b, "before memory pressure");
         size_t available, total;
         ggml_backend_dev_memory(device, &available, &total);
         const size_t reserve = std::max(size_t(4) << 30, total/4);
         GGML_ASSERT(available > reserve && reserve > (size_t(1) << 30));
         auto pressure_buffer = ggml_backend_buft_alloc_buffer(ggml_backend_get_default_buffer_type(a), available - reserve + (size_t(64) << 20));
         GGML_ASSERT(pressure_buffer);
-        compare(candidate, reference, a, b, "pressure eviction and admission fallback");
+        compare(candidate, reference, a, b, "during memory pressure");
         ggml_backend_buffer_free(pressure_buffer);
-        compare(candidate, reference, a, b, "readmission after pressure");
+        compare(candidate, reference, a, b, "after memory pressure");
     }
     for (int width : {1, 511, 512, 513}) {
         fixture candidate(a, 128, 256, width, true);
@@ -172,7 +172,7 @@ int main(int argc, char ** argv) {
         auto data = weights(128, 256, width);
         ggml_backend_tensor_set(candidate.weights, data.data(), 0, data.size());
         ggml_backend_tensor_set(reference.weights, data.data(), 0, data.size());
-        compare(candidate, reference, a, b, "width fallback");
+        compare(candidate, reference, a, b, "width transition");
     }
     {
         fixture candidate(a, 17408, 5120, 512, true);
@@ -181,7 +181,7 @@ int main(int argc, char ** argv) {
             auto data = weights(17408, 5120, phase);
             ggml_backend_tensor_set(candidate.weights, data.data(), 0, data.size());
             ggml_backend_tensor_set(reference.weights, data.data(), 0, data.size());
-            compare(candidate, reference, a, b, "bulk gate/up mutation");
+            compare(candidate, reference, a, b, "gate/up weight mutation");
         }
     }
     ggml_backend_free(b);

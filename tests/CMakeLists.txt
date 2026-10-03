@@ -392,6 +392,6 @@ if (TARGET gguf-model-data)
 endif()
 
 if (GGML_CUDA)
-    llama_build_and_test(test-cuda-weight-cache.cpp)
-    set_tests_properties(test-cuda-weight-cache PROPERTIES SKIP_RETURN_CODE 77)
+    llama_build_and_test(test-cuda-weight-lifecycle.cpp)
+    set_tests_properties(test-cuda-weight-lifecycle PROPERTIES SKIP_RETURN_CODE 77)
 endif()

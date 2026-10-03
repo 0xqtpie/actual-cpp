@@ -132,11 +132,7 @@ enum ggml_cuda_mmq_sram_layout {
 static constexpr __host__ __device__ int ggml_cuda_mmq_get_sram_stride(ggml_cuda_mmq_sram_layout sram_layout) {
     switch (sram_layout) {
         case GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_0:
-#ifdef GGML_CUDA_MMQ_Q8_PACKED
-            return 2*MMQ_TILE_NE_K + MMQ_TILE_NE_K/QI8_0;
-#else
             return 2*MMQ_TILE_NE_K + 2*MMQ_TILE_NE_K/QI8_0 + 4;
-#endif
         case GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_1:
             return 2*MMQ_TILE_NE_K + 2*MMQ_TILE_NE_K/QI8_1 + 4;
         case GGML_CUDA_MMQ_SRAM_LAYOUT_Q2_K:
@@ -875,7 +871,6 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
         const float * __restrict__ y_scale,
         const int stride_row_x, const int ncols_y, const int stride_col_dst,
         const int tile_x_max_i, const int tile_y_max_j, const int kb0_start, const int kb0_stop) {
-#if !defined(GGML_CUDA_MMQ_Q8_BULK) || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200)
 
     constexpr int              warp_size  = ggml_cuda_get_physical_warp_size();
     constexpr int              nwarps     = ggml_cuda_mmq_get_nthreads(type, J, fallback) / warp_size;
@@ -903,40 +898,8 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
 
     constexpr int sz = sizeof(block_q8_1_mmq) / sizeof(int);
 
-#ifdef GGML_CUDA_MMQ_Q8_PACKED
-    int * tile_x_next = tile_x + I*68;
-#ifdef GGML_CUDA_MMQ_Q8_BULK
-    const int tid = threadIdx.y*32 + threadIdx.x;
-    unsigned bar0 = ggml_cuda_cvta_generic_to_shared(tile_x_next + I*68);
-    if (tid == 0) {
-        asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;"::"r"(bar0):"memory");
-        asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;"::"r"(bar0+8):"memory");
-        asm volatile("fence.proxy.async.shared::cta;":::"memory");
-#else
-    if (kb0_start < kb0_stop) {
-        load_tiles(x, tile_x, offset_x + kb0_start, tile_x_max_i, stride_row_x);
-#endif
-    }
-#ifdef GGML_CUDA_MMQ_Q8_BULK
-    __syncthreads();
-    auto issue_bulk = [&](int *target, int kbx0, unsigned bar) {
-        if (tid == 0) {
-            const size_t row = kbx0 / stride_row_x;
-            const size_t kb = kbx0 % stride_row_x;
-            const int *packed = reinterpret_cast<const int *>(x) + ((row/128)*(stride_row_x/8)+kb/8)*128*68;
-            unsigned address = ggml_cuda_cvta_generic_to_shared(target);
-            asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"::"r"(bar),"r"(I*68*4):"memory");
-            asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];"::"r"(address),"l"(packed),"r"(I*68*4),"r"(bar):"memory");
-        }
-    };
-    if (kb0_start < kb0_stop) issue_bulk(tile_x, offset_x + kb0_start, bar0);
-
-#endif
-#endif
     for (int kb0 = kb0_start; kb0 < kb0_stop; kb0 += blocks_per_iter) {
-#ifndef GGML_CUDA_MMQ_Q8_PACKED
         load_tiles(x, tile_x, offset_x + kb0, tile_x_max_i, stride_row_x);
-#endif
         {
             const int * by0 = y + ncols_y * (kb0 * qk / ne_block) * sz;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200
@@ -960,28 +923,7 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
             }
         }
 
-#ifdef GGML_CUDA_MMQ_Q8_PACKED
-#ifdef GGML_CUDA_MMQ_Q8_BULK
-        const unsigned iteration = (kb0-kb0_start)/blocks_per_iter;
-        const unsigned bar = bar0 + (iteration&1)*8;
-        unsigned ready;
-        do {
-            asm volatile("{ .reg .pred p; mbarrier.try_wait.parity.shared::cta.b64 p, [%1], %2; selp.b32 %0, 1, 0, p; }":"=r"(ready):"r"(bar),"r"((iteration/2)&1):"memory");
-        } while (!ready);
-#else
-        cp_async_wait_all();
-#endif
-#endif
         __syncthreads();
-#ifdef GGML_CUDA_MMQ_Q8_PACKED
-        if (kb0 + blocks_per_iter < kb0_stop) {
-#ifdef GGML_CUDA_MMQ_Q8_BULK
-            issue_bulk(tile_x_next, offset_x + kb0 + blocks_per_iter, bar0 + ((iteration+1)&1)*8);
-#else
-            load_tiles(x, tile_x_next, offset_x + kb0 + blocks_per_iter, tile_x_max_i, stride_row_x);
-#endif
-        }
-#endif
 
         vec_dot(tile_x, tile_y, sum, 0);
 
@@ -1015,30 +957,13 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
         vec_dot(tile_x, tile_y, sum, MMQ_TILE_NE_K);
 
         __syncthreads();
-#ifdef GGML_CUDA_MMQ_Q8_PACKED
-        int * previous = tile_x;
-        tile_x = tile_x_next;
-        tile_x_next = previous;
-#endif
     }
 
-#ifdef GGML_CUDA_MMQ_Q8_PACKED
-#ifdef GGML_CUDA_MMQ_Q8_BULK
-    if (tid == 0) {
-        asm volatile("mbarrier.inval.shared::cta.b64 [%0];"::"r"(bar0):"memory");
-        asm volatile("mbarrier.inval.shared::cta.b64 [%0];"::"r"(bar0+8):"memory");
-    }
-    __syncthreads();
-#endif
-#endif
     if (fixup) {
         write_back(sum, ids_dst, tmp_fixup + blockIdx.x*(J*I), y_scale, I, I, J);
     } else {
         write_back(sum, ids_dst, dst, y_scale, stride_col_dst, tile_x_max_i, tile_y_max_j);
     }
-#else
-    NO_DEVICE_CODE;
-#endif
 }
 
 
@@ -1482,15 +1407,7 @@ static size_t mmq_get_nbytes_shared(const ggml_cuda_mmq_config & config, const i
     const size_t nbs_ids = config.J*sizeof(int);
     const size_t nbs_x = ggml_cuda_mmq_get_nbytes_shared_x(config, cc);
     const size_t nbs_y = config.J * (sizeof(block_q8_1_mmq));
-#ifdef GGML_CUDA_MMQ_Q8_PACKED
-#ifdef GGML_CUDA_MMQ_Q8_BULK
-    return nbs_ids + 2*nbs_x + GGML_PAD(nbs_y, config.nthreads*sizeof(int)) + 16;
-#else
-    return nbs_ids + 2*nbs_x + GGML_PAD(nbs_y, config.nthreads*sizeof(int));
-#endif
-#else
     return nbs_ids + nbs_x + GGML_PAD(nbs_y, config.nthreads*sizeof(int));
-#endif
 }
 
 template <ggml_type type, int J, bool fallback>

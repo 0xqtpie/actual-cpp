@@ -1,4 +1,3 @@
-#include "weight-cache.cuh"
 #include "common.cuh"
 #include "mmq.cuh"
 #include "quantize.cuh"
@@ -7,9 +6,6 @@
 #include <cstdint>
 
 static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream) {
-    if (ggml_cuda_weight_cache_launch(ctx, &args, sizeof(args), stream)) {
-        return;
-    }
     switch (args.type_x) {
         case GGML_TYPE_Q1_0:
             mul_mat_q_case<GGML_TYPE_Q1_0>(ctx, args, stream);
