@@ -1,4 +1,5 @@
 #include "norm.cuh"
+#include "unary.cuh"
 #include <cstdint>
 
 template <int block_size>
@@ -155,6 +156,85 @@ static __global__ void rms_norm_f32(const float * x,
         } else {
             dst[col] = scale * x[col];
         }
+    }
+}
+
+static __global__ void rms_norm_silu_gate_128(const float * x, const float * weight, const float * gate,
+                                             float * dst, float eps) {
+    ggml_cuda_pdl_lc();
+    const size_t offset = size_t(blockIdx.x)*128;
+    const int col = threadIdx.x;
+    ggml_cuda_pdl_sync();
+    const float value = x[offset + col];
+    float sum = 0.0f;
+    sum += value*value;
+    extern __shared__ float sums[];
+    sum = block_reduce<block_reduce_method::SUM, 128>(sum, sums);
+    const float scale = rsqrtf(sum/128 + eps);
+    const float normalized = scale*value*weight[col];
+    dst[offset + col] = ggml_cuda_op_silu_single(gate[offset + col])*normalized;
+}
+
+void ggml_cuda_op_rms_norm_silu_gate(ggml_backend_cuda_context & ctx, const ggml_tensor * norm,
+                                    const ggml_tensor * weight, const ggml_tensor * gate, ggml_tensor * dst) {
+    const auto rows = static_cast<unsigned int>(ggml_nelements(dst)/128);
+    const ggml_cuda_kernel_launch_params params = {dim3(rows), dim3(128), 32*sizeof(float), ctx.stream()};
+    ggml_cuda_kernel_launch(rms_norm_silu_gate_128, params,
+        static_cast<const float *>(norm->src[0]->data), static_cast<const float *>(weight->data),
+        static_cast<const float *>(gate->data), static_cast<float *>(dst->data), ggml_get_op_params_f32(norm, 0));
+}
+
+template <int block_size, int columns = 0>
+static __global__ void add_rms_norm_mul_f32(const float * x, const float * y, const float * weight,
+                                           float * residual, float * dst, int ncols, float eps) {
+    if constexpr (columns > 0) {
+        ncols = columns;
+    }
+    const size_t offset = size_t(blockIdx.x)*ncols;
+    x += offset;
+    y += offset;
+    residual += offset;
+    dst += offset;
+    const int tid = threadIdx.x;
+    float tmp = 0.0f;
+    float values[columns > 0 ? (columns + block_size - 1)/block_size : 1];
+#pragma unroll
+    for (int col = tid, k = 0; col < ncols; col += block_size, ++k) {
+        const float xi = __fadd_rn(x[col], y[col]);
+        if constexpr (columns > 0) {
+            values[k] = xi;
+        }
+        tmp += xi * xi;
+    }
+    extern __shared__ float s_sum[];
+    tmp = block_reduce<block_reduce_method::SUM, block_size>(tmp, s_sum);
+    const float mean = tmp / ncols;
+    const float scale = rsqrtf(mean + eps);
+#pragma unroll
+    for (int col = tid, k = 0; col < ncols; col += block_size, ++k) {
+        const float xi = columns > 0 ? values[k] : __fadd_rn(x[col], y[col]);
+        const float normalized = scale * xi * weight[col];
+        residual[col] = xi;
+        dst[col] = normalized;
+    }
+}
+
+void ggml_cuda_op_add_rms_norm_mul(ggml_backend_cuda_context & ctx, ggml_tensor * residual,
+                                  ggml_tensor * norm, ggml_tensor * dst, const ggml_tensor * weight) {
+    const int ncols = residual->ne[0];
+    const int nrows = residual->ne[1];
+    const float eps = ggml_get_op_params_f32(norm, 0);
+    const float * x = (const float *) residual->src[0]->data;
+    const float * y = (const float *) residual->src[1]->data;
+    const float * w = (const float *) weight->data;
+    float * r = (float *) residual->data;
+    float * out = (float *) dst->data;
+    if (ncols == 5120) {
+        add_rms_norm_mul_f32<1024, 5120><<<nrows, 1024, 32*sizeof(float), ctx.stream()>>>(x, y, w, r, out, ncols, eps);
+    } else if (ncols < 1024) {
+        add_rms_norm_mul_f32<256><<<nrows, 256, 32*sizeof(float), ctx.stream()>>>(x, y, w, r, out, ncols, eps);
+    } else {
+        add_rms_norm_mul_f32<1024><<<nrows, 1024, 32*sizeof(float), ctx.stream()>>>(x, y, w, r, out, ncols, eps);
     }
 }
 

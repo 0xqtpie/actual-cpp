@@ -3283,6 +3283,37 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
     return false;
 }
 
+static bool ggml_cuda_has_rms_silu_projection(const ggml_cgraph * graph, int i) {
+    if (i + 5 >= graph->n_nodes) {
+        return false;
+    }
+    const ggml_tensor * norm = graph->nodes[i];
+    const ggml_tensor * weighted = graph->nodes[i + 1];
+    const ggml_tensor * projection = graph->nodes[i + 2];
+    const ggml_tensor * gate = graph->nodes[i + 3];
+    const ggml_tensor * silu = graph->nodes[i + 4];
+    const ggml_tensor * out = graph->nodes[i + 5];
+    if (norm->op != GGML_OP_RMS_NORM || weighted->op != GGML_OP_MUL || projection->op != GGML_OP_MUL_MAT ||
+            gate->op != GGML_OP_RESHAPE || silu->op != GGML_OP_UNARY || out->op != GGML_OP_MUL) {
+        return false;
+    }
+    const ggml_tensor * weight = weighted->src[0] == norm ? weighted->src[1] :
+                                weighted->src[1] == norm ? weighted->src[0] : nullptr;
+    const float eps = ggml_get_op_params_f32(norm, 0);
+    return norm->src[0] && weight && weight->type == GGML_TYPE_F32 && ggml_is_contiguous(weight) &&
+        ggml_nelements(weight) == 128 && weight->ne[0] == 128 && norm->ne[0] == 128 &&
+        ggml_nelements(norm)/128 >= 128 && ggml_nelements(norm)/128 <= INT_MAX && std::isfinite(eps) && eps >= 0 &&
+        gate->src[0] == projection && silu->src[0] == gate && ggml_get_unary_op(silu) == GGML_UNARY_OP_SILU &&
+        ((out->src[0] == weighted && out->src[1] == silu) || (out->src[1] == weighted && out->src[0] == silu)) &&
+        ggml_are_same_shape(norm, weighted) && ggml_are_same_shape(norm, out) && ggml_are_same_shape(norm, gate) &&
+        projection->src[0] && projection->src[1] && projection->src[0]->type == GGML_TYPE_Q8_0 &&
+        projection->src[0] != norm && projection->src[0] != weighted &&
+        projection->src[1] != norm && projection->src[1] != weighted &&
+        ggml_can_fuse_subgraph(graph, i,
+            {GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_UNARY, GGML_OP_MUL},
+            {i + 2, i + 3, i + 5});
+}
+
 // try and fuse nodes and return the number of nodes to skip
 static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
 
@@ -3292,6 +3323,155 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     }
 
     ggml_tensor * node = cgraph->nodes[i];
+
+    if (ggml_cuda_has_rms_silu_projection(cgraph, i) &&
+            ggml_cuda_info().devices[cuda_ctx->device].cc == GGML_CUDA_CC_BLACKWELL &&
+            cuda_ctx->stream_context().concurrent_events.empty() && cuda_ctx->curr_stream_no == 0) {
+        ggml_tensor * weighted = cgraph->nodes[i + 1];
+        ggml_tensor * projection = cgraph->nodes[i + 2];
+        ggml_tensor * gate = cgraph->nodes[i + 3];
+        ggml_tensor * silu = cgraph->nodes[i + 4];
+        ggml_tensor * out = cgraph->nodes[i + 5];
+        const ggml_tensor * weight = weighted->src[0] == node ? weighted->src[1] :
+                                    weighted->src[1] == node ? weighted->src[0] : nullptr;
+        auto dense_f32 = [&](const ggml_tensor * t) {
+            if (!t || !t->buffer || t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t)) {
+                return false;
+            }
+            const auto buft = ggml_backend_buffer_get_type(t->buffer);
+            return ggml_backend_buft_is_cuda(buft) &&
+                ((const ggml_backend_cuda_buffer_type_context *) buft->context)->device == cuda_ctx->device;
+        };
+        auto disjoint = [](const ggml_tensor * a, const ggml_tensor * b) {
+            const uintptr_t x = reinterpret_cast<uintptr_t>(a->data);
+            const uintptr_t y = reinterpret_cast<uintptr_t>(b->data);
+            return x < y ? ggml_nbytes(a) <= y - x : ggml_nbytes(b) <= x - y;
+        };
+        if (dense_f32(node) && dense_f32(node->src[0]) && dense_f32(weighted) && dense_f32(weight) &&
+                dense_f32(projection) && dense_f32(gate) && dense_f32(silu) && dense_f32(out) &&
+                dense_f32(projection->src[1]) &&
+                disjoint(projection, node->src[0]) && disjoint(projection, weight) &&
+                disjoint(out, node->src[0]) && disjoint(out, weight) && disjoint(out, gate)) {
+            // The projection runs first, so its output must not reuse inputs whose normalization is deferred.
+            const bool ok = ggml_cuda_compute_forward(*cuda_ctx, projection);
+            GGML_ASSERT(ok);
+            ggml_cuda_op_rms_norm_silu_gate(*cuda_ctx, node, weight, gate, out);
+            return 5;
+        }
+    }
+
+    if (node->op == GGML_OP_ADD && i + 2 < cgraph->n_nodes &&
+            cgraph->nodes[i + 1]->op == GGML_OP_RMS_NORM && cgraph->nodes[i + 2]->op == GGML_OP_MUL &&
+            ggml_cuda_info().devices[cuda_ctx->device].cc == GGML_CUDA_CC_BLACKWELL) {
+        ggml_tensor * norm = cgraph->nodes[i + 1];
+        ggml_tensor * out = cgraph->nodes[i + 2];
+        const ggml_tensor * weight = out->src[0] == norm ? out->src[1] :
+                                    out->src[1] == norm ? out->src[0] : nullptr;
+        auto eligible = [&](const ggml_tensor * t) {
+            if (!t || !t->buffer || t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t) ||
+                    t->ne[2] != 1 || t->ne[3] != 1) {
+                return false;
+            }
+            const auto buft = ggml_backend_buffer_get_type(t->buffer);
+            return ggml_backend_buft_is_cuda(buft) &&
+                ((const ggml_backend_cuda_buffer_type_context *) buft->context)->device == cuda_ctx->device;
+        };
+        auto overlaps = [](const ggml_tensor * a, const ggml_tensor * b) {
+            const uintptr_t x = (uintptr_t) a->data;
+            const uintptr_t y = (uintptr_t) b->data;
+            return x < y + ggml_nbytes(b) && y < x + ggml_nbytes(a);
+        };
+        auto safe_input_alias = [&](const ggml_tensor * dst, const ggml_tensor * src) {
+            return !overlaps(dst, src) || dst->data == src->data;
+        };
+        if (norm->src[0] == node && eligible(node) && eligible(norm) && eligible(out) && eligible(weight) &&
+                eligible(node->src[0]) && eligible(node->src[1]) && node->ne[1] >= 128 &&
+                node->ne[0] <= INT_MAX && node->ne[1] <= INT_MAX &&
+                ggml_are_same_shape(node, node->src[0]) && ggml_are_same_shape(node, node->src[1]) &&
+                ggml_are_same_shape(node, out) && weight->ne[0] == node->ne[0] && weight->ne[1] == 1 &&
+                !overlaps(node, out) && !overlaps(node, weight) && !overlaps(out, weight) &&
+                safe_input_alias(node, node->src[0]) && safe_input_alias(node, node->src[1]) &&
+                safe_input_alias(out, node->src[0]) && safe_input_alias(out, node->src[1]) &&
+                ggml_can_fuse_subgraph(cgraph, i, {GGML_OP_ADD, GGML_OP_RMS_NORM, GGML_OP_MUL}, {i, i + 2})) {
+            ggml_cuda_op_add_rms_norm_mul(*cuda_ctx, node, norm, out, weight);
+            return 2;
+        }
+    }
+
+    if (node->op == GGML_OP_MUL_MAT && i + 1 < cgraph->n_nodes &&
+            cgraph->nodes[i + 1]->op == GGML_OP_MUL_MAT &&
+            ggml_cuda_info().devices[cuda_ctx->device].cc == GGML_CUDA_CC_BLACKWELL) {
+        ggml_tensor * second = cgraph->nodes[i + 1];
+        const ggml_tensor * input = node->src[1];
+        auto on_device = [&](const ggml_tensor * tensor) {
+            if (!tensor->buffer) {
+                return false;
+            }
+            const auto buft = ggml_backend_buffer_get_type(tensor->buffer);
+            return ggml_backend_buft_is_cuda(buft) &&
+                ((const ggml_backend_cuda_buffer_type_context *) buft->context)->device == cuda_ctx->device;
+        };
+        auto eligible = [&](const ggml_tensor * mm) {
+            const ggml_tensor * weight = mm->src[0];
+            const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+            return mm->type == GGML_TYPE_F32 && !mm->src[2] && ggml_is_contiguous(mm) &&
+                weight->type == GGML_TYPE_Q8_0 && !weight->view_src && ggml_is_contiguous(weight) &&
+                weight->ne[2] == 1 && weight->ne[3] == 1 && on_device(weight) && on_device(mm) &&
+                ggml_get_op_params_i32(mm, 1) != GGML_HINT_SRC0_IS_HADAMARD &&
+                !ggml_cuda_should_use_mmvq(weight->type, cc, input->ne[1]) &&
+                ggml_cuda_should_use_mmq(weight->type, cc, input->ne[1], 0);
+        };
+        auto overlaps_input = [&](const ggml_tensor * output) {
+            const uintptr_t src_begin = (uintptr_t) input->data;
+            const uintptr_t dst_begin = (uintptr_t) output->data;
+            return src_begin < dst_begin + ggml_nbytes(output) && dst_begin < src_begin + ggml_nbytes(input);
+        };
+        const int out_nodes[] = {i, i + 1};
+        if (input == second->src[1] && input->type == GGML_TYPE_F32 && input->ne[1] >= 128 &&
+                input->ne[2] == 1 && input->ne[3] == 1 && ggml_is_contiguous(input) && on_device(input) &&
+                eligible(node) && eligible(second) && !overlaps_input(node) && !overlaps_input(second) &&
+                ggml_can_fuse_subgraph(cgraph, i, {GGML_OP_MUL_MAT, GGML_OP_MUL_MAT}, {i, i + 1}) &&
+                ggml_cuda_check_fusion_memory_ranges(cgraph, i, 2, out_nodes, 2)) {
+            ggml_cuda_mul_mat_q_pair(*cuda_ctx, node, second);
+            return 1;
+        }
+    }
+
+    if (node->op == GGML_OP_GLU && ggml_get_glu_op(node) == GGML_GLU_OP_SWIGLU &&
+            node->type == GGML_TYPE_F32 && node->src[1] && ggml_is_contiguous(node) &&
+            node->ne[0] % 4 == 0 && node->ne[1] >= 128 && node->ne[2] == 1 && node->ne[3] == 1 &&
+            ggml_cuda_info().devices[cuda_ctx->device].cc == GGML_CUDA_CC_BLACKWELL &&
+            ggml_can_fuse_subgraph(cgraph, i, {GGML_OP_GLU, GGML_OP_MUL_MAT}, {i + 1})) {
+        ggml_tensor * mm = cgraph->nodes[i + 1];
+        const ggml_tensor * weight = mm->src[0];
+        const ggml_tensor * gate = node->src[0];
+        const ggml_tensor * up = node->src[1];
+        const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+        const int out_nodes[] = {i + 1};
+        auto on_device = [&](const ggml_tensor * tensor) {
+            if (!tensor->buffer) {
+                return false;
+            }
+            const auto buft = ggml_backend_buffer_get_type(tensor->buffer);
+            return ggml_backend_buft_is_cuda(buft) &&
+                ((const ggml_backend_cuda_buffer_type_context *) buft->context)->device == cuda_ctx->device;
+        };
+        if (mm->src[1] == node && !mm->src[2] && mm->type == GGML_TYPE_F32 &&
+                ggml_is_contiguous(mm) && weight->type == GGML_TYPE_Q8_0 && !weight->view_src &&
+                ggml_is_contiguous(weight) && weight->ne[2] == 1 && weight->ne[3] == 1 &&
+                gate->type == GGML_TYPE_F32 && up->type == GGML_TYPE_F32 &&
+                ggml_is_contiguous(gate) && ggml_is_contiguous(up) &&
+                ggml_are_same_shape(gate, node) && ggml_are_same_shape(up, node) &&
+                (uintptr_t) gate->data % 16 == 0 && (uintptr_t) up->data % 16 == 0 &&
+                on_device(weight) && on_device(gate) && on_device(up) && on_device(mm) &&
+                ggml_get_op_params_i32(mm, 1) != GGML_HINT_SRC0_IS_HADAMARD &&
+                !ggml_cuda_should_use_mmvq(weight->type, cc, node->ne[1]) &&
+                ggml_cuda_should_use_mmq(weight->type, cc, node->ne[1], 0) &&
+                ggml_cuda_check_fusion_memory_ranges(cgraph, i, 2, out_nodes, 1)) {
+            ggml_cuda_mul_mat_q_swiglu(*cuda_ctx, weight, node, mm);
+            return 1;
+        }
+    }
 
     // gated_delta_net -> cpy: scatter recurrent-state snapshots into the cache
     if (node->op == GGML_OP_GATED_DELTA_NET) {
@@ -4340,9 +4520,23 @@ static void ggml_backend_cuda_event_wait(ggml_backend_t backend, ggml_backend_ev
 }
 
 static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
-    GGML_UNUSED(params);
-
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    static const bool disable_fusion = getenv("GGML_CUDA_DISABLE_FUSION") != nullptr && std::atoi(getenv("GGML_CUDA_DISABLE_FUSION"));
+    if (!disable_fusion && params && params->add_alloc_dep &&
+            ggml_cuda_info().devices[cuda_ctx->device].cc == GGML_CUDA_CC_BLACKWELL) {
+        for (int i = 0; i + 5 < cgraph->n_nodes; ++i) {
+            if (!ggml_cuda_has_rms_silu_projection(cgraph, i)) {
+                continue;
+            }
+            ggml_tensor * norm = cgraph->nodes[i];
+            ggml_tensor * weighted = cgraph->nodes[i + 1];
+            ggml_tensor * weight = weighted->src[0] == norm ? weighted->src[1] : weighted->src[0];
+            ggml_tensor * out = cgraph->nodes[i + 5];
+            // Runtime fusion defers these reads until after the intervening projection.
+            params->add_alloc_dep(params->user_data, norm->src[0], out);
+            params->add_alloc_dep(params->user_data, weight, out);
+        }
+    }
 
 #ifdef USE_CUDA_GRAPH
     const void * graph_key = ggml_cuda_graph_get_key(cgraph);
