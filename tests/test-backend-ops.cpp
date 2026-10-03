@@ -5962,22 +5962,48 @@ struct test_rms_silu_projection : public test_case {
     test_rms_silu_projection(int64_t cols, int64_t tokens, int mode) : cols(cols), tokens(tokens), mode(mode) {}
     std::string vars() override { return "rms_silu_projection," + VARS_TO_STR3(cols, tokens, mode); }
     bool run_whole_graph() override { return true; }
+    void initialize_tensors(ggml_context * ctx) override {
+        test_case::initialize_tensors(ctx);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+            const std::string name = ggml_get_name(t);
+            if (name != "norm_input" && name != "norm_weight" && name != "projection_input" && name != "projection_weight") {
+                continue;
+            }
+            std::vector<float> data(ggml_nelements(t));
+            for (size_t i = 0; i < data.size(); ++i) {
+                // Unit Q8 scales keep this fusion oracle independent of matmul dequantization rounding.
+                data[i] = name == "projection_weight" ? (i%32 == 0 ? 127.0f : float(int((i*17)%255) - 127)) :
+                    ((i*13 + i/7)%3 == 0 ? -1.0f : 1.0f);
+            }
+            if (t->type == GGML_TYPE_F32) {
+                ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
+            } else {
+                std::vector<uint8_t> packed(ggml_nbytes(t));
+                ggml_quantize_chunk(t->type, data.data(), packed.data(), 0, ggml_nrows(t), t->ne[0], nullptr);
+                ggml_backend_tensor_set(t, packed.data(), 0, packed.size());
+            }
+        }
+    }
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, mode == 1 ? 2*cols : cols, 4, tokens);
+        ggml_set_name(x, "norm_input");
         if (mode == 1) {
             x = ggml_view_3d(ctx, x, cols, 4, tokens, x->nb[1], x->nb[2], 0);
         }
-        ggml_tensor * norm = ggml_rms_norm(ctx, x, 1e-6f);
+        ggml_tensor * norm = ggml_rms_norm(ctx, x, mode == 6 || mode == 12 ? 0.0f : 1e-6f);
         if (mode == 7) {
             ggml_set_output(norm);
         }
         ggml_tensor * weight = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, mode == 3 ? 1 : cols, mode == 11 ? 4 : 1);
+        ggml_set_name(weight, "norm_weight");
         ggml_tensor * weighted = ggml_mul(ctx, norm, weight);
         ggml_tensor * input = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 256, tokens);
+        ggml_set_name(input, "projection_input");
         if (mode == 6 || mode == 12) {
             input = ggml_view_2d(ctx, weighted, 256, tokens, mode == 12 ? 256*sizeof(float) : weighted->nb[2], 0);
         }
         ggml_tensor * matrix = ggml_new_tensor_2d(ctx, mode == 10 ? GGML_TYPE_F16 : GGML_TYPE_Q8_0, 256, cols*4);
+        ggml_set_name(matrix, "projection_weight");
         ggml_tensor * projection = ggml_mul_mat(ctx, matrix, input);
         if (mode == 10) {
             ggml_mul_mat_set_prec(projection, GGML_PREC_F32);

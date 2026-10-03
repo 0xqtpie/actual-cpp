@@ -1047,8 +1047,7 @@ static void ggml_cuda_op_gated_delta_net_impl(
         }
     };
 
-    // Chunked path for prefill. The last tokens stay on the recurrent kernel so that snapshot slots
-    // (K > 1) are produced per token. With K == 1 the tail can be empty.
+    // Snapshot mode stays on the recurrent path; chunked prefill retains only the final state.
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
     // the chunked kernels copy q, k and v with 16 byte cp.async
     const bool aligned = ((uintptr_t) s_d) % 16 == 0 && ((uintptr_t) state_d) % 16 == 0 &&
@@ -1056,8 +1055,7 @@ static void ggml_cuda_op_gated_delta_net_impl(
         sq1 % 4 == 0 && sq2 % 4 == 0 && sq3 % 4 == 0 && sv1 % 4 == 0 && sv2 % 4 == 0 && sv3 % 4 == 0;
     int64_t n_full = 0;
     if (cc == GGML_CUDA_CC_BLACKWELL && !kda && !keep_rs && S_v == 128 && n_tokens >= 128 && cp_async_available(cc) && aligned) {
-        const int64_t avail = n_tokens - (keep_rs ? K : 0);
-        n_full = avail >= GDN_CHUNK ? (avail / GDN_CHUNK) * GDN_CHUNK : 0;
+        n_full = (n_tokens / GDN_CHUNK) * GDN_CHUNK;
     }
 
     if (n_full == 0) {
@@ -1097,16 +1095,7 @@ static void ggml_cuda_op_gated_delta_net_impl(
     p.ws_h     = ws_h.get();
 
     // the chunked state lands in snapshot slot 0, the tail kernel continues from there in place
-    switch (S_v) {
-        case 64:
-            launch_gated_delta_net_chunked<64> (p, s_d, state_d, dst_d, n_seqs, stream);
-            break;
-        case 128:
-            launch_gated_delta_net_chunked<128>(p, s_d, state_d, dst_d, n_seqs, stream);
-            break;
-        default:
-            GGML_ABORT("fatal error");
-    }
+    launch_gated_delta_net_chunked<128>(p, s_d, state_d, dst_d, n_seqs, stream);
 
     if (n_tokens > n_full) {
         launch_recurrent(n_full, n_tokens - n_full, state_d);

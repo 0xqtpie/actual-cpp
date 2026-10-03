@@ -236,6 +236,7 @@ void ggml_cuda_op_add_rms_norm_mul(ggml_backend_cuda_context & ctx, ggml_tensor 
     } else {
         add_rms_norm_mul_f32<1024><<<nrows, 1024, 32*sizeof(float), ctx.stream()>>>(x, y, w, r, out, ncols, eps);
     }
+    CUDA_CHECK(cudaGetLastError());
 }
 
 template <int block_size>
