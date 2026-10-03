@@ -5969,6 +5969,9 @@ struct test_rms_silu_projection : public test_case {
             if (name != "norm_input" && name != "norm_weight" && name != "projection_input" && name != "projection_weight") {
                 continue;
             }
+            if ((name == "norm_input" || name == "norm_weight") && mode != 6 && mode != 12) {
+                continue;
+            }
             std::vector<float> data(ggml_nelements(t));
             for (size_t i = 0; i < data.size(); ++i) {
                 // Unit Q8 scales keep this fusion oracle independent of matmul dequantization rounding.
