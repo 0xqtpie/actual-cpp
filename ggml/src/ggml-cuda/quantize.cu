@@ -86,7 +86,19 @@ static __global__ void quantize_q8_1(
     float amax = fabsf(xi);
     float sum = xi;
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    if (__any_sync(0xffffffffu, isnan(amax))) {
+        amax = warp_reduce_max<QK8_1>(amax);
+    } else {
+        uint32_t bits = __float_as_uint(amax);
+#if defined(__CUDA_FTZ) && __CUDA_FTZ
+        if (bits < 0x00800000u) bits = 0;
+#endif
+        amax = __uint_as_float(__reduce_max_sync(0xffffffffu, bits));
+    }
+#else
     amax = warp_reduce_max<QK8_1>(amax);
+#endif
     sum  = warp_reduce_sum<QK8_1>(sum);
 
     const float  d = amax / 127.0f;
