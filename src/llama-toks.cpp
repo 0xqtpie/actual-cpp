@@ -68,6 +68,87 @@ const toks_family k_families[] = {
         R"json(null)json",
         R"json({"type":"ByteLevel","add_prefix_space":true,"trim_offsets":true,"use_regex":true})json",
     },
+    // Qwen/Qwen2-7B@453ed157 (Qwen1.5/2/2.5/Qwen3-Embedding tokenizer) tokenizer.json, sha256 f7c9b2dba4a296b1aa76c16a34b8225c0c118978400d4bb66bff0902d702f5b8
+    {
+        "qwen2", false, true,
+        R"json("type":"BPE","dropout":null,"unk_token":null,"continuing_subword_prefix":"","end_of_word_suffix":"","fuse_unk":false,"byte_fallback":false)json",
+        R"json({"type":"NFC"})json",
+        R"json({"type":"Sequence","pretokenizers":[{"type":"Split","pattern":{"Regex":"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"},"behavior":"Isolated","invert":false},{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false}]})json",
+        R"json({"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false})json",
+        R"json({"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false})json",
+    },
+    // NousResearch/Meta-Llama-3-8B@315b2009 (mirror of meta-llama/Meta-Llama-3-8B) tokenizer.json, sha256 e134af98b985517b4f068e3755ae90d4e9cd2d45d328325dc503f1c6b2d06cc7
+    {
+        "llama-bpe", false, true,
+        R"json("type":"BPE","dropout":null,"unk_token":null,"continuing_subword_prefix":null,"end_of_word_suffix":null,"fuse_unk":false,"byte_fallback":false,"ignore_merges":true)json",
+        R"json(null)json",
+        R"json({"type":"Sequence","pretokenizers":[{"type":"Split","pattern":{"Regex":"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"},"behavior":"Isolated","invert":false},{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":false}]})json",
+        R"json({"type":"Sequence","processors":[{"type":"ByteLevel","add_prefix_space":true,"trim_offsets":false,"use_regex":true},{"type":"TemplateProcessing","single":[{"SpecialToken":{"id":"<|begin_of_text|>","type_id":0}},{"Sequence":{"id":"A","type_id":0}}],"pair":[{"SpecialToken":{"id":"<|begin_of_text|>","type_id":0}},{"Sequence":{"id":"A","type_id":0}},{"SpecialToken":{"id":"<|begin_of_text|>","type_id":1}},{"Sequence":{"id":"B","type_id":1}}],"special_tokens":{"<|begin_of_text|>":{"id":"<|begin_of_text|>","ids":[128000],"tokens":["<|begin_of_text|>"]}}}]})json",
+        R"json({"type":"ByteLevel","add_prefix_space":true,"trim_offsets":true,"use_regex":true})json",
+    },
+    // bigcode/starcoder2-3b@733247c5 tokenizer.json, sha256 6190a6649d90a7fe35bfed8bff990c3e7aafc3cfa5beea185045f03f0890402b
+    {
+        "starcoder", true, true,
+        R"json("type":"BPE","dropout":null,"unk_token":null,"continuing_subword_prefix":null,"end_of_word_suffix":null,"fuse_unk":false,"byte_fallback":false)json",
+        R"json(null)json",
+        R"json({"type":"Sequence","pretokenizers":[{"type":"Digits","individual_digits":true},{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":true}]})json",
+        R"json(null)json",
+        R"json({"type":"ByteLevel","add_prefix_space":true,"trim_offsets":true,"use_regex":true})json",
+    },
+    // smallcloudai/Refact-1_6-base@main (mirror of smallcloudai/Refact-1_6B) tokenizer.json, sha256 42b5a37ba11199f024f2b8873e1ecba98da33166e16f700bf7cb2304b0a5583f
+    {
+        "refact", true, true,
+        R"json("type":"BPE","dropout":null,"unk_token":null,"continuing_subword_prefix":null,"end_of_word_suffix":null,"fuse_unk":false)json",
+        R"json(null)json",
+        R"json({"type":"Sequence","pretokenizers":[{"type":"Digits","individual_digits":true},{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":true}]})json",
+        R"json(null)json",
+        R"json({"type":"ByteLevel","add_prefix_space":true,"trim_offsets":true,"use_regex":true})json",
+    },
+    // mosaicml/mpt-7b via TehVenom/MPT-7b-Apache-2.0@main tokenizer.json, sha256 3cf430678137c8491ca82fb7092ee49e44ad38857fffe1e4a4a5ed860139a5b8
+    {
+        "mpt", true, true,
+        R"json("type":"BPE","dropout":null,"unk_token":null,"continuing_subword_prefix":null,"end_of_word_suffix":null,"fuse_unk":false,"byte_fallback":false)json",
+        R"json({"type":"NFC"})json",
+        R"json({"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":true})json",
+        R"json({"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":true})json",
+        R"json({"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":true})json",
+    },
+    // deepseek-ai/deepseek-llm-7b-chat@afbda8b3 tokenizer.json, sha256 a08b02921f08548065a7b2ec13b2ffeed873231add60f9c3c7b08b04f2cc212a
+    {
+        "deepseek-llm", false, true,
+        R"json("type":"BPE","dropout":null,"unk_token":null,"continuing_subword_prefix":null,"end_of_word_suffix":null,"fuse_unk":false)json",
+        R"json({"type":"Sequence","normalizers":[]})json",
+        R"json({"type":"Sequence","pretokenizers":[{"type":"Split","pattern":{"Regex":"[\r\n]"},"behavior":"Isolated","invert":false},{"type":"Split","pattern":{"Regex":"\\s?[A-Za-zµÀ-ÖØ-öø-ƺƼ-ƿǄ-ʓʕ-ʯͰ-ͳͶͷͻ-ͽͿΆΈ-ΊΌΎ-ΡΣ-ϵϷ-ҁҊ-ԯԱ-ՖႠ-ჅᎠ-Ᏽᏸ-ᏽᲐ-ᲺᲽ-Ჿᴀ-ᴫᵫ-ᵷᵹ-ᶚḀ-ἕἘ-Ἕἠ-ὅὈ-Ὅὐ-ὗὙὛὝὟ-ώᾀ-ᾴᾶ-ᾼιῂ-ῄῆ-ῌῐ-ΐῖ-Ίῠ-Ῥῲ-ῴῶ-ῼℂℇℊ-ℓℕℙ-ℝℤΩℨK-ℭℯ-ℴℹℼ-ℿⅅ-ⅉⅎↃↄⰀ-ⱻⱾ-ⳤⳫ-ⳮⳲⳳꙀ-ꙭꚀ-ꚛꜢ-ꝯꝱ-ꞇꞋ-ꞎꭰ-ꮿﬀ-ﬆﬓ-ﬗＡ-Ｚａ-ｚ𐐀-𐑏𐒰-𐓓𐓘-𐓻𐲀-𐲲𐳀-𐳲𑢠-𑣟𞤀-𞥃]+"},"behavior":"Isolated","invert":false},{"type":"Split","pattern":{"Regex":"\\s?[!-/:-~！-／：-～‘-‟　-。]+"},"behavior":"Isolated","invert":false},{"type":"Split","pattern":{"Regex":"\\s+$"},"behavior":"Isolated","invert":false},{"type":"Split","pattern":{"Regex":"[一-龥ࠀ-一가-퟿]+"},"behavior":"Isolated","invert":false},{"type":"Digits","individual_digits":true},{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":false}]})json",
+        R"json({"type":"ByteLevel","add_prefix_space":true,"trim_offsets":false,"use_regex":true})json",
+        R"json({"type":"ByteLevel","add_prefix_space":true,"trim_offsets":true,"use_regex":true})json",
+    },
+    // deepseek-ai/deepseek-coder-6.7b-base@ce2207a8 tokenizer.json, sha256 ef48ebdc8546c2d8092349d321f1d162de804a1c8900df2b615c7dc8b02ce141
+    {
+        "deepseek-coder", false, true,
+        R"json("type":"BPE","dropout":null,"unk_token":null,"continuing_subword_prefix":null,"end_of_word_suffix":null,"fuse_unk":false,"byte_fallback":false)json",
+        R"json({"type":"Sequence","normalizers":[]})json",
+        R"json({"type":"Sequence","pretokenizers":[{"type":"Split","pattern":{"Regex":"[\r\n]"},"behavior":"Isolated","invert":false},{"type":"Split","pattern":{"Regex":"\\s?\\p{L}+"},"behavior":"Isolated","invert":false},{"type":"Split","pattern":{"Regex":"\\s?\\p{P}+"},"behavior":"Isolated","invert":false},{"type":"Split","pattern":{"Regex":"[一-龥ࠀ-一가-퟿]+"},"behavior":"Isolated","invert":false},{"type":"Digits","individual_digits":true},{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":false}]})json",
+        R"json({"type":"ByteLevel","add_prefix_space":true,"trim_offsets":false,"use_regex":true})json",
+        R"json({"type":"ByteLevel","add_prefix_space":true,"trim_offsets":true,"use_regex":true})json",
+    },
+    // CohereForAI/c4ai-command-r-v01 via prince-canuma/c4ai-command-r-v01-tokenizer-chat-template@main tokenizer.json, sha256 0cc8a79eafcf1043fbfad77df083de446a61424b222284d602c4edee497ce1e4
+    {
+        "command-r", true, true,
+        R"json("type":"BPE","dropout":null,"unk_token":null,"continuing_subword_prefix":null,"end_of_word_suffix":null,"fuse_unk":false,"byte_fallback":false)json",
+        R"json({"type":"NFC"})json",
+        R"json({"type":"Sequence","pretokenizers":[{"type":"Digits","individual_digits":true},{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":true}]})json",
+        R"json({"type":"TemplateProcessing","single":[{"SpecialToken":{"id":"<BOS_TOKEN>","type_id":0}},{"Sequence":{"id":"A","type_id":0}}],"pair":[{"SpecialToken":{"id":"<BOS_TOKEN>","type_id":0}},{"Sequence":{"id":"A","type_id":0}},{"SpecialToken":{"id":"<BOS_TOKEN>","type_id":1}},{"Sequence":{"id":"B","type_id":1}}],"special_tokens":{"<BOS_TOKEN>":{"id":"<BOS_TOKEN>","ids":[5],"tokens":["<BOS_TOKEN>"]}}})json",
+        R"json({"type":"ByteLevel","add_prefix_space":true,"trim_offsets":true,"use_regex":true})json",
+    },
+    // BAAI/Aquila-7B@main tokenizer.json, sha256 eef940104e1e7fd2cba2f32330555b390d7f294a7bf93850cd93399e3ef601bd
+    {
+        "aquila", true, true,
+        R"json("type":"BPE","dropout":null,"unk_token":null,"continuing_subword_prefix":"","end_of_word_suffix":"","fuse_unk":false)json",
+        R"json(null)json",
+        R"json({"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":true})json",
+        R"json({"type":"ByteLevel","add_prefix_space":true,"trim_offsets":false,"use_regex":true})json",
+        R"json({"type":"ByteLevel","add_prefix_space":true,"trim_offsets":true,"use_regex":true})json",
+    },
 };
 
 constexpr uint32_t k_added_attrs = LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_USER_DEFINED | LLAMA_TOKEN_ATTR_UNKNOWN;
@@ -88,6 +169,12 @@ const toks_verified k_verified[] = {
     { "gemma4", 0xc1004f54932b0687ull, "models/ggml-vocab-gemma-4.gguf (google/gemma-4-26B-A4B-it@4d7ae498)" },
     { "gpt-2",  0x3cc0674518a1d2c3ull, "models/ggml-vocab-gpt-2.gguf (openai-community/gpt2)" },
     { "falcon", 0x8a82d6207909129eull, "models/ggml-vocab-falcon.gguf (tiiuae/falcon-7b@ec89142b)" },
+    { "deepseek-llm",   0x6436d7ed1c6cf3e9ull, "models/ggml-vocab-deepseek-llm.gguf (deepseek-ai/deepseek-llm-7b-chat)" },
+    { "deepseek-coder", 0x580aeebe3af0417eull, "models/ggml-vocab-deepseek-coder.gguf (deepseek-ai/deepseek-coder-6.7b-base)" },
+    { "starcoder",      0x7eacc48c14ad5d08ull, "models/ggml-vocab-starcoder.gguf (bigcode/starcoder2-3b)" },
+    { "refact",         0x11258902f71b3cc6ull, "models/ggml-vocab-refact.gguf (smallcloudai/Refact-1_6B)" },
+    { "mpt",            0xde0dd17d38919797ull, "models/ggml-vocab-mpt.gguf (mosaicml/mpt-7b)" },
+    { "command-r",      0x9f251d1c4c8c4c6eull, "models/ggml-vocab-command-r.gguf (CohereForAI/c4ai-command-r-v01)" },
 };
 
 uint64_t fnv1a(uint64_t h, const void * data, size_t n) {
