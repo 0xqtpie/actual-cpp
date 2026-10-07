@@ -135,6 +135,37 @@ llama_test(test-tokenizer-0 NAME test-tokenizer-0-qwen35            ARGS ${PROJE
 llama_test(test-tokenizer-0 NAME test-tokenizer-0-refact            ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-refact.gguf)
 llama_test(test-tokenizer-0 NAME test-tokenizer-0-starcoder         ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-starcoder.gguf)
 
+# the vocabs toks serves (src/llama-toks.cpp) keep their native path covered too
+foreach (vocab falcon gemma-4 gpt-2)
+    llama_test(test-tokenizer-0 NAME test-tokenizer-0-${vocab}-native ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-${vocab}.gguf)
+    set_property(TEST test-tokenizer-0-${vocab}-native PROPERTY ENVIRONMENT ACI_TOKS=0)
+endforeach()
+
+# llama_tokenize against the frozen toks challenge (tests/toks-challenge/README.md); pinned root and vocab hashes
+if (TARGET toks)
+    llama_build(test-tokenizer-toks.cpp)
+
+    set(TOKS_CHALLENGE      ${CMAKE_CURRENT_SOURCE_DIR}/toks-challenge)
+    set(TOKS_CHALLENGE_ROOT 1ddd9b6a93eb45dccab0e027174754c7be73a8b998285b799d13dffa7e1488d6)
+
+    function(llama_test_toks family vocab vocab_sha256 expect)
+        set(TEST_NAME test-tokenizer-toks-${family}-${expect})
+        add_test(NAME ${TEST_NAME} COMMAND ${CMAKE_COMMAND}
+            -DDIR=${TOKS_CHALLENGE} -DROOT=${TOKS_CHALLENGE_ROOT}
+            -DGGUF=${PROJECT_SOURCE_DIR}/models/${vocab} -DGGUF_SHA256=${vocab_sha256}
+            -DFAMILY=${family} -DEXPECT=${expect} -DBIN=$<TARGET_FILE:test-tokenizer-toks>
+            -P ${TOKS_CHALLENGE}/check.cmake)
+        set_property(TEST ${TEST_NAME} PROPERTY LABELS main)
+    endfunction()
+
+    llama_test_toks(qwen38 ggml-vocab-qwen38.gguf  76ab603a179fb2851b3748fe822d3a999f862814b9790f653682806a480df667 toks)
+    llama_test_toks(gemma4 ggml-vocab-gemma-4.gguf 58b1ba0b57f3b4d7c468ba4ffd91ad85190346a3d7ad7e71d1cabaae8a14bb65 toks)
+    llama_test_toks(gpt2   ggml-vocab-gpt-2.gguf   cedc56ca6e2e89f63e781696d1fd76b4b1d49e6720dee86463e915f6e90016ac toks)
+    llama_test_toks(falcon ggml-vocab-falcon.gguf  9f0bf8b0733680398b72e652e90f260f43782f326e75545fc0e49611a5ba35ad toks)
+    # the native tokenizer misses Qwen 3.8's NFC texts: the challenge has to reject it
+    llama_test_toks(qwen38 ggml-vocab-qwen38.gguf  76ab603a179fb2851b3748fe822d3a999f862814b9790f653682806a480df667 native-fails)
+endif()
+
 llama_build(test-aci-chat-required-tools.cpp)
 
 if (NOT WIN32)
