@@ -73,6 +73,19 @@ set_target_properties(toks PROPERTIES
 target_compile_options(toks PRIVATE
     $<$<COMPILE_LANGUAGE:C>:-O3 -fno-strict-aliasing -fwrapv -fno-builtin-strlen -fno-builtin-bcmp -w>)
 
+# toks' Makefile hardening on linux (the asm already carries endbr64 / bti c landing pads) and -pthread for src/par
+if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    if (TOKS_ISA STREQUAL "x86_64")
+        target_compile_options(toks PRIVATE $<$<COMPILE_LANGUAGE:C>:-fcf-protection=full>)
+    else()
+        target_compile_options(toks PRIVATE $<$<COMPILE_LANGUAGE:C>:-mbranch-protection=bti>)
+    endif()
+endif()
+if (NOT WIN32)
+    set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/src/par/par.c PROPERTIES COMPILE_OPTIONS -pthread)
+endif()
+
 license_add_file("toks" "LICENSE")
+license_add_file("toks third-party data (Unicode Character Database)" "THIRD_PARTY_NOTICES.md")
 
 message(STATUS "toks: enabled (${TOKS_ISA}, ${CMAKE_C_COMPILER_ID} ${CMAKE_C_COMPILER_VERSION})")
