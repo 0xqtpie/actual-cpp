@@ -23,6 +23,7 @@ namespace {
 struct toks_family {
     const char * pre;             // tokenizer.ggml.pre as llama-vocab resolves it
     bool         added_in_vocab;  // hf also lists the added tokens in model.vocab
+    bool         canary_special_text;  // native and hf agree on special-token text tokenized as text (canary)
     const char * model;           // model members other than vocab and merges
     const char * normalizer;
     const char * pre_tokenizer;
@@ -33,7 +34,7 @@ struct toks_family {
 const toks_family k_families[] = {
     // Qwen/Qwen3.8-27B@1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0 tokenizer.json, sha256 0997f410c57a1f4e53b09e4be8f4a172d90edd9564368fb0847030937229b9f3
     {
-        "qwen35", false,
+        "qwen35", false, true,
         R"json("type":"BPE","dropout":null,"unk_token":null,"continuing_subword_prefix":"","end_of_word_suffix":"","fuse_unk":false,"byte_fallback":false,"ignore_merges":false)json",
         R"json({"type":"NFC"})json",
         R"json({"type":"Sequence","pretokenizers":[{"type":"Split","pattern":{"Regex":"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"},"behavior":"Isolated","invert":false},{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false}]})json",
@@ -42,7 +43,7 @@ const toks_family k_families[] = {
     },
     // google/gemma-4-26B-A4B-it@4d7ae4984b7db7de8f8457170b3f1a419ee76d52 tokenizer.json, sha256 cc8d3a0ce36466ccc1278bf987df5f71db1719b9ca6b4118264f45cb627bfe0f
     {
-        "gemma4", true,
+        "gemma4", true, false,
         R"json("type":"BPE","dropout":null,"unk_token":"<unk>","continuing_subword_prefix":null,"end_of_word_suffix":null,"fuse_unk":true,"byte_fallback":true,"ignore_merges":false)json",
         R"json({"type":"Replace","pattern":{"String":" "},"content":"\u2581"})json",
         R"json({"type":"Split","pattern":{"String":" "},"behavior":"MergedWithPrevious","invert":false})json",
@@ -51,7 +52,7 @@ const toks_family k_families[] = {
     },
     // openai-community/gpt2@main tokenizer.json, sha256 8414cab924d8b9b33013f0d221c5862f365ee9be39c5c2bfae8a5a9e970478a6
     {
-        "gpt-2", true,
+        "gpt-2", true, true,
         R"json("dropout":null,"unk_token":null,"continuing_subword_prefix":"","end_of_word_suffix":"","fuse_unk":false)json",
         R"json(null)json",
         R"json({"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true})json",
@@ -60,7 +61,7 @@ const toks_family k_families[] = {
     },
     // tiiuae/falcon-7b@ec89142b67d748a1865ea4451372db8313ada0d8 tokenizer.json, sha256 d6c5cdac1421ea998722aa88ea1cb630b2a9ec63bf8a85331bb3d9d321507186
     {
-        "falcon", true,
+        "falcon", true, true,
         R"json("type":"BPE","dropout":null,"unk_token":null,"continuing_subword_prefix":null,"end_of_word_suffix":null,"fuse_unk":false)json",
         R"json(null)json",
         R"json({"type":"Sequence","pretokenizers":[{"type":"Punctuation","behavior":"Contiguous"},{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":true},{"type":"Digits","individual_digits":false},{"type":"Split","pattern":{"Regex":"[0-9][0-9][0-9]"},"behavior":"Isolated","invert":false}]})json",
@@ -73,6 +74,9 @@ constexpr uint32_t k_added_attrs = LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_U
 
 // One pre-tokenizer name can cover tokenizers that differ elsewhere (Qwen 3.5 has no NFC step, Qwen 3.8 does), so a
 // family serves only vocabs whose fingerprint was checked against hf tokenizers. Any other vocab stays native.
+// The fingerprint covers the vocab, not the normalizer: a byte-identical vocab shipped with another normalizer would
+// be served with this one. It also hashes llama's final token types, so an upstream change to those heuristics turns
+// toks off for the vocab and the test-tokenizer-toks tests fail until it is re-verified.
 struct toks_verified {
     const char * pre;
     uint64_t     fingerprint;  // llama_toks_fingerprint() of the GGUF's tokenizer metadata
@@ -158,14 +162,22 @@ thread_local toks_scratch t_scratch;
 
 std::atomic<uint64_t> g_next_owner{1};
 
-// texts needing more scratch than this (about 0.7 MB of text) get a one-call buffer instead of growing the thread's
+// texts longer than this are encoded in parts (ACI_TOKS_CHUNK_BYTES overrides it, for tests)
+constexpr uint64_t k_chunk_bytes = 32ull << 10;
+
+// a thread keeps a scratch up to this size; a larger one lives for one call only
 constexpr uint64_t k_scratch_keep_max = 32ull << 20;
+
+// a call that would need more scratch than this tokenizes natively
+constexpr uint64_t k_scratch_call_max = 128ull << 20;
 
 } // namespace
 
 struct llama_toks {
-    toks_ctx  * ctx   = nullptr;
-    uint64_t    owner = 0;
+    toks_ctx  * ctx                 = nullptr;
+    uint64_t    owner               = 0;
+    uint64_t    chunk_bytes         = k_chunk_bytes;
+    bool        canary_special_text = true;
     std::string family;
     std::string backend;
 
@@ -310,64 +322,122 @@ llama_toks_ptr llama_toks_init(
 
     toks_info info = {};
     info.size = sizeof(info);
-    toks_get_info(ctx, &info);
+    const bool have_info = toks_get_info(ctx, &info) == 0;
 
     static const char * tiers[] = { "auto", "scalar", "neon", "avx2", "avx512" };
-    const char * tier = info.tier < sizeof(tiers) / sizeof(tiers[0]) ? tiers[info.tier] : "unknown";
+    const char * tier = have_info && info.tier < sizeof(tiers) / sizeof(tiers[0]) ? tiers[info.tier] : "unknown";
 
     llama_toks_ptr t(new llama_toks);
-    t->ctx     = ctx;
-    t->owner   = g_next_owner.fetch_add(1);
-    t->family  = fam->pre;
+    t->ctx                 = ctx;
+    t->owner               = g_next_owner.fetch_add(1);
+    t->canary_special_text = fam->canary_special_text;
+    t->family              = fam->pre;
     t->backend = std::string("toks ") + toks_version() + " (" + tier + ", family " + fam->pre + ", " +
                  std::to_string(info.n_ids) + " ids)";
+
+    const char * chunk = getenv("ACI_TOKS_CHUNK_BYTES");
+    if (chunk && strtoull(chunk, nullptr, 10) >= 256) {
+        t->chunk_bytes = strtoull(chunk, nullptr, 10);
+    }
     return t;
 }
 
 bool llama_toks_encode(const llama_toks & t, const std::string & text, bool parse_special, std::vector<llama_token> & out) {
     static_assert(sizeof(llama_token) == sizeof(uint32_t), "toks writes uint32_t ids into llama_token storage");
 
-    const uint32_t flags = TOKS_NO_POSTPROCESS | (parse_special ? TOKS_ADDED_ALL : TOKS_ADDED_NONSPECIAL);
-    const uint64_t need  = toks_scratch_bytes(t.ctx, text.size(), 0);
+    if (text.size() > TOKS_MAX_TEXT) {
+        return false;
+    }
 
-    std::vector<uint8_t> once;
-    void * scr = nullptr;
-    if (need > k_scratch_keep_max) {
-        once.resize(need);
-        if (toks_scratch_init(t.ctx, once.data(), once.size(), 0) != 0) {
-            return false;
-        }
-        scr = once.data();
-    } else {
-        toks_scratch & s = t_scratch;
-        if (s.owner != t.owner || s.buf.size() < need) {
-            s.owner = 0;
-            s.buf.resize(std::max<size_t>(need, s.buf.size()));
-            if (toks_scratch_init(t.ctx, s.buf.data(), s.buf.size(), 0) != 0) {
+    const uint32_t flags = TOKS_NO_POSTPROCESS | (parse_special ? TOKS_ADDED_ALL : TOKS_ADDED_NONSPECIAL);
+    const size_t   base  = out.size();
+
+    try {
+        // a long text is encoded in parts split at toks's certified cut points: their ids concatenate to the whole
+        // text's (the first part as is, the rest with TOKS_CONTINUATION), and the scratch only has to fit a part
+        std::vector<uint64_t> cuts;
+        if (text.size() > t.chunk_bytes) {
+            const uint64_t n_want = (text.size() + t.chunk_bytes - 1) / t.chunk_bytes;
+            cuts.resize(n_want);
+            const int64_t n_cuts = toks_split_points(t.ctx, text.data(), text.size(), flags, (uint32_t) n_want,
+                                                     cuts.data(), cuts.size(), nullptr);
+            if (n_cuts < 0) {
                 return false;
             }
-            s.owner = t.owner;
+            cuts.resize(n_cuts);
         }
-        scr = s.buf.data();
-    }
 
-    const size_t base = out.size();
-    uint64_t cap = text.size() + 64;
-    for (int attempt = 0; attempt < 2; ++attempt) {
-        out.resize(base + cap);
-        const int64_t n = toks_encode(t.ctx, text.data(), text.size(), flags,
-                                      reinterpret_cast<uint32_t *>(out.data() + base), cap, scr);
-        if (n < 0) {
-            break;
+        uint64_t largest = 0;
+        for (size_t i = 0, start = 0; i <= cuts.size(); ++i) {
+            const uint64_t end = i < cuts.size() ? cuts[i] : text.size();
+            largest = std::max<uint64_t>(largest, end - start);
+            start = end;
         }
-        if ((uint64_t) n <= cap) {
-            out.resize(base + n);
-            return true;
+
+        // a family without certified cuts (falcon) or a text without cut points can need a scratch of ~111 bytes per
+        // text byte: past the call limit the native tokenizer is the cheaper path
+        const uint64_t need = toks_scratch_bytes(t.ctx, largest, 0);
+        if (need > k_scratch_call_max) {
+            return false;
         }
-        cap = (uint64_t) n;
+
+        std::vector<uint8_t> once;
+        void * scr = nullptr;
+        if (need > k_scratch_keep_max) {
+            once.resize(need);
+            if (toks_scratch_init(t.ctx, once.data(), once.size(), 0) != 0) {
+                return false;
+            }
+            scr = once.data();
+        } else {
+            toks_scratch & s = t_scratch;
+            if (s.owner != t.owner || s.buf.size() < need) {
+                s.owner = 0;
+                s.buf.resize(std::max<size_t>(need, s.buf.size()));
+                if (toks_scratch_init(t.ctx, s.buf.data(), s.buf.size(), 0) != 0) {
+                    return false;
+                }
+                s.owner = t.owner;
+            }
+            scr = s.buf.data();
+        }
+
+        for (size_t i = 0, start = 0; i <= cuts.size(); ++i) {
+            const uint64_t end  = i < cuts.size() ? cuts[i] : text.size();
+            const uint64_t len  = end - start;
+            const uint32_t f    = flags | (i > 0 ? TOKS_CONTINUATION : 0);
+            const size_t   at   = out.size();
+            uint64_t       cap  = len + 64;
+            bool           done = false;
+            for (int attempt = 0; attempt < 2 && !done; ++attempt) {
+                out.resize(at + cap);
+                const int64_t n = toks_encode(t.ctx, text.data() + start, len, f,
+                                              reinterpret_cast<uint32_t *>(out.data() + at), cap, scr);
+                if (n < 0) {
+                    break;
+                }
+                if ((uint64_t) n <= cap) {
+                    out.resize(at + n);
+                    done = true;
+                } else {
+                    cap = (uint64_t) n;
+                }
+            }
+            if (!done) {
+                out.resize(base);
+                return false;
+            }
+            start = end;
+        }
+        return true;
+    } catch (const std::bad_alloc &) {
+        out.resize(base);
+        return false;
     }
-    out.resize(base);
-    return false;
+}
+
+bool llama_toks_canary_special_text(const llama_toks & t) {
+    return t.canary_special_text;
 }
 
 std::string llama_toks_describe(const llama_toks & t) {
@@ -393,6 +463,10 @@ llama_toks_ptr llama_toks_init(
 }
 
 bool llama_toks_encode(const llama_toks &, const std::string &, bool, std::vector<llama_token> &) {
+    return false;
+}
+
+bool llama_toks_canary_special_text(const llama_toks &) {
     return false;
 }
 

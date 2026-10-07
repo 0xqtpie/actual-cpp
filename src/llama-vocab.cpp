@@ -3109,8 +3109,8 @@ void llama_vocab::impl::init_toks_impl(const gguf_context * ctx, const LLM_KV & 
     }
     for (size_t i = 0; i < probes.size(); ++i) {
         for (const bool parse_special : { true, false }) {
-            // with parse_special false, special-token text is tokenized as text, where native gemma4 and hf differ
-            if (i >= std::size(k_toks_probes) && !parse_special) {
+            // with parse_special false, special-token text is tokenized as text, where native and hf can differ
+            if (i >= std::size(k_toks_probes) && !parse_special && !llama_toks_canary_special_text(*candidate)) {
                 continue;
             }
             const std::vector<llama_token> native = tokenize(probes[i], false, parse_special); // toks is not set yet

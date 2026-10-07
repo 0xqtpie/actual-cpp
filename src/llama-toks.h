@@ -31,4 +31,7 @@ llama_toks_ptr llama_toks_init(
 // returns false and leaves out unchanged on any toks error
 bool llama_toks_encode(const llama_toks & t, const std::string & text, bool parse_special, std::vector<llama_token> & out);
 
+// false where native and hf tokenize special-token text differently (with parse_special == false): the canary skips it
+bool llama_toks_canary_special_text(const llama_toks & t);
+
 std::string llama_toks_describe(const llama_toks & t);
