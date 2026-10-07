@@ -169,6 +169,7 @@ const toks_verified k_verified[] = {
     { "gemma4", 0xc1004f54932b0687ull, "models/ggml-vocab-gemma-4.gguf (google/gemma-4-26B-A4B-it@4d7ae498)" },
     { "gpt-2",  0x3cc0674518a1d2c3ull, "models/ggml-vocab-gpt-2.gguf (openai-community/gpt2)" },
     { "falcon", 0x8a82d6207909129eull, "models/ggml-vocab-falcon.gguf (tiiuae/falcon-7b@ec89142b)" },
+    { "llama-bpe",      0x6c8a6956a5f3a2eeull, "models/ggml-vocab-llama-bpe.gguf (meta-llama/Meta-Llama-3-8B, NousResearch mirror)" },
     { "deepseek-llm",   0x6436d7ed1c6cf3e9ull, "models/ggml-vocab-deepseek-llm.gguf (deepseek-ai/deepseek-llm-7b-chat)" },
     { "deepseek-coder", 0x580aeebe3af0417eull, "models/ggml-vocab-deepseek-coder.gguf (deepseek-ai/deepseek-coder-6.7b-base)" },
     { "starcoder",      0x7eacc48c14ad5d08ull, "models/ggml-vocab-starcoder.gguf (bigcode/starcoder2-3b)" },

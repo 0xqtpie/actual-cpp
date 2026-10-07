@@ -180,7 +180,7 @@ if (TARGET toks)
 
     # the families added after the v1 challenge was frozen (tests/toks-challenge-families/README.md)
     set(TOKS_CHALLENGE_NEW   ${CMAKE_CURRENT_SOURCE_DIR}/toks-challenge-families)
-    set(TOKS_CHALLENGE_NEW_ROOT e4343907e475ec85e4d967e7066c5cf1d80b2044d692580520010e4f9a807ec4)
+    set(TOKS_CHALLENGE_NEW_ROOT 8fb794230ece14766dcf6f7df655ed7458c63db69506408195d2ce08711c7eca)
 
     function(llama_test_toks_new family vocab vocab_sha256)
         add_test(NAME test-tokenizer-toks-${family} COMMAND ${CMAKE_COMMAND}
@@ -191,6 +191,7 @@ if (TARGET toks)
         set_property(TEST test-tokenizer-toks-${family} PROPERTY LABELS main)
     endfunction()
 
+    llama_test_toks_new(llama3        ggml-vocab-llama-bpe.gguf       97272e430d53bc7688f52d5e0ad8ea8f163ede9f1bbd1694feaa504797d5d96e)
     llama_test_toks_new(deepseek-llm   ggml-vocab-deepseek-llm.gguf   867f77537b54565f0d81d508c04edc41aa1d4ffc1a92745f225b4c1b02755f76)
     llama_test_toks_new(deepseek-coder ggml-vocab-deepseek-coder.gguf 91cb1379f2e33af1c4866b194622b7a0e12e8f0c9dba7ba2f10d55978730bec1)
     llama_test_toks_new(starcoder     ggml-vocab-starcoder.gguf       fedb892b4e1bd3c1f2fcdae356440b14fb458f4264d586e5c987ed93df4e174d)
