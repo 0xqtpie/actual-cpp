@@ -1858,6 +1858,7 @@ struct llama_vocab::impl {
     void load(llama_model_loader & ml, const LLM_KV & kv);
 
     void init_toks(const gguf_context * ctx, const LLM_KV & kv);
+    void init_toks_impl(const gguf_context * ctx, const LLM_KV & kv);
 
     enum llama_vocab_type get_type() const;
 
@@ -3071,6 +3072,15 @@ static const char * k_toks_probes[] = {
 };
 
 void llama_vocab::impl::init_toks(const gguf_context * ctx, const LLM_KV & kv) {
+    try {
+        init_toks_impl(ctx, kv);
+    } catch (const std::exception & e) {
+        toks.reset();
+        LLAMA_LOG_WARN("%s: toks setup failed (%s); tokenizer backend = native\n", __func__, e.what());
+    }
+}
+
+void llama_vocab::impl::init_toks_impl(const gguf_context * ctx, const LLM_KV & kv) {
     const int64_t t_start_us = ggml_time_us();
 
     std::string why;
