@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string_view>
 #include <unordered_set>
 
 namespace {
@@ -256,7 +257,7 @@ llama_toks_ptr llama_toks_init(
     json += fam->model;
     json += ",\"vocab\":{";
 
-    std::unordered_set<std::string> seen;
+    std::unordered_set<std::string_view> seen;
     seen.reserve(id_to_token.size());
     first = true;
     for (size_t id = 0; id < id_to_token.size(); ++id) {
