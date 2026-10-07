@@ -974,6 +974,36 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         n_embd_dec    = llama_model_n_embd(model_dft);
         n_embd_enc    = (int32_t) target_layer_ids_n * n_embd_tgt;
 
+        // refuse mismatched drafters by name at load: the draft's encoder input width is
+        // target_layer_ids_n * n_embd (dflash.cpp:41), computed from the *draft's* hidden
+        // size at conversion time, while the fused features fed at runtime are
+        // target_layer_ids_n * n_embd_tgt. A target with a different hidden size, or with
+        // fewer layers than the ids reference, would read garbage or abort deep in the
+        // first decode. (DFlash ids are converter-written as layer i's output = layer
+        // i+1's input, conversion/qwen.py:716, so ids are in [1, n_layer_tgt].)
+        {
+            const int32_t n_layer_tgt = llama_model_n_layer(model_tgt);
+            char desc_tgt[256];
+            llama_model_desc(model_tgt, desc_tgt, sizeof(desc_tgt));
+
+            if (n_embd_dec != n_embd_tgt) {
+                throw std::runtime_error(std::string(common_speculative_type_to_str(type)) +
+                        " requires the draft and target hidden sizes to match, but the target '" +
+                        std::string(desc_tgt) + "' has n_embd " + std::to_string(n_embd_tgt) +
+                        " while the draft has n_embd " + std::to_string(n_embd_dec));
+            }
+
+            for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
+                if (target_layer_ids[k] < 0 || target_layer_ids[k] > n_layer_tgt) {
+                    throw std::runtime_error(std::string(common_speculative_type_to_str(type)) +
+                            " draft layer id " + std::to_string(target_layer_ids[k]) +
+                            " is out of range for target '" + std::string(desc_tgt) +
+                            "' (n_layer " + std::to_string(n_layer_tgt) + "); this draft was " +
+                            "trained for a different target model");
+                }
+            }
+        }
+
         // read the trained block size from the dflash.block_size metadata key
         block_size = 16;
         {
