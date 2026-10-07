@@ -4572,6 +4572,155 @@ static void init_mul_mat_id_tensors(ggml_context * ctx, int n_mats) {
     }
 }
 
+// GGML_OP_MUL_MAT — shared activation quantization hazards (CUDA MMQ).
+//
+// The CUDA backend may quantize a contiguous f32 MUL_MAT input to q8_1 once and
+// reuse the bytes for every later MUL_MAT on the same input tensor within a
+// single graph evaluation (see ggml_cuda_mul_mat_q_impl in mmq.cu). Two failure
+// modes need regression coverage:
+//   1. an in-graph write into the input's byte range between two MUL_MATs
+//      (a later consumer would read STALE pre-overwrite q8_1 bytes),
+//   2. same-input consumers with different quantized weight types (the q8_1
+//      layout is a pure function of the weight type; bytes must never be
+//      reused across types).
+// Both graphs must match the CPU reference: serving stale or wrongly-laid-out
+// q8_1 bytes makes the output depend on the wrong INPUT, an O(1) relative
+// error — orders of magnitude above the 5e-4 NMSE tolerance used for
+// quantized MUL_MAT, which only covers rounding of the correct bytes.
+// run_whole_graph() is required: the per-node compare mode evaluates each node
+// in its own graph, which fences cross-node reuse by design.
+
+// shared input + in-place write (CPY into a VIEW of the input) between two MUL_MATs
+struct test_mul_mat_shared_input_inplace : public test_case {
+    const ggml_type type_w; // weight type of both consumers
+    const int64_t n;        // output columns per weight
+    const int64_t k;        // reduction dim
+    const int64_t t;        // input rows (src1 rows)
+
+    std::string vars() override {
+        return VARS_TO_STR4(type_w, n, k, t);
+    }
+
+    double max_nmse_err() override {
+        // same tolerance as test_mul_mat with quantized weights: covers backend
+        // rounding of the CORRECT bytes only. Stale q8_1 bytes come from a
+        // different input (NMSE ~ O(1)), so any reuse bug fails by a wide margin.
+        return 5e-4;
+    }
+
+    uint64_t op_flops(ggml_tensor * tensor) override {
+        GGML_UNUSED(tensor);
+        return 2 * 2 * n * k * t; // two MUL_MATs
+    }
+
+    test_mul_mat_shared_input_inplace(ggml_type type_w = GGML_TYPE_Q8_0,
+            int64_t n = 1024, int64_t k = 5120, int64_t t = 512)
+        : type_w(type_w), n(n), k(k), t(t) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        // x: publishable f32 MUL_MAT input (fresh contiguous tensor, written once)
+        ggml_tensor * a  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, t);
+        ggml_set_name(a, "a");
+        ggml_tensor * x  = ggml_rms_norm(ctx, a, 1e-5f);
+        ggml_set_name(x, "x");
+        ggml_tensor * w1 = ggml_new_tensor_2d(ctx, type_w, k, n);
+        ggml_set_name(w1, "w1");
+        ggml_tensor * w2 = ggml_new_tensor_2d(ctx, type_w, k, n);
+        ggml_set_name(w2, "w2");
+        ggml_tensor * y1 = ggml_mul_mat(ctx, w1, x); // publisher: quantizes x
+        ggml_set_name(y1, "y1");
+        // in-graph write INTO x's byte range, between the two MUL_MATs: z is copied
+        // into a strided VIEW covering the first n columns of every row of x, so
+        // the view's bytes overlap [x->data, +ggml_nbytes(x)) and the copy must
+        // invalidate any shared quantization of x.
+        ggml_tensor * z = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, t);
+        ggml_set_name(z, "z");
+        ggml_tensor * v = ggml_view_2d(ctx, x, n, t, x->nb[1], 0);
+        ggml_set_name(v, "v");
+        ggml_tensor * c = ggml_cpy(ctx, z, v);
+        ggml_set_name(c, "c");
+        ggml_tensor * y2 = ggml_mul_mat(ctx, w2, x); // must NOT reuse stale q8_1
+        ggml_set_name(y2, "y2");
+        // y1 (n x t), c (n x t) and y2 (n x t) combine into one output so the CPY
+        // stays between the two MUL_MATs in cgraph order (post-order DFS visits
+        // src[0] before src[1]). The intervening CPY also breaks any MUL_MAT-pair
+        // fusion, forcing y2 through the cross-node shared-quant path.
+        ggml_tensor * out = ggml_add(ctx, ggml_add(ctx, y1, c), y2);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string op_desc(ggml_tensor * tensor) override {
+        GGML_UNUSED(tensor);
+        return ggml_op_name(GGML_OP_MUL_MAT);
+    }
+};
+
+// shared input across multiple consumers with different quantized weight types
+struct test_mul_mat_shared_input : public test_case {
+    const int64_t n; // output columns per weight
+    const int64_t k; // reduction dim
+    const int64_t t; // input rows (src1 rows)
+
+    std::string vars() override {
+        return VARS_TO_STR3(n, k, t);
+    }
+
+    double max_nmse_err() override {
+        // see test_mul_mat_shared_input_inplace: only correct-byte rounding
+        return 5e-4;
+    }
+
+    uint64_t op_flops(ggml_tensor * tensor) override {
+        GGML_UNUSED(tensor);
+        return 4 * 2 * n * k * t; // four MUL_MATs
+    }
+
+    test_mul_mat_shared_input(int64_t n = 1024, int64_t k = 5120, int64_t t = 512)
+        : n(n), k(k), t(t) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        // x: publishable f32 MUL_MAT input; four consumers in cgraph order:
+        //   y1 = mul_mat(w8a, x)  — publishes the q8_1 bytes for Q8_0 layout
+        //   y2 = mul_mat(w8b, x)  — same weight type: must reuse them
+        //   y3 = mul_mat(w4k, x)  — Q4_K needs a different q8_1 layout: must
+        //                           quantize again, never reuse the Q8_0 bytes
+        //   y4 = mul_mat(w6k, x)  — Q6_K: yet another layout
+        ggml_tensor * a   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, t);
+        ggml_set_name(a, "a");
+        ggml_tensor * x   = ggml_rms_norm(ctx, a, 1e-5f);
+        ggml_set_name(x, "x");
+        ggml_tensor * w8a = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, k, n);
+        ggml_set_name(w8a, "w8a");
+        ggml_tensor * w8b = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, k, n);
+        ggml_set_name(w8b, "w8b");
+        ggml_tensor * w4k = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, k, n);
+        ggml_set_name(w4k, "w4k");
+        ggml_tensor * w6k = ggml_new_tensor_2d(ctx, GGML_TYPE_Q6_K, k, n);
+        ggml_set_name(w6k, "w6k");
+        ggml_tensor * y1 = ggml_mul_mat(ctx, w8a, x);
+        ggml_set_name(y1, "y1");
+        ggml_tensor * y2 = ggml_mul_mat(ctx, w8b, x);
+        ggml_set_name(y2, "y2");
+        ggml_tensor * y3 = ggml_mul_mat(ctx, w4k, x);
+        ggml_set_name(y3, "y3");
+        ggml_tensor * y4 = ggml_mul_mat(ctx, w6k, x);
+        ggml_set_name(y4, "y4");
+        ggml_tensor * out = ggml_add(ctx, ggml_add(ctx, ggml_add(ctx, y1, y2), y3), y4);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string op_desc(ggml_tensor * tensor) override {
+        GGML_UNUSED(tensor);
+        return ggml_op_name(GGML_OP_MUL_MAT);
+    }
+};
+
 // GGML_OP_MUL_MAT_ID
 struct test_mul_mat_id : public test_case {
     const ggml_type type_a;
@@ -9200,6 +9349,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 5120, 512, 5120, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_MXFP4, GGML_TYPE_F32, 2880, 32, 2880, {1, 1}, {1, 1}));
+
+    // shared activation quantization hazards (CUDA MMQ): in-place write between
+    // two MUL_MATs on the same input, and the same input consumed with mixed
+    // quantized weight types. Campaign geometry (K=5120, T=512) so the CUDA
+    // backend takes the plain MMQ path (ne11 >= 128, K a multiple of QK8_1_MMQ).
+    test_cases.emplace_back(new test_mul_mat_shared_input_inplace(GGML_TYPE_Q8_0, 1024, 5120, 512));
+    test_cases.emplace_back(new test_mul_mat_shared_input_inplace(GGML_TYPE_Q4_K, 1024, 5120, 512));
+    test_cases.emplace_back(new test_mul_mat_shared_input(1024, 5120, 512));
 
     // m == 1, with n on both sides of MMVF_MAX_BATCH_SIZE (8): mmvf below, operand swap above
     for (int64_t n : {1, 7, 8, 9, 16, 128, 512}) {
