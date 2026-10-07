@@ -251,6 +251,13 @@ llama_model_glm_dsa::graph::graph(const llama_model & model, const llm_graph_par
     // See https://huggingface.co/zai-org/GLM-5.2/blob/main/config.json#L30
     ggml_tensor * prev_top_k = nullptr;
     for (int il = 0; il < n_layer; ++il) {
+        // DFlash/EAGLE3: publish the layer input (pre-norm residual stream)
+        if ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
+            res->t_layer_inp[il] = inpL;
+            cb(res->t_layer_inp[il], "layer_inp", il);
+            ggml_build_forward_expand(gf, res->t_layer_inp[il]);
+        }
+
         ggml_tensor * inpSA = inpL;
 
         // norm

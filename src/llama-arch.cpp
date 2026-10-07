@@ -1106,6 +1106,34 @@ bool llm_arch_supports_rs_rollback(const llm_arch & arch) {
     }
 }
 
+// true when the arch's build graph publishes res->t_layer_inp[il], i.e. the pre-norm
+// residual stream of every layer, which DFlash/EAGLE3 target-side extraction requires.
+bool llm_arch_extracts_layer_inp(const llm_arch & arch) {
+    switch (arch) {
+        case LLM_ARCH_LLAMA:
+        case LLM_ARCH_QWEN3:
+        case LLM_ARCH_QWEN3MOE:
+        case LLM_ARCH_QWEN3NEXT:
+        case LLM_ARCH_QWEN35:
+        case LLM_ARCH_QWEN35MOE:
+        case LLM_ARCH_QWEN4EXP:
+        case LLM_ARCH_DEEPSEEK4:
+        case LLM_ARCH_GLM4_MOE:
+        case LLM_ARCH_GLM_DSA:
+        case LLM_ARCH_DEEPSEEK2:
+        case LLM_ARCH_DEEPSEEK32:
+        case LLM_ARCH_KIMI_LINEAR:
+        case LLM_ARCH_MINIMAX_M2:
+        case LLM_ARCH_GEMMA4:
+        case LLM_ARCH_OPENAI_MOE:
+        case LLM_ARCH_DFLASH: // a DFlash draft can itself be an EAGLE3/DFlash target
+        case LLM_ARCH_EAGLE3:
+            return true;
+        default:
+            return false;
+    }
+}
+
 bool llm_arch_supports_sm_tensor(const llm_arch & arch) {
     switch (arch) {
         case LLM_ARCH_GROK:

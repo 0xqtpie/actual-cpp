@@ -277,6 +277,14 @@ llama_model_kimi_linear::graph::graph(const llama_model & model, const llm_graph
 
     for (int il = 0; il < n_layer; ++il) {
         const auto & layer = model.layers[il];
+
+        // DFlash/EAGLE3: publish the layer input (pre-norm residual stream)
+        if ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
+            res->t_layer_inp[il] = inpL;
+            cb(res->t_layer_inp[il], "layer_inp", il);
+            ggml_build_forward_expand(gf, res->t_layer_inp[il]);
+        }
+
         ggml_tensor * inpSA = inpL;
 
         // Attention Norm

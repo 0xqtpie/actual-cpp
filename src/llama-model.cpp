@@ -2969,6 +2969,10 @@ void llama_model_base::create_tensor_qkv(llama_layer & layer, int bid,
     }
 }
 
+bool llama_model_extracts_layer_inp(const struct llama_model * model) {
+    return llm_arch_extracts_layer_inp(model->arch);
+}
+
 const int32_t * llama_model_target_layer_ids(const struct llama_model * model) {
     const auto & v = model->target_layer_ids;
     return v.empty() ? nullptr : v.data();

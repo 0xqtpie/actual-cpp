@@ -956,6 +956,16 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         const llama_model * model_dft = llama_get_model(ctx_dft);
         const llama_model * model_tgt = llama_get_model(ctx_tgt);
 
+        // refuse by name at load: the target graph must publish the per-layer input
+        // (pre-norm residual stream) that the drafter extracts
+        if (!llama_model_extracts_layer_inp(model_tgt)) {
+            char desc_tgt[256];
+            llama_model_desc(model_tgt, desc_tgt, sizeof(desc_tgt));
+            throw std::runtime_error(std::string(common_speculative_type_to_str(type)) +
+                    " requires per-layer hidden states from the target model, but the target '" +
+                    std::string(desc_tgt) + "' does not provide them");
+        }
+
         target_layer_ids   = llama_model_target_layer_ids  (model_dft);
         target_layer_ids_n = llama_model_target_layer_ids_n(model_dft);
         GGML_ASSERT(target_layer_ids_n > 0 && "DFlash model has no target_layer_ids");

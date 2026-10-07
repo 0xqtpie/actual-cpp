@@ -651,9 +651,14 @@ class DFlashModel(Qwen3Model):
         with open(self.target_model_dir / "config.json", "r", encoding="utf-8") as f:
             target_hparams = json.load(f)
         target_arch = get_model_architecture(target_hparams, ModelType.TEXT)
-        target_cls = get_model_class(target_arch)
+        try:
+            target_cls = get_model_class(target_arch)
+        except NotImplementedError:
+            # target arch not (yet) convertible: fall back to the generic BPE/SentencePiece
+            # readers on the target's tokenizer files (covers e.g. Kimi-K3)
+            target_cls = None
 
-        if target_cls is not type(self):
+        if target_cls is not None and target_cls is not type(self):
             target_cls.set_vocab(self)  # ty: ignore[unresolved-attribute]
         else:
             super().set_vocab()
