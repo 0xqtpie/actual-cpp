@@ -3,6 +3,10 @@
 !snapshots/
 !toks-challenge/
 !toks-challenge/**
+!toks-challenge-v1/
+!toks-challenge-v1/**
+!toks-challenge-families/
+!toks-challenge-families/**
 *.o
 ggml-common.h
 **/*.swp
