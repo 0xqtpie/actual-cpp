@@ -1341,10 +1341,25 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
         auto & types = params.speculative.types;
 
         for (int i = 0; i < (int) types.size(); i++) {
+            // [TAG_RS_STATE_ROLLBACK_SUPPORT]
+            // RS rollback is exact for any drafter that only ever advances the target through
+            // the standard verify window (draft + 1 positions, all within n_rs_seq): the draft
+            // context is rolled back separately and never needs target state beyond the
+            // accepted prefix. draft-dflash/draft-dspark qualify: their accept() is a noop
+            // (speculative.cpp:1308) and the noise-block draft runs entirely on ctx_dft.
+            // Upstream removed this guard wholesale in d14ce3dab (llama : MTP clean-up, #23269).
+            // ngram methods still require checkpointing in addition to partial RS rollback,
+            // so they (and eagle3, untested here) keep the disable.
             if (types[i] == COMMON_SPECULATIVE_TYPE_NONE) {
                 continue;
             }
             if (types[i] == COMMON_SPECULATIVE_TYPE_DRAFT_MTP) {
+                continue;
+            }
+            if (types[i] == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) {
+                continue;
+            }
+            if (types[i] == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK) {
                 continue;
             }
 
