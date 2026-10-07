@@ -1,0 +1,402 @@
+#include "llama-toks.h"
+
+#include "llama-impl.h"
+
+#ifdef LLAMA_USE_TOKS
+
+#include "gguf.h"
+#include "toks.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <unordered_set>
+
+namespace {
+
+// The half of a tokenizer.json a GGUF does not carry, copied verbatim from the family's hf tokenizer.json.
+// Add a family only after the toks challenge (tests/toks-challenge) passes for it against hf tokenizers.
+struct toks_family {
+    const char * pre;             // tokenizer.ggml.pre as llama-vocab resolves it
+    bool         added_in_vocab;  // hf also lists the added tokens in model.vocab
+    const char * model;           // model members other than vocab and merges
+    const char * normalizer;
+    const char * pre_tokenizer;
+    const char * post_processor;
+    const char * decoder;
+};
+
+const toks_family k_families[] = {
+    // Qwen/Qwen3.8-27B@1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0 tokenizer.json, sha256 0997f410c57a1f4e53b09e4be8f4a172d90edd9564368fb0847030937229b9f3
+    {
+        "qwen35", false,
+        R"json("type":"BPE","dropout":null,"unk_token":null,"continuing_subword_prefix":"","end_of_word_suffix":"","fuse_unk":false,"byte_fallback":false,"ignore_merges":false)json",
+        R"json({"type":"NFC"})json",
+        R"json({"type":"Sequence","pretokenizers":[{"type":"Split","pattern":{"Regex":"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"},"behavior":"Isolated","invert":false},{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false}]})json",
+        R"json({"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false})json",
+        R"json({"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false})json",
+    },
+    // google/gemma-4-26B-A4B-it@4d7ae4984b7db7de8f8457170b3f1a419ee76d52 tokenizer.json, sha256 cc8d3a0ce36466ccc1278bf987df5f71db1719b9ca6b4118264f45cb627bfe0f
+    {
+        "gemma4", true,
+        R"json("type":"BPE","dropout":null,"unk_token":"<unk>","continuing_subword_prefix":null,"end_of_word_suffix":null,"fuse_unk":true,"byte_fallback":true,"ignore_merges":false)json",
+        R"json({"type":"Replace","pattern":{"String":" "},"content":"\u2581"})json",
+        R"json({"type":"Split","pattern":{"String":" "},"behavior":"MergedWithPrevious","invert":false})json",
+        R"json({"type":"TemplateProcessing","single":[{"Sequence":{"id":"A","type_id":0}}],"pair":[{"Sequence":{"id":"A","type_id":0}},{"Sequence":{"id":"B","type_id":1}}],"special_tokens":{}})json",
+        R"json({"type":"Sequence","decoders":[{"type":"Replace","pattern":{"String":"\u2581"},"content":" "},{"type":"ByteFallback"},{"type":"Fuse"}]})json",
+    },
+    // openai-community/gpt2@main tokenizer.json, sha256 8414cab924d8b9b33013f0d221c5862f365ee9be39c5c2bfae8a5a9e970478a6
+    {
+        "gpt-2", true,
+        R"json("dropout":null,"unk_token":null,"continuing_subword_prefix":"","end_of_word_suffix":"","fuse_unk":false)json",
+        R"json(null)json",
+        R"json({"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true})json",
+        R"json({"type":"ByteLevel","add_prefix_space":true,"trim_offsets":false})json",
+        R"json({"type":"ByteLevel","add_prefix_space":true,"trim_offsets":true})json",
+    },
+    // tiiuae/falcon-7b@ec89142b67d748a1865ea4451372db8313ada0d8 tokenizer.json, sha256 d6c5cdac1421ea998722aa88ea1cb630b2a9ec63bf8a85331bb3d9d321507186
+    {
+        "falcon", true,
+        R"json("type":"BPE","dropout":null,"unk_token":null,"continuing_subword_prefix":null,"end_of_word_suffix":null,"fuse_unk":false)json",
+        R"json(null)json",
+        R"json({"type":"Sequence","pretokenizers":[{"type":"Punctuation","behavior":"Contiguous"},{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":true},{"type":"Digits","individual_digits":false},{"type":"Split","pattern":{"Regex":"[0-9][0-9][0-9]"},"behavior":"Isolated","invert":false}]})json",
+        R"json(null)json",
+        R"json({"type":"ByteLevel","add_prefix_space":true,"trim_offsets":true,"use_regex":true})json",
+    },
+};
+
+constexpr uint32_t k_added_attrs = LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_USER_DEFINED | LLAMA_TOKEN_ATTR_UNKNOWN;
+
+// One pre-tokenizer name can cover tokenizers that differ elsewhere (Qwen 3.5 has no NFC step, Qwen 3.8 does), so a
+// family serves only vocabs whose fingerprint was checked against hf tokenizers. Any other vocab stays native.
+struct toks_verified {
+    const char * pre;
+    uint64_t     fingerprint;  // llama_toks_fingerprint() of the GGUF's tokenizer metadata
+    const char * source;
+};
+
+const toks_verified k_verified[] = {
+    { "qwen35", 0xc2803fa7246573efull, "Qwen/Qwen3.8-27B@1d4bf0f2 GGUFs" },
+    { "gemma4", 0xc1004f54932b0687ull, "models/ggml-vocab-gemma-4.gguf (google/gemma-4-26B-A4B-it@4d7ae498)" },
+    { "gpt-2",  0x3cc0674518a1d2c3ull, "models/ggml-vocab-gpt-2.gguf (openai-community/gpt2)" },
+    { "falcon", 0x8a82d6207909129eull, "models/ggml-vocab-falcon.gguf (tiiuae/falcon-7b@ec89142b)" },
+};
+
+uint64_t fnv1a(uint64_t h, const void * data, size_t n) {
+    const uint8_t * p = static_cast<const uint8_t *>(data);
+    for (size_t i = 0; i < n; ++i) {
+        h ^= p[i];
+        h *= 0x100000001b3ull;
+    }
+    return h;
+}
+
+uint8_t token_class(uint32_t attr) {
+    if (attr & LLAMA_TOKEN_ATTR_UNKNOWN)      { return 2; }
+    if (attr & LLAMA_TOKEN_ATTR_UNUSED)       { return 5; }
+    if (attr & LLAMA_TOKEN_ATTR_CONTROL)      { return 3; }
+    if (attr & LLAMA_TOKEN_ATTR_USER_DEFINED) { return 4; }
+    if (attr & LLAMA_TOKEN_ATTR_BYTE)         { return 6; }
+    if (attr & LLAMA_TOKEN_ATTR_NORMAL)       { return 1; }
+    return 0;
+}
+
+// pre-tokenizer, every token's text and type, and every merge, in order
+uint64_t llama_toks_fingerprint(
+        const std::string                          & pre,
+        const std::vector<llama_vocab::token_data> & id_to_token,
+        const gguf_context                         * gguf,
+        int64_t                                      merges_id) {
+    const char nul = 0;
+    uint64_t h = 0xcbf29ce484222325ull;
+    h = fnv1a(h, pre.data(), pre.size());
+    h = fnv1a(h, &nul, 1);
+    for (const auto & t : id_to_token) {
+        const uint8_t cls = token_class(t.attr);
+        h = fnv1a(h, t.text.data(), t.text.size());
+        h = fnv1a(h, &nul, 1);
+        h = fnv1a(h, &cls, 1);
+    }
+    const size_t n_merges = gguf_get_arr_n(gguf, merges_id);
+    for (size_t i = 0; i < n_merges; ++i) {
+        const char * m = gguf_get_arr_str(gguf, merges_id, i);
+        h = fnv1a(h, m, strlen(m));
+        h = fnv1a(h, &nul, 1);
+    }
+    return h;
+}
+
+void append_json_string(std::string & out, const std::string & s) {
+    out += '"';
+    for (const unsigned char c : s) {
+        if (c == '"') {
+            out += "\\\"";
+        } else if (c == '\\') {
+            out += "\\\\";
+        } else if (c < 0x20) {
+            char buf[8];
+            snprintf(buf, sizeof(buf), "\\u%04x", c);
+            out += buf;
+        } else {
+            out += (char) c;
+        }
+    }
+    out += '"';
+}
+
+// per-thread scratch, rebound whenever the thread switches to another vocab
+struct toks_scratch {
+    uint64_t             owner = 0;
+    std::vector<uint8_t> buf;
+};
+
+thread_local toks_scratch t_scratch;
+
+std::atomic<uint64_t> g_next_owner{1};
+
+// texts needing more scratch than this (about 0.7 MB of text) get a one-call buffer instead of growing the thread's
+constexpr uint64_t k_scratch_keep_max = 32ull << 20;
+
+} // namespace
+
+struct llama_toks {
+    toks_ctx  * ctx   = nullptr;
+    uint64_t    owner = 0;
+    std::string family;
+    std::string backend;
+
+    ~llama_toks() {
+        toks_unload(ctx);
+    }
+};
+
+void llama_toks_deleter::operator()(llama_toks * t) const {
+    delete t;
+}
+
+llama_toks_ptr llama_toks_init(
+        const std::string                          & tokenizer_pre,
+        const std::vector<llama_vocab::token_data> & id_to_token,
+        const gguf_context                         * gguf,
+        const std::string                          & merges_key,
+        std::string                                & why) {
+    const char * env = getenv("ACI_TOKS");
+    if (env && strcmp(env, "0") == 0) {
+        why = "disabled by ACI_TOKS=0";
+        return nullptr;
+    }
+
+    const toks_family * fam = nullptr;
+    for (const auto & f : k_families) {
+        if (tokenizer_pre == f.pre) {
+            fam = &f;
+        }
+    }
+    if (!fam) {
+        why = "no verified toks family for pre-tokenizer '" + tokenizer_pre + "'";
+        return nullptr;
+    }
+
+    const int64_t merges_id = gguf_find_key(gguf, merges_key.c_str());
+    if (merges_id < 0) {
+        why = "the GGUF has no " + merges_key;
+        return nullptr;
+    }
+    const size_t n_merges = gguf_get_arr_n(gguf, merges_id);
+
+    const uint64_t fingerprint = llama_toks_fingerprint(tokenizer_pre, id_to_token, gguf, merges_id);
+    bool verified = false;
+    for (const auto & v : k_verified) {
+        verified = verified || (tokenizer_pre == v.pre && fingerprint == v.fingerprint);
+    }
+    if (!verified) {
+        char buf[160];
+        snprintf(buf, sizeof(buf), "vocab fingerprint 0x%016llx is not verified for toks family %s",
+                (unsigned long long) fingerprint, fam->pre);
+        why = buf;
+        return nullptr;
+    }
+
+    std::string json;
+    json.reserve(32 * id_to_token.size() + 24 * n_merges + 4096);
+
+    json += R"({"version":"1.0","truncation":null,"padding":null,"added_tokens":[)";
+    bool first = true;
+    for (size_t id = 0; id < id_to_token.size(); ++id) {
+        const auto & t = id_to_token[id];
+        if (!(t.attr & k_added_attrs)) {
+            continue;
+        }
+        json += first ? "{\"id\":" : ",{\"id\":";
+        first = false;
+        json += std::to_string(id);
+        json += ",\"content\":";
+        append_json_string(json, t.text);
+        json += ",\"single_word\":false,\"lstrip\":";
+        json += (t.attr & LLAMA_TOKEN_ATTR_LSTRIP) ? "true" : "false";
+        json += ",\"rstrip\":";
+        json += (t.attr & LLAMA_TOKEN_ATTR_RSTRIP) ? "true" : "false";
+        // llama.cpp's parse_special == false still matches user-defined tokens: they are hf's non-special ones
+        json += ",\"normalized\":false,\"special\":";
+        json += (t.attr & LLAMA_TOKEN_ATTR_USER_DEFINED) ? "false}" : "true}";
+    }
+
+    json += "],\"normalizer\":";
+    json += fam->normalizer;
+    json += ",\"pre_tokenizer\":";
+    json += fam->pre_tokenizer;
+    json += ",\"post_processor\":";
+    json += fam->post_processor;
+    json += ",\"decoder\":";
+    json += fam->decoder;
+    json += ",\"model\":{";
+    json += fam->model;
+    json += ",\"vocab\":{";
+
+    std::unordered_set<std::string> seen;
+    seen.reserve(id_to_token.size());
+    first = true;
+    for (size_t id = 0; id < id_to_token.size(); ++id) {
+        const auto & t = id_to_token[id];
+        const bool added   = t.attr & k_added_attrs;
+        const bool regular = t.attr & (LLAMA_TOKEN_ATTR_NORMAL | LLAMA_TOKEN_ATTR_BYTE);
+        if (!regular && !(added && fam->added_in_vocab)) {
+            continue;
+        }
+        if (!seen.insert(t.text).second) {
+            why = "token id " + std::to_string(id) + " repeats another token's text";
+            return nullptr;
+        }
+        if (!first) {
+            json += ',';
+        }
+        first = false;
+        append_json_string(json, t.text);
+        json += ':';
+        json += std::to_string(id);
+    }
+
+    json += "},\"merges\":[";
+    for (size_t i = 0; i < n_merges; ++i) {
+        const std::string word = gguf_get_arr_str(gguf, merges_id, i);
+        const size_t pos = word.find(' ', 1); // the split llama-vocab uses for bpe_ranks
+        if (pos == std::string::npos) {
+            why = "merge " + std::to_string(i) + " has no separator";
+            return nullptr;
+        }
+        json += i ? ",[" : "[";
+        append_json_string(json, word.substr(0, pos));
+        json += ',';
+        append_json_string(json, word.substr(pos + 1));
+        json += ']';
+    }
+    json += "]}}";
+
+    toks_diag diag = {};
+    toks_load_opts opts = {};
+    opts.size = sizeof(opts);
+    opts.tier = TOKS_TIER_AUTO;
+    opts.diag = &diag;
+
+    toks_ctx * ctx = nullptr;
+    if (toks_load_mem_copy(&ctx, json.data(), json.size(), &opts) != 0) {
+        why = std::string("toks refused the rebuilt tokenizer: ") + diag.what;
+        return nullptr;
+    }
+
+    toks_info info = {};
+    info.size = sizeof(info);
+    toks_get_info(ctx, &info);
+
+    static const char * tiers[] = { "auto", "scalar", "neon", "avx2", "avx512" };
+    const char * tier = info.tier < sizeof(tiers) / sizeof(tiers[0]) ? tiers[info.tier] : "unknown";
+
+    llama_toks_ptr t(new llama_toks);
+    t->ctx     = ctx;
+    t->owner   = g_next_owner.fetch_add(1);
+    t->family  = fam->pre;
+    t->backend = std::string("toks ") + toks_version() + " (" + tier + ", family " + fam->pre + ", " +
+                 std::to_string(info.n_ids) + " ids)";
+    return t;
+}
+
+bool llama_toks_encode(const llama_toks & t, const std::string & text, bool parse_special, std::vector<llama_token> & out) {
+    static_assert(sizeof(llama_token) == sizeof(uint32_t), "toks writes uint32_t ids into llama_token storage");
+
+    const uint32_t flags = TOKS_NO_POSTPROCESS | (parse_special ? TOKS_ADDED_ALL : TOKS_ADDED_NONSPECIAL);
+    const uint64_t need  = toks_scratch_bytes(t.ctx, text.size(), 0);
+
+    std::vector<uint8_t> once;
+    void * scr = nullptr;
+    if (need > k_scratch_keep_max) {
+        once.resize(need);
+        if (toks_scratch_init(t.ctx, once.data(), once.size(), 0) != 0) {
+            return false;
+        }
+        scr = once.data();
+    } else {
+        toks_scratch & s = t_scratch;
+        if (s.owner != t.owner || s.buf.size() < need) {
+            s.owner = 0;
+            s.buf.resize(std::max<size_t>(need, s.buf.size()));
+            if (toks_scratch_init(t.ctx, s.buf.data(), s.buf.size(), 0) != 0) {
+                return false;
+            }
+            s.owner = t.owner;
+        }
+        scr = s.buf.data();
+    }
+
+    const size_t base = out.size();
+    uint64_t cap = text.size() + 64;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        out.resize(base + cap);
+        const int64_t n = toks_encode(t.ctx, text.data(), text.size(), flags,
+                                      reinterpret_cast<uint32_t *>(out.data() + base), cap, scr);
+        if (n < 0) {
+            break;
+        }
+        if ((uint64_t) n <= cap) {
+            out.resize(base + n);
+            return true;
+        }
+        cap = (uint64_t) n;
+    }
+    out.resize(base);
+    return false;
+}
+
+std::string llama_toks_describe(const llama_toks & t) {
+    return t.backend;
+}
+
+#else // LLAMA_USE_TOKS
+
+struct llama_toks {};
+
+void llama_toks_deleter::operator()(llama_toks * t) const {
+    delete t;
+}
+
+llama_toks_ptr llama_toks_init(
+        const std::string                          & /*tokenizer_pre*/,
+        const std::vector<llama_vocab::token_data> & /*id_to_token*/,
+        const gguf_context                         * /*gguf*/,
+        const std::string                          & /*merges_key*/,
+        std::string                                & why) {
+    why = "built without toks";
+    return nullptr;
+}
+
+bool llama_toks_encode(const llama_toks &, const std::string &, bool, std::vector<llama_token> &) {
+    return false;
+}
+
+std::string llama_toks_describe(const llama_toks &) {
+    return "native";
+}
+
+#endif // LLAMA_USE_TOKS

@@ -40,6 +40,7 @@ add_library(llama
             llama-model.cpp
             llama-quant.cpp
             llama-sampler.cpp
+            llama-toks.cpp
             llama-vocab.cpp
             unicode-data.cpp
             unicode.cpp
@@ -58,6 +59,13 @@ target_include_directories(llama PUBLIC ../include)
 target_compile_features   (llama PRIVATE cxx_std_17) # don't bump
 
 target_link_libraries(llama PUBLIC ggml)
+
+# the toks objects go into libllama itself, so consumers of the static or shared library link nothing extra
+if (TARGET toks)
+    target_sources(llama PRIVATE $<TARGET_OBJECTS:toks>)
+    target_include_directories(llama PRIVATE $<TARGET_PROPERTY:toks,INTERFACE_INCLUDE_DIRECTORIES>)
+    target_compile_definitions(llama PRIVATE LLAMA_USE_TOKS)
+endif()
 
 if (BUILD_SHARED_LIBS)
     set_target_properties(llama PROPERTIES POSITION_INDEPENDENT_CODE ON)
