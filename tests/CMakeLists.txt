@@ -180,7 +180,7 @@ if (TARGET toks)
 
     # the families added after the v1 challenge was frozen (tests/toks-challenge-families/README.md)
     set(TOKS_CHALLENGE_NEW   ${CMAKE_CURRENT_SOURCE_DIR}/toks-challenge-families)
-    set(TOKS_CHALLENGE_NEW_ROOT 8fb794230ece14766dcf6f7df655ed7458c63db69506408195d2ce08711c7eca)
+    set(TOKS_CHALLENGE_NEW_ROOT 8a4443d865d8c75fb6c8de6bd3896b2e7753704c50c00a0b1f9c68a9dcfeb783)
 
     function(llama_test_toks_new family vocab vocab_sha256)
         add_test(NAME test-tokenizer-toks-${family} COMMAND ${CMAKE_COMMAND}
