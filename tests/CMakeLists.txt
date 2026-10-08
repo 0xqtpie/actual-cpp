@@ -182,22 +182,52 @@ if (TARGET toks)
     set(TOKS_CHALLENGE_NEW   ${CMAKE_CURRENT_SOURCE_DIR}/toks-challenge-families)
     set(TOKS_CHALLENGE_NEW_ROOT 8a4443d865d8c75fb6c8de6bd3896b2e7753704c50c00a0b1f9c68a9dcfeb783)
 
+    # an extra argument is a mode other than toks (native-fails) or a chunk size: the same expectations with every text
+    # over it encoded in parts
     function(llama_test_toks_new family vocab vocab_sha256)
-        add_test(NAME test-tokenizer-toks-${family} COMMAND ${CMAKE_COMMAND}
+        set(TEST_NAME test-tokenizer-toks-${family})
+        set(EXPECT toks)
+        set(CHUNK "")
+        if (ARGC GREATER 3)
+            if (ARGV3 STREQUAL "native-fails")
+                set(EXPECT native-fails)
+                set(TEST_NAME ${TEST_NAME}-native-fails)
+            else()
+                set(CHUNK ${ARGV3})
+                set(TEST_NAME ${TEST_NAME}-chunked)
+            endif()
+        endif()
+        add_test(NAME ${TEST_NAME} COMMAND ${CMAKE_COMMAND}
             -DDIR=${TOKS_CHALLENGE_NEW} -DROOT=${TOKS_CHALLENGE_NEW_ROOT}
             -DGGUF=${PROJECT_SOURCE_DIR}/models/${vocab} -DGGUF_SHA256=${vocab_sha256}
-            -DFAMILY=${family} -DEXPECT=toks -DBIN=$<TARGET_FILE:test-tokenizer-toks>
+            -DFAMILY=${family} -DEXPECT=${EXPECT} -DBIN=$<TARGET_FILE:test-tokenizer-toks>
             -P ${TOKS_CHALLENGE_NEW}/check.cmake)
-        set_property(TEST test-tokenizer-toks-${family} PROPERTY LABELS main)
+        set_property(TEST ${TEST_NAME} PROPERTY LABELS main)
+        if (CHUNK)
+            set_property(TEST ${TEST_NAME} PROPERTY ENVIRONMENT ACI_TOKS_CHUNK_BYTES=${CHUNK})
+        endif()
     endfunction()
 
-    llama_test_toks_new(llama3        ggml-vocab-llama-bpe.gguf       97272e430d53bc7688f52d5e0ad8ea8f163ede9f1bbd1694feaa504797d5d96e)
-    llama_test_toks_new(deepseek-llm   ggml-vocab-deepseek-llm.gguf   867f77537b54565f0d81d508c04edc41aa1d4ffc1a92745f225b4c1b02755f76)
-    llama_test_toks_new(deepseek-coder ggml-vocab-deepseek-coder.gguf 91cb1379f2e33af1c4866b194622b7a0e12e8f0c9dba7ba2f10d55978730bec1)
-    llama_test_toks_new(starcoder     ggml-vocab-starcoder.gguf       fedb892b4e1bd3c1f2fcdae356440b14fb458f4264d586e5c987ed93df4e174d)
-    llama_test_toks_new(refact        ggml-vocab-refact.gguf          ac3ceda902fed91ccf74312b305d9b86c37e4f8e35fa9cc6ef3ce34fca7d4678)
-    llama_test_toks_new(mpt           ggml-vocab-mpt.gguf             59dc382612866d1fc6c11ea531318d327598f3412d9c8f8600607cdf3030898f)
-    llama_test_toks_new(command-r     ggml-vocab-command-r.gguf       a2f8cfea952ef7c391a6d92a1c309d0bd32e36384d9b9230569a7425732f27d9)
+    foreach (chunk "" 1024)
+        llama_test_toks_new(llama3        ggml-vocab-llama-bpe.gguf       97272e430d53bc7688f52d5e0ad8ea8f163ede9f1bbd1694feaa504797d5d96e ${chunk})
+        llama_test_toks_new(deepseek-llm   ggml-vocab-deepseek-llm.gguf   867f77537b54565f0d81d508c04edc41aa1d4ffc1a92745f225b4c1b02755f76 ${chunk})
+        llama_test_toks_new(deepseek-coder ggml-vocab-deepseek-coder.gguf 91cb1379f2e33af1c4866b194622b7a0e12e8f0c9dba7ba2f10d55978730bec1 ${chunk})
+        llama_test_toks_new(starcoder     ggml-vocab-starcoder.gguf       fedb892b4e1bd3c1f2fcdae356440b14fb458f4264d586e5c987ed93df4e174d ${chunk})
+        llama_test_toks_new(refact        ggml-vocab-refact.gguf          ac3ceda902fed91ccf74312b305d9b86c37e4f8e35fa9cc6ef3ce34fca7d4678 ${chunk})
+        llama_test_toks_new(mpt           ggml-vocab-mpt.gguf             59dc382612866d1fc6c11ea531318d327598f3412d9c8f8600607cdf3030898f ${chunk})
+        llama_test_toks_new(command-r     ggml-vocab-command-r.gguf       a2f8cfea952ef7c391a6d92a1c309d0bd32e36384d9b9230569a7425732f27d9 ${chunk})
+    endforeach()
+    # both normalize to NFC, which the native tokenizer skips: the challenge has to reject native
+    llama_test_toks_new(mpt           ggml-vocab-mpt.gguf             59dc382612866d1fc6c11ea531318d327598f3412d9c8f8600607cdf3030898f native-fails)
+    llama_test_toks_new(command-r     ggml-vocab-command-r.gguf       a2f8cfea952ef7c391a6d92a1c309d0bd32e36384d9b9230569a7425732f27d9 native-fails)
+
+    # every pre-tokenizer in src/llama-toks.cpp's k_verified must be judged by one of the challenge tests above, so a
+    # family cannot be switched on without CI coverage
+    add_test(NAME test-tokenizer-toks-coverage COMMAND ${CMAKE_COMMAND}
+        -DSRC=${PROJECT_SOURCE_DIR}/src/llama-toks.cpp
+        "-DCOVERED=qwen35;gemma4;gpt-2;falcon;llama-bpe;deepseek-llm;deepseek-coder;starcoder;refact;mpt;command-r"
+        -P ${CMAKE_CURRENT_SOURCE_DIR}/toks-coverage.cmake)
+    set_property(TEST test-tokenizer-toks-coverage PROPERTY LABELS main)
 endif()
 
 llama_build(test-aci-chat-required-tools.cpp)
