@@ -344,6 +344,10 @@ llama_build(test-thread-safety.cpp)
 
 llama_build_and_test(test-arg-parser.cpp)
 llama_build_and_test(test-model-resolution.cpp)
+# the rollback-window load check must use the clamped ubatch
+llama_build_and_test(test-effective-ubatch.cpp)
+# malformed d2t is refused at load, not GGML_ABORT at graph build
+llama_build_and_test(test-dflash-d2t-load.cpp)
 # the test serves its repos from an httplib server, and the library links it privately
 target_link_libraries(test-model-resolution PRIVATE cpp-httplib)
 

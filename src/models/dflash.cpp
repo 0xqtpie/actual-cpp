@@ -173,6 +173,29 @@ void llama_model_dflash::load_arch_tensors(llama_model_loader &) {
         }
     }
 
+    // refuse by name at load: d2t is the draft-row -> target-token-id map used to scatter the
+    // reduced-vocab draft logits onto the full vocabulary (ggml_set_rows). The map must be i64
+    // and must cover exactly the draft logits width - the output head this GGUF ships, or the
+    // shared target head (== this GGUF's vocab size, since drafts carry the target tokenizer).
+    // A hand-edited reduced-vocab drafter would otherwise pass load and GGML_ABORT at the
+    // first graph build (set_rows index/shape mismatch).
+    if (d2t_meta) {
+        if (d2t_meta->type != GGML_TYPE_I64) {
+            throw std::runtime_error(format(
+                    "d2t type is %s but must be I64 (draft-to-target token-id map)",
+                    ggml_type_name(d2t_meta->type)));
+        }
+        const auto * output_meta = ml->get_tensor_meta("output.weight");
+        const int64_t n_logits   = output_meta ? output_meta->ne[1] : (int64_t) n_vocab;
+        if (d2t_meta->ne[0] != n_logits) {
+            throw std::runtime_error(format(
+                    "d2t length %lld does not match the draft logits width %lld (%s): "
+                    "the reduced-vocab mapping must cover exactly the draft lm head rows",
+                    (long long) d2t_meta->ne[0], (long long) n_logits,
+                    output_meta ? "output.weight" : "shared target output head"));
+        }
+    }
+
     fc              = create_tensor(tn(LLM_TENSOR_FC,              "weight"), { n_embd_inp, n_embd }, 0);
     fc_s            = create_tensor(tn(LLM_TENSOR_FC,              "scale"),  { 1 }, TENSOR_NOT_REQUIRED);
     output_norm_enc = create_tensor(tn(LLM_TENSOR_ENC_OUTPUT_NORM, "weight"), { n_embd }, 0); // encoder hidden_norm (after fc)
@@ -817,13 +840,11 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
     }
 
     // reduced-draft-vocab exports: scatter the draft logits to the target vocabulary via d2t
+    // (type/shape validated at load in load_arch_tensors)
     if (model.d2t) {
         const int64_t n_draft_vocab = cur->ne[0];
         const int64_t n_outputs     = cur->ne[1];
         const int64_t n_vocab       = (int64_t) model.vocab.n_tokens();
-
-        GGML_ASSERT(model.d2t->type == GGML_TYPE_I64);
-        GGML_ASSERT(model.d2t->ne[0] == n_draft_vocab);
 
         ggml_tensor * logits = ggml_fill(ctx0, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, 1, n_vocab, n_outputs), -INFINITY);
         cur = ggml_set_rows(ctx0, logits,

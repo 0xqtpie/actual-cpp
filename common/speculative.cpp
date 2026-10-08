@@ -1066,7 +1066,8 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         batch        = llama_batch_init(llama_n_batch(ctx_dft), 0,          n_seq);
         batch_inject = llama_batch_init(llama_n_ubatch(ctx_dft), n_embd_enc, n_seq);
 
-        // embd batches on an M-RoPE draft need 4 position rows per token
+        // embd batches on an M-RoPE draft need 4 position rows per token; sized with n_batch
+        // (>= the n_ubatch-sized embd buffer after the ctor clamp) so no realloc is ever needed
         is_mrope = llama_model_rope_type(model_dft) == LLAMA_ROPE_TYPE_MROPE;
         if (is_mrope) {
             free(batch_inject.pos);
@@ -1094,7 +1095,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         // Fall back to the CPU samplers above, exactly like the pre-#26958 behavior.
         // TODO: port upstream #25532 (multi-output backend sampling) and re-enable this.
         backend_chains.assign(n_seq, nullptr);
-        if (this->params.backend_sampling) {
+        // DFlash2 never samples logits (it reads its selector lattice instead), so the
+        // backend-sampling flag was never applicable to it - don't warn for it
+        if (this->params.backend_sampling && !is_dflash2) {
             SPC_WRN("backend sampling is not supported for %s drafts (requires multiple outputs per "
                     "sequence); using CPU samplers\n", common_speculative_type_to_str(type).c_str());
         }

@@ -437,6 +437,17 @@ std::string common_params_get_system_info(const common_params & params) {
     return os.str();
 }
 
+// [TAG_RS_STATE_ROLLBACK_SUPPORT]
+// effective physical ubatch as llama_context will clamp it (llama-context ctor):
+//   n_ubatch_eff = min(n_batch, n_ubatch == 0 ? n_batch : n_ubatch)
+// (the ctor additionally clamps n_batch to n_ctx under causal attention, which can only
+// shrink the ubatch further; that clamp is context-dependent and not mirrored here - the
+// load check compares against the largest value the ubatch can take for these flags.)
+// factored out so the pre-context rollback window check and tests share one definition.
+uint32_t common_effective_n_ubatch(uint32_t n_batch, uint32_t n_ubatch) {
+    return std::min(n_batch, n_ubatch == 0 ? n_batch : n_ubatch);
+}
+
 //
 // String utils
 //
@@ -1222,7 +1233,7 @@ struct common_init_result::impl {
     impl() = default;
     ~impl() = default;
 
-    // note: the order in which model, context, etc. are declared matters because their destructors are called bottom-to-top
+    // note: the order in which model, context, etc. are declared matters because their destructors will be called bottom-to-top
 
     llama_model_ptr   model;
     llama_context_ptr context;
@@ -1467,10 +1478,16 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
         //   instead would be safe (rollback beyond n_rs_seq falls back to checkpoint restore,
         //   server-context.cpp:4521-4524) but silently degrades every rejected draft to a full
         //   checkpoint restore - refuse so the user picks the flags consciously.
-        if (cparams.n_rs_seq > 0 && cparams.n_ubatch <= cparams.n_rs_seq + 1) {
-            COM_ERR("the recurrent rollback window (%u draft tokens) requires an ubatch of at least %u tokens, "
-                    "but --ubatch is %u - increase the ubatch size or reduce the draft length (--spec-draft-n-max)\n",
-                    cparams.n_rs_seq, cparams.n_rs_seq + 2, cparams.n_ubatch);
+        // compare against the *effective* ubatch, mirroring the llama_context ctor clamp
+        //   (src/llama-context.cpp: n_ubatch = min(n_batch, n_ubatch == 0 ? n_batch : n_ubatch)):
+        //   `--batch 64 --ubatch 512 --spec-draft-n-max 127` passes a raw-ubatch check (512 > 128)
+        //   but every hybrid-target decode would then fail in split_equal on the real ubatch (64).
+        const uint32_t n_ubatch_eff = common_effective_n_ubatch((uint32_t) params.n_batch, (uint32_t) params.n_ubatch);
+        if (cparams.n_rs_seq > 0 && n_ubatch_eff <= cparams.n_rs_seq + 1) {
+            COM_ERR("the recurrent rollback window (%u draft tokens) requires an effective ubatch of at least %u tokens, "
+                    "but --batch %u and --ubatch %u give an effective ubatch of %u - "
+                    "increase the ubatch size or reduce the draft length (--spec-draft-n-max)\n",
+                    cparams.n_rs_seq, cparams.n_rs_seq + 2, (uint32_t) params.n_batch, (uint32_t) params.n_ubatch, n_ubatch_eff);
             return;
         }
     }
