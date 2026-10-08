@@ -1,0 +1,216 @@
+// Judges llama_tokenize against a frozen toks challenge (tests/toks-challenge/README.md).
+//
+// usage: test-tokenizer-toks <challenge dir> <family> <vocab gguf> <toks|native-fails>
+//
+//   toks          the vocab must load with the toks backend and match every expected id in every mode; a planted
+//                 corruption of one expected id must be caught
+//   native-fails  ACI_TOKS=0: the native tokenizer must load and must miss at least one text, proving the challenge
+//                 can tell the two apart
+//
+// The ctest wrapper (check.cmake) verifies the challenge's pinned root and checksums before this runs.
+
+#include "llama.h"
+
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <iterator>
+#include <string>
+#include <vector>
+
+static std::string g_backend;
+
+static void log_capture(enum ggml_log_level level, const char * text, void * /*user_data*/) {
+    const char * key = "tokenizer backend = ";
+    const char * p = strstr(text, key);
+    if (p && g_backend.empty()) {
+        g_backend = p + strlen(key);
+        while (!g_backend.empty() && (g_backend.back() == '\n' || g_backend.back() == '\r')) {
+            g_backend.pop_back();
+        }
+    }
+    if (level == GGML_LOG_LEVEL_ERROR) {
+        fputs(text, stderr);
+    }
+}
+
+static bool read_file(const std::string & path, std::vector<uint8_t> & out) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) {
+        fprintf(stderr, "cannot open %s\n", path.c_str());
+        return false;
+    }
+    out.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+    return true;
+}
+
+static uint32_t read_u32(const std::vector<uint8_t> & b, size_t & off) {
+    uint32_t v = 0;
+    memcpy(&v, b.data() + off, 4);
+    off += 4;
+    return v;
+}
+
+static bool read_texts(const std::string & path, std::vector<std::string> & texts) {
+    std::vector<uint8_t> b;
+    if (!read_file(path, b) || b.size() < 4) {
+        return false;
+    }
+    size_t off = 0;
+    const uint32_t n = read_u32(b, off);
+    for (uint32_t i = 0; i < n; ++i) {
+        const uint32_t len = read_u32(b, off);
+        texts.emplace_back(reinterpret_cast<const char *>(b.data() + off), len);
+        off += len;
+    }
+    return off == b.size();
+}
+
+static bool read_ids(const std::string & path, size_t n, std::vector<std::vector<llama_token>> & rows) {
+    std::vector<uint8_t> b;
+    if (!read_file(path, b)) {
+        return false;
+    }
+    size_t off = 0;
+    rows.resize(n);
+    for (size_t i = 0; i < n; ++i) {
+        const uint32_t k = read_u32(b, off);
+        rows[i].resize(k);
+        memcpy(rows[i].data(), b.data() + off, 4ull * k);
+        off += 4ull * k;
+    }
+    return off == b.size();
+}
+
+static std::vector<llama_token> tokenize(const llama_vocab * vocab, const std::string & text, bool add_special, bool parse_special) {
+    std::vector<llama_token> out(text.size() + 16);
+    int32_t n = llama_tokenize(vocab, text.data(), (int32_t) text.size(), out.data(), (int32_t) out.size(), add_special, parse_special);
+    if (n < 0) {
+        out.resize(-n);
+        n = llama_tokenize(vocab, text.data(), (int32_t) text.size(), out.data(), (int32_t) out.size(), add_special, parse_special);
+    }
+    out.resize(n < 0 ? 0 : n);
+    return out;
+}
+
+// texts whose ids differ from the expectation
+static size_t count_misses(const std::vector<std::vector<llama_token>> & got, const std::vector<std::vector<llama_token>> & want, size_t & first) {
+    size_t misses = 0;
+    first = SIZE_MAX;
+    for (size_t i = 0; i < got.size(); ++i) {
+        if (got[i] != want[i]) {
+            if (first == SIZE_MAX) {
+                first = i;
+            }
+            misses++;
+        }
+    }
+    return misses;
+}
+
+int main(int argc, char ** argv) {
+    if (argc != 5) {
+        fprintf(stderr, "usage: %s <challenge dir> <family> <vocab gguf> <toks|native-fails>\n", argv[0]);
+        return 2;
+    }
+    const std::string dir = argv[1];
+    const std::string fam = argv[2];
+    const std::string gguf = argv[3];
+    const std::string expect = argv[4];
+    if (expect != "toks" && expect != "native-fails") {
+        fprintf(stderr, "unknown expectation '%s'\n", expect.c_str());
+        return 2;
+    }
+    if (expect == "native-fails") {
+#ifdef _WIN32
+        _putenv_s("ACI_TOKS", "0");
+#else
+        setenv("ACI_TOKS", "0", 1);
+#endif
+    }
+
+    llama_log_set(log_capture, nullptr);
+    llama_backend_init();
+
+    auto mparams = llama_model_default_params();
+    mparams.vocab_only = true;
+    llama_model * model = llama_model_load_from_file(gguf.c_str(), mparams);
+    if (!model) {
+        fprintf(stderr, "failed to load %s\n", gguf.c_str());
+        return 1;
+    }
+    const llama_vocab * vocab = llama_model_get_vocab(model);
+
+    std::vector<std::string> texts;
+    if (!read_texts(dir + "/corpus.bin", texts)) {
+        fprintf(stderr, "bad corpus\n");
+        return 1;
+    }
+
+    struct mode {
+        const char * name;
+        bool add_special;
+        bool parse_special;
+    };
+    const mode modes[] = {
+        { "plain",         false, true  },
+        { "nonspecial",    false, false },
+        { "llama_default", true,  true  },
+    };
+
+    printf("%s: backend = %s, %zu texts\n", fam.c_str(), g_backend.c_str(), texts.size());
+
+    size_t total_misses = 0;
+    bool caught_plant = false;
+    for (const auto & m : modes) {
+        std::vector<std::vector<llama_token>> want;
+        if (!read_ids(dir + "/expected/" + fam + "_" + m.name + ".bin", texts.size(), want)) {
+            fprintf(stderr, "bad expected ids for %s %s\n", fam.c_str(), m.name);
+            return 1;
+        }
+        std::vector<std::vector<llama_token>> got(texts.size());
+        for (size_t i = 0; i < texts.size(); ++i) {
+            got[i] = tokenize(vocab, texts[i], m.add_special, m.parse_special);
+        }
+        size_t first = 0;
+        const size_t misses = count_misses(got, want, first);
+        total_misses += misses;
+        printf("  %-13s (add_special=%d, parse_special=%d): %zu/%zu exact", m.name, m.add_special, m.parse_special,
+                texts.size() - misses, texts.size());
+        if (misses) {
+            printf(", first miss at text %zu", first);
+        }
+        printf("\n");
+
+        // planted bug: one corrupted expected id must turn a match into a miss
+        if (!caught_plant) {
+            for (size_t i = 0; i < want.size(); ++i) {
+                if (!want[i].empty() && got[i] == want[i]) {
+                    want[i][want[i].size() / 2] ^= 1;
+                    size_t f2 = 0;
+                    caught_plant = count_misses(got, want, f2) == misses + 1;
+                    break;
+                }
+            }
+        }
+    }
+
+    llama_model_free(model);
+    llama_backend_free();
+
+    if (expect == "toks") {
+        const bool on_toks = g_backend.rfind("toks ", 0) == 0;
+        printf("%s: %s, %s, planted corruption %s\n", fam.c_str(),
+                on_toks ? "toks backend" : "NOT on the toks backend",
+                total_misses == 0 ? "every id exact" : "MISSES",
+                caught_plant ? "caught" : "NOT CAUGHT");
+        return on_toks && total_misses == 0 && caught_plant ? 0 : 1;
+    }
+
+    const bool on_native = g_backend.rfind("native", 0) == 0;
+    printf("%s: native backend %s, %zu misses (the challenge must reject it)\n", fam.c_str(),
+            on_native ? "loaded" : "NOT loaded", total_misses);
+    return on_native && total_misses > 0 ? 0 : 1;
+}
