@@ -1110,9 +1110,24 @@ bool llm_arch_supports_rs_rollback(const llm_arch & arch) {
 
 // true when the arch's build graph publishes res->t_layer_inp[il], i.e. the pre-norm
 // residual stream of every layer, which DFlash/EAGLE3 target-side extraction requires.
+// This list must exactly mirror the graphs that assign res->t_layer_inp in src/models/
+// (test-llama-archs.cpp pins the two together):
+//   llama.cpp (llama, llama-embed)          qwen3.cpp (qwen3)
+//   qwen3moe.cpp (qwen3moe)                 qwen3next.cpp (qwen3next)
+//   qwen35.cpp (qwen35)                     qwen35moe.cpp (qwen35moe)
+//   qwen4exp.cpp (qwen4exp, hc-stream mean) deepseek2.cpp (deepseek2, deepseek2ocr, mistral4)
+//   deepseek32.cpp (deepseek32)             deepseek4.cpp (deepseek4, hc-stream mean)
+//   glm4-moe.cpp (glm4-moe)                 glm-dsa.cpp (glm-dsa)
+//   kimi-linear.cpp (kimi-linear)           hunyuan-vl.cpp (hunyuan-vl, hunyuan-dense)
+//   mimo2.cpp (mimo2)                       minimax-m2.cpp (minimax-m2)
+//   gemma4.cpp (gemma4)                     openai-moe.cpp (gpt-oss)
+//   muse-glimmer.cpp (muse-glimmer)
+// dflash/eagle3 drafts have no t_layer_inp taps of their own (their graphs never assign
+// res->t_layer_inp), so they cannot serve as extraction targets.
 bool llm_arch_extracts_layer_inp(const llm_arch & arch) {
     switch (arch) {
         case LLM_ARCH_LLAMA:
+        case LLM_ARCH_LLAMA_EMBED:
         case LLM_ARCH_QWEN3:
         case LLM_ARCH_QWEN3MOE:
         case LLM_ARCH_QWEN3NEXT:
@@ -1123,13 +1138,31 @@ bool llm_arch_extracts_layer_inp(const llm_arch & arch) {
         case LLM_ARCH_GLM4_MOE:
         case LLM_ARCH_GLM_DSA:
         case LLM_ARCH_DEEPSEEK2:
+        case LLM_ARCH_DEEPSEEK2OCR:
         case LLM_ARCH_DEEPSEEK32:
+        case LLM_ARCH_MISTRAL4:
         case LLM_ARCH_KIMI_LINEAR:
+        case LLM_ARCH_HUNYUAN_VL:
+        case LLM_ARCH_HUNYUAN_DENSE:
+        case LLM_ARCH_MIMO2:
         case LLM_ARCH_MINIMAX_M2:
         case LLM_ARCH_GEMMA4:
         case LLM_ARCH_OPENAI_MOE:
-        case LLM_ARCH_DFLASH: // a DFlash draft can itself be an EAGLE3/DFlash target
-        case LLM_ARCH_EAGLE3:
+        case LLM_ARCH_MUSE_GLIMMER:
+            return true;
+        default:
+            return false;
+    }
+}
+
+// true when the arch's build graph publishes the post-loop entry res->t_layer_inp[n_layer]
+// (the final residual stream entering the output norm), which a drafter may request via
+// target_layer_id == n_layer. Only deepseek4 (deepseek4.cpp:1374) and mimo2 (mimo2.cpp:239)
+// publish it; every other extracting graph stops at il < n_layer.
+bool llm_arch_extracts_layer_inp_final(const llm_arch & arch) {
+    switch (arch) {
+        case LLM_ARCH_DEEPSEEK4:
+        case LLM_ARCH_MIMO2:
             return true;
         default:
             return false;

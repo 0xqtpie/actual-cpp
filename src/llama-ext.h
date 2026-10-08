@@ -136,3 +136,7 @@ LLAMA_API uint32_t        llama_model_target_layer_ids_n(const struct llama_mode
 // true when the model's graph publishes res->t_layer_inp[il] (the pre-norm residual
 // stream of every layer), which DFlash/EAGLE3 target-side extraction requires
 LLAMA_API bool llama_model_extracts_layer_inp(const struct llama_model * model);
+
+// true when the model's graph also publishes res->t_layer_inp[n_layer] (the final
+// residual entering the output norm), which a drafter requests via layer id == n_layer
+LLAMA_API bool llama_model_extracts_layer_inp_final(const struct llama_model * model);
