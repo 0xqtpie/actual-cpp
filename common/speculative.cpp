@@ -1004,6 +1004,20 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                             "' (n_layer " + std::to_string(n_layer_tgt) + "); this draft was " +
                             "trained for a different target model");
                 }
+                // id == n_layer taps the final residual stream entering the output norm.
+                // Only deepseek4 and mimo2 graphs publish that entry (deepseek4.cpp:1374,
+                // mimo2.cpp:239); for every other arch requesting it would pass the range
+                // check above and then GGML_ABORT at the first decode
+                // (llm_graph_result::set_outputs: t_layer_inp[n_layer] != nullptr).
+                // Refuse by name at load instead.
+                if (target_layer_ids[k] == n_layer_tgt &&
+                        !llama_model_extracts_layer_inp_final(model_tgt)) {
+                    throw std::runtime_error(std::string(common_speculative_type_to_str(type)) +
+                            " draft layer id " + std::to_string(target_layer_ids[k]) +
+                            " (the final residual) is not provided by target '" +
+                            std::string(desc_tgt) + "'; this draft was trained for a " +
+                            "different target model");
+                }
             }
         }
 
@@ -1068,20 +1082,21 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             s.reset(common_sampler_init(model_dft, sparams));
         }
 
-        // offload draft sampling to the backend
+        // Backend sampling is not available for the block drafters: dflash/dspark decode
+        // the whole noise block (n_max+1 >= 2 positions) as outputs of one sequence and
+        // sample every mask position, but the backend sampling graph supports at most one
+        // output row per sequence (llm_graph_context::build_sampling, llama-graph.cpp:3651
+        // -- seq_to_logit_row[seq_id] is overwritten per output row) and llama_context::decode
+        // rejects >1 output per seq while a backend sampler is attached (llama-context.cpp:1752).
+        // DFlash2 reads its selector lattice from h_nextn and never samples logits, so it is
+        // unaffected. Attaching the chains would make every draft() call fail decode with -1
+        // (zero draft tokens, every round) whenever --spec-draft-backend-sampling is on.
+        // Fall back to the CPU samplers above, exactly like the pre-#26958 behavior.
+        // TODO: port upstream #25532 (multi-output backend sampling) and re-enable this.
         backend_chains.assign(n_seq, nullptr);
-        if (this->params.backend_sampling && !is_dflash2) {
-            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
-                llama_sampler * chain = llama_sampler_chain_init(llama_sampler_chain_default_params());
-                llama_sampler_chain_add(chain, llama_sampler_init_top_k(10));
-
-                if (!llama_set_sampler(ctx_dft, seq_id, chain)) {
-                    SPC_WRN("backend offload failed for seq_id=%d; using CPU sampler\n", (int) seq_id);
-                    llama_sampler_free(chain);
-                    chain = nullptr;
-                }
-                backend_chains[seq_id] = chain;
-            }
+        if (this->params.backend_sampling) {
+            SPC_WRN("backend sampling is not supported for %s drafts (requires multiple outputs per "
+                    "sequence); using CPU samplers\n", common_speculative_type_to_str(type).c_str());
         }
 
         // turn on extraction of the target layers' input embeddings
@@ -2420,7 +2435,8 @@ common_params common_base_params_to_speculative(const common_params & params) {
     result.cache_type_v  = params_spec.cache_type_v;
     result.n_outputs_max = params.n_parallel;
 
-    // dflash/dspark decode the whole noise block in a single pass and sample every block position on the backend
+    // dflash/dspark decode the whole noise block in a single pass and mark every block
+    // position as an output, so the output buffers must hold n_parallel * (n_max + 1) rows.
     // TODO: refactor such properties to be announced by the speculative types
     //       something like `struct common_speculative_type_props common_speculative_type_get_props(...);`
     const bool has_block_draft = std::any_of(
@@ -2432,9 +2448,9 @@ common_params common_base_params_to_speculative(const common_params & params) {
         // per-seq output positions: DFlash decodes anchor + n_max masks (n_max + 1); DSpark n_max -> +1 covers both
         const int32_t per_seq = std::max(1, params_spec.n_max + 1);
         result.n_outputs_max = params.n_parallel * per_seq;
-        if (params_spec.backend_sampling) {
-            result.n_outputs_max_per_seq = per_seq;
-        }
+        // NOTE: the block drafters run with CPU samplers (multi-output backend sampling from
+        // upstream #25532 / n_outputs_max_per_seq is not ported), so per-seq limits are not
+        // consumed by llama_context::decode here. See common_speculative_impl_draft_dflash.
     }
 
     return result;
