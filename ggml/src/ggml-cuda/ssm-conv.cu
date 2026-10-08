@@ -262,13 +262,28 @@ static __global__ void ssm_conv_state_f32(const ggml_cuda_ssm_conv_state_fusion 
 
     for (int s = 0; s < f.n_snap; s++) {
         float * out = f.snap_dst[s] + c * (int64_t) (d_conv - 1);
+        const int start = f.snap_start[s];
+        // Select through registers: storing window[t + j] under t == start lets the compiler fold the
+        // match into window[start + j], a runtime index that moves the whole window to local memory.
+        bool  hit = false;
+        float v[d_conv - 1];
+#pragma unroll
+        for (size_t j = 0; j < d_conv - 1; j++) {
+            v[j] = 0.0f;
+        }
 #pragma unroll
         for (int t = 0; t < GGML_CUDA_SSM_CONV_STATE_MAX_T + 1; t++) {
-            if (t == f.snap_start[s]) {
+            const bool m = t == start;
+            hit = hit || m;
 #pragma unroll
-                for (size_t j = 0; j < d_conv - 1; j++) {
-                    out[j] = window[t + j];
-                }
+            for (size_t j = 0; j < d_conv - 1; j++) {
+                v[j] = m ? window[t + j] : v[j];
+            }
+        }
+        if (hit) {
+#pragma unroll
+            for (size_t j = 0; j < d_conv - 1; j++) {
+                out[j] = v[j];
             }
         }
     }
