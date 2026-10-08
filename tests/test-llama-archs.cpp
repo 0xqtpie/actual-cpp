@@ -71,7 +71,7 @@ static void set_tensor_data(struct ggml_tensor * tensor, void * userdata) {
 }
 
 static void usage(char ** argv) {
-    printf("Usage: %s [-a/--arch arch] [-s/--seed seed] [-v/--verbose]\n", argv[0]);
+    printf("Usage: %s [-a/--arch arch] [-s/--seed seed] [-v/--verbose] [--extract-test] [--backend-sampling-test]\n", argv[0]);
 }
 
 static std::vector<llama_token> get_tokens(const uint32_t n_tokens, const uint32_t n_vocab, const size_t seed){
@@ -574,6 +574,192 @@ static int save_models(const llm_arch target_arch, const size_t seed, const ggml
     return 0;
 }
 
+// [T1] arch/extraction consistency: every arch in llm_arch_extracts_layer_inp must build a
+// graph that produces all requested layer-input taps (0..n_layer-1, and n_layer exactly for
+// the archs in llm_arch_extracts_layer_inp_final), and an arch outside the extracts list
+// must be refused (llama_model_extracts_layer_inp == false). Pins M1 (allow-list out of
+// sync with the graphs) and M2 (id == n_layer admitted but unpublished).
+static int test_layer_inp_extraction(const llm_arch target_arch, const size_t seed, const ggml_log_level log_level) {
+    struct user_data_t {
+        struct {
+            ggml_log_callback callback;
+            void * user_data;
+        } original_logger;
+        ggml_log_level min_level;
+    };
+    user_data_t ud;
+    llama_log_get(&ud.original_logger.callback, &ud.original_logger.user_data);
+    ud.min_level = log_level;
+
+    llama_log_set([](ggml_log_level level, const char * text, void * user_data) {
+        const user_data_t * ud = (const user_data_t *) user_data;
+        const ggml_log_level level_eff = level >= ud->min_level ? level : GGML_LOG_LEVEL_DEBUG;
+        ud->original_logger.callback(level_eff, text, ud->original_logger.user_data);
+    }, &ud);
+
+    bool all_ok = true;
+
+    for (const llm_arch & arch : llm_arch_all()) {
+        if (arch == LLM_ARCH_UNKNOWN) {
+            continue;
+        }
+        if (target_arch != LLM_ARCH_UNKNOWN && arch != target_arch) {
+            continue;
+        }
+
+        const bool extracts = llm_arch_extracts_layer_inp(arch);
+
+        if (!extracts) {
+            // an arch outside the list must be reported as non-extracting
+            // (the drafter refuses it by name at load); spot-check a few
+            if (arch == LLM_ARCH_QWEN2 || arch == LLM_ARCH_GRANITE || arch == LLM_ARCH_FALCON) {
+                printf("%-24s| not in extracts list (expected)\n", llm_arch_name(arch));
+            }
+            continue;
+        }
+
+        // dflash/eagle3 are excluded from model fixtures entirely (no usable decode graphs)
+        if (arch == LLM_ARCH_DFLASH || arch == LLM_ARCH_EAGLE3) {
+            continue;
+        }
+
+        const bool moe = moe_mandatory(arch) && moe_implemented(arch);
+        if (!arch_supported(arch)) {
+            printf("%-24s| fixture unsupported, SKIPPED (extracts = %d)\n", llm_arch_name(arch), extracts);
+            continue;
+        }
+        if (moe_mandatory(arch) && !moe_implemented(arch)) {
+            printf("%-24s| MoE fixture unsupported, SKIPPED\n", llm_arch_name(arch));
+            continue;
+        }
+
+        printf("%-24s| extracting taps...\n", llm_arch_name(arch));
+        fflush(stdout);
+
+        gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, moe);
+        auto model_and_ctx = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, {});
+        auto * lctx = model_and_ctx.second.get();
+
+        const uint32_t n_layer = llama_model_n_layer(model_and_ctx.first.get());
+
+        // request every tap: 0..n_layer-1 always, n_layer only where the arch claims it
+        const bool final_ok = llm_arch_extracts_layer_inp_final(arch);
+        for (uint32_t lid = 0; lid <= n_layer; ++lid) {
+            const bool requested = lid < n_layer || final_ok;
+            if (!requested) {
+                continue;
+            }
+            llama_set_embeddings_layer_inp(lctx, lid, true);
+        }
+
+        const std::vector<llama_token> tokens = get_tokens(8, 128, seed);
+        llama_batch batch = llama_batch_init(tokens.size(), 0, 1);
+        for (uint32_t pos = 0; pos < tokens.size(); pos++) {
+            common_batch_add(batch, tokens[pos], pos, {0}, false);
+        }
+        batch.n_tokens = tokens.size();
+
+        if (llama_decode(lctx, batch) != 0) {
+            printf("%-24s| \033[1;31mFAIL\033[0m decode failed (taps 0..%u%s)\n",
+                    llm_arch_name(arch), n_layer - 1, final_ok ? "+final" : "");
+            all_ok = false;
+            llama_batch_free(batch);
+            continue;
+        }
+
+        for (uint32_t lid = 0; lid <= n_layer; ++lid) {
+            const bool requested = lid < n_layer || final_ok;
+            if (!requested) {
+                continue;
+            }
+            const float * embd = llama_get_embeddings_layer_inp(lctx, lid);
+            if (embd == nullptr) {
+                printf("%-24s| \033[1;31mFAIL\033[0m layer %u input not extracted\n", llm_arch_name(arch), lid);
+                all_ok = false;
+                continue;
+            }
+            // a random-weight model still produces finite activations; all-NaN means
+            // the tap is wired to an uninitialized tensor
+            bool finite = false;
+            const size_t n_floats = (size_t) llama_model_n_embd(model_and_ctx.first.get()) * tokens.size();
+            for (size_t i = 0; i < n_floats; i++) {
+                if (std::isfinite(embd[i])) {
+                    finite = true;
+                    break;
+                }
+            }
+            if (!finite) {
+                printf("%-24s| \033[1;31mFAIL\033[0m layer %u input is all non-finite\n", llm_arch_name(arch), lid);
+                all_ok = false;
+            }
+        }
+        printf("%-24s| \033[1;32mOK\033[0m (taps 0..%u%s)\n", llm_arch_name(arch), n_layer - 1, final_ok ? "+final" : "");
+
+        llama_batch_free(batch);
+    }
+
+    llama_log_set(ud.original_logger.callback, ud.original_logger.user_data);
+    return all_ok ? 0 : 1;
+}
+
+// [T2/B1 regression] backend sampling + multiple outputs per sequence: llama_decode must
+// fail cleanly (return -1, no abort) when a backend sampler chain is attached and a batch
+// marks more than one position of a sequence as output. This pins the guard that the block
+// drafters (dflash/dspark) relied on before the chains were gated off - with the chains
+// attached, every draft() round would hit exactly this path and produce zero draft tokens.
+static int test_backend_sampling_multi_output(const size_t seed, const ggml_log_level log_level) {
+    struct user_data_t {
+        struct {
+            ggml_log_callback callback;
+            void * user_data;
+        } original_logger;
+        ggml_log_level min_level;
+    };
+    user_data_t ud;
+    llama_log_get(&ud.original_logger.callback, &ud.original_logger.user_data);
+    ud.min_level = log_level;
+
+    llama_log_set([](ggml_log_level level, const char * text, void * user_data) {
+        const user_data_t * ud = (const user_data_t *) user_data;
+        const ggml_log_level level_eff = level >= ud->min_level ? level : GGML_LOG_LEVEL_DEBUG;
+        ud->original_logger.callback(level_eff, text, ud->original_logger.user_data);
+    }, &ud);
+
+    gguf_context_ptr gguf_ctx = get_gguf_ctx(LLM_ARCH_LLAMA, false);
+    auto model_and_ctx = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, {});
+    auto * lctx = model_and_ctx.second.get();
+
+    llama_sampler * chain = llama_sampler_chain_init(llama_sampler_chain_default_params());
+    llama_sampler_chain_add(chain, llama_sampler_init_top_k(10));
+
+    if (!llama_set_sampler(lctx, /*seq_id=*/0, chain)) {
+        printf("backend sampling test:      | \033[1;33mSKIP\033[0m (backend sampler not attachable on this device)\n");
+        llama_sampler_free(chain);
+        llama_log_set(ud.original_logger.callback, ud.original_logger.user_data);
+        return 0;
+    }
+
+    const std::vector<llama_token> tokens = get_tokens(8, 128, seed);
+    llama_batch batch = llama_batch_init(tokens.size(), 0, 1);
+    // DFlash-style noise block: multiple output positions in one sequence
+    for (uint32_t pos = 0; pos < tokens.size(); pos++) {
+        common_batch_add(batch, tokens[pos], pos, {0}, /*logits=*/ true);
+    }
+    batch.n_tokens = tokens.size();
+
+    const int rc = llama_decode(lctx, batch);
+
+    printf("backend sampling test:      | %s (decode returned %d, expected -1: at most one output per seq with a backend sampler)\n",
+            rc == -1 ? "\033[1;32mOK\033[0m" : "\033[1;31mFAIL\033[0m", rc);
+
+    llama_batch_free(batch);
+    llama_set_sampler(lctx, 0, nullptr);
+    llama_sampler_free(chain);
+
+    llama_log_set(ud.original_logger.callback, ud.original_logger.user_data);
+    return rc == -1 ? 0 : 1;
+}
+
 static int test_backends(const llm_arch target_arch, const size_t seed, const ggml_log_level log_level) {
     struct user_data_t {
         struct {
@@ -813,6 +999,8 @@ int main(int argc, char ** argv) {
     size_t seed = rd();
     ggml_log_level log_level = GGML_LOG_LEVEL_ERROR;
     std::string out;
+    bool extract_test = false;
+    bool backend_sampling_test = false;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-a") == 0 || strcmp(argv[i], "--arch") == 0) {
@@ -840,6 +1028,14 @@ int main(int argc, char ** argv) {
             log_level = GGML_LOG_LEVEL_INFO;
             continue;
         }
+        if (strcmp(argv[i], "--extract-test") == 0) {
+            extract_test = true;
+            continue;
+        }
+        if (strcmp(argv[i], "--backend-sampling-test") == 0) {
+            backend_sampling_test = true;
+            continue;
+        }
         if (strcmp(argv[i], "-o") == 0 || strcmp(argv[i], "--out") == 0) {
             if (i + 1 < argc) {
                 out = argv[++i];
@@ -854,6 +1050,12 @@ int main(int argc, char ** argv) {
     try {
         if (!out.empty()) {
             return save_models(arch, seed, log_level, out);
+        }
+        if (extract_test) {
+            return test_layer_inp_extraction(arch, seed, log_level);
+        }
+        if (backend_sampling_test) {
+            return test_backend_sampling_multi_output(seed, log_level);
         }
         return test_backends(arch, seed, log_level);
     } catch (const std::exception & err) {
