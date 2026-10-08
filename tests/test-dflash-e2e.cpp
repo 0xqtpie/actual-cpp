@@ -49,14 +49,13 @@
 #include "ggml-backend.h"
 #include "gguf.h"
 
-#include <unistd.h>
-
 #include <algorithm>
 #include <clocale>
 #include <cinttypes>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -245,7 +244,7 @@ struct temp_file {
 
     temp_file() {
         path = (std::filesystem::temp_directory_path() /
-                ("test-dflash-e2e-" + std::to_string(getpid()) + ".gguf")).string();
+                ("test-dflash-e2e-" + std::to_string(std::random_device{}()) + ".gguf")).string();
     }
     ~temp_file() {
         std::error_code ec;
