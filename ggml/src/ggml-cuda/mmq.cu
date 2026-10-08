@@ -170,7 +170,13 @@ static void ggml_cuda_mul_mat_q_impl(
         // the pool.
         auto & sq = ctx.mmq_shared_quant;
         bool shared_quant_hit = false;
-        const bool shared_quant_candidate =
+        // only verified on NVIDIA: no CI lane exercises HIP or MUSA kernels on a device
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+        constexpr bool shared_quant_enabled = false;
+#else
+        constexpr bool shared_quant_enabled = true;
+#endif
+        const bool shared_quant_candidate = shared_quant_enabled &&
             ne11 >= 128 && !shared_quant && !glu_up && !use_native_fp4 &&
             src1->type == GGML_TYPE_F32 && ctx.curr_stream_no == 0 &&
             ne12 == 1 && ne13 == 1 && ne11 >= 128 && ne10 % 4 == 0 && ne10_padded % QK8_1_MMQ == 0 &&
