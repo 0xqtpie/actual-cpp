@@ -280,6 +280,11 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     set_tests_properties(test-recurrent-state-rollback-nemotron-h PROPERTIES
         FIXTURES_REQUIRED generate-models
     )
+
+    # byte-exact partial-accept recurrent-state rollback for every arch on the
+    # RS rollback allow-list (llm_arch_supports_rs_rollback); builds its own
+    # synthetic fixtures in-process via the test-llama-archs machinery
+    llama_build_and_test(test-rs-rollback-exact.cpp)
 endif()
 
 llama_build_and_test(test-chat-peg-parser.cpp peg-parser/simple-tokenize.cpp)
