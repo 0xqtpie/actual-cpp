@@ -1067,7 +1067,7 @@ static void ggml_cuda_op_gated_delta_net_impl(
     int64_t n_full = 0;
     // U1 note: the chunked prefill kernel reads s_d directly (no row indirection), so it is
     // disabled when the decode lineage's state gather supplies state_rows instead.
-    if (gather == nullptr && cc == GGML_CUDA_CC_BLACKWELL && !kda && !keep_rs && S_v == 128 && n_tokens >= 128 && cp_async_available(cc) && aligned) {
+    if (gather == nullptr && cc == GGML_CUDA_CC_BLACKWELL && !kda && !keep_rs && S_v == 128 && n_tokens >= GGML_CUDA_GDN_CHUNKED_MIN_TOKENS && cp_async_available(cc) && aligned) {
         n_full = (n_tokens / GDN_CHUNK) * GDN_CHUNK;
     }
 

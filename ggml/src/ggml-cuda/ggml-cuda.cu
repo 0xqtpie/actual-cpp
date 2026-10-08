@@ -2873,6 +2873,9 @@ static bool ggml_cuda_node_writes_into(const ggml_tensor * n, const ggml_tensor 
 // nothing between the GET_ROWS (node gr_idx) and the gdn (node gdn_idx) may write the cache or row ids it reads
 static bool ggml_cuda_gdn_state_gather_ok(const ggml_cgraph * cgraph, int gr_idx, int gdn_idx) {
     const ggml_tensor * gr = cgraph->nodes[gr_idx];
+    if (cgraph->nodes[gdn_idx]->src[2]->ne[2] >= GGML_CUDA_GDN_CHUNKED_MIN_TOKENS) {
+        return false;
+    }
     for (int j = gr_idx + 1; j < gdn_idx; ++j) {
         const ggml_tensor * n = cgraph->nodes[j];
         if (ggml_cuda_is_view_or_noop(n)) {

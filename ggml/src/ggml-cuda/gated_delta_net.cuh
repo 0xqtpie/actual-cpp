@@ -25,3 +25,7 @@ void ggml_cuda_op_gated_delta_net_fused_cache(ggml_backend_cuda_context & ctx, g
 void ggml_cuda_op_gated_delta_net_fused(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
                                         const ggml_cuda_gated_delta_net_fused_cache *  cache,
                                         const ggml_cuda_gated_delta_net_state_gather * gather);
+
+// prompt batches of at least this many tokens take the chunked prefill path, which reads the state without
+// row indirection; the decode-side state gather (ggml-cuda.cu) is refused for them
+#define GGML_CUDA_GDN_CHUNKED_MIN_TOKENS 128
