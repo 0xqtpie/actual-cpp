@@ -306,6 +306,11 @@ llama_test_cmd(
         -P ${CMAKE_CURRENT_SOURCE_DIR}/test-convert-hf-to-gguf-options.cmake
 )
 llama_build_and_test(test-chat-template.cpp)
+
+# CPU end-to-end draft -> verify -> accept loop for the DFlash1 / DSpark block
+# drafters on tiny synthetic models (greedy losslessness vs plain decoding,
+# both DSpark anchor formats, backend sampling on and off)
+llama_build_and_test(test-dflash-e2e.cpp)
 llama_build_and_test(test-aci-reasoning-effort-clamp.cpp WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
 llama_build_and_test(test-kv-occupancy.cpp)
 llama_build_and_test(test-log.cpp)
