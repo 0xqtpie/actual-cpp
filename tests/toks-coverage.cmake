@@ -1,6 +1,8 @@
 # Fails when src/llama-toks.cpp's k_verified lists a pre-tokenizer that no toks challenge test judges.
 # usage: cmake -DSRC=<llama-toks.cpp> "-DCOVERED=<pre;pre;...>" -P toks-coverage.cmake
 
+cmake_minimum_required(VERSION 3.14)
+
 file(READ ${SRC} src)
 string(FIND "${src}" "k_verified[] = {" begin)
 if (begin EQUAL -1)
