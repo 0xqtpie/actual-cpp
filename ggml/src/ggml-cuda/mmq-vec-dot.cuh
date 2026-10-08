@@ -217,8 +217,15 @@ static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma(
     const float * y_df = (const float *) y;
     const half2 * y_ds = (const half2 *) y;
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200
+    constexpr bool packed_scales = type == GGML_TYPE_Q8_0 && J == 128;
+#else
+    constexpr bool packed_scales = false;
+#endif
+    constexpr int scale_stride = packed_scales ? 2*QI8_0 : QI8_0;
+    using scale_type = std::conditional_t<packed_scales, half2, float>;
     tile_A A[ntx][MMQ_TILE_NE_K/QI8_0];
-    float dA[ntx][tile_C::ne/2][MMQ_TILE_NE_K/QI8_0];
+    scale_type dA[ntx][tile_C::ne/2][MMQ_TILE_NE_K/scale_stride];
 
     const int i0 = (threadIdx.y/ntx)*rows_per_warp;
 
@@ -236,10 +243,13 @@ static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma(
             const int i = i0 + n*tile_A::I + tile_C::get_i(2*l);
 
 #pragma unroll
-            for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QI8_0) {
+            for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += scale_stride) {
                 const int k0 = k00 + k01;
-
-                dA[n][l][k01/QI8_0] = x_df[i*sram_stride + k0/QI8_0];
+                if constexpr (packed_scales) {
+                    dA[n][l][k01/scale_stride] = reinterpret_cast<const half2 *>(x_df)[i*sram_stride + k0/(2*QI8_0)];
+                } else {
+                    dA[n][l][k01/scale_stride] = x_df[i*sram_stride + k0/QI8_0];
+                }
             }
         }
     }
@@ -264,14 +274,29 @@ static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma(
                 }
             }
 
+            tile_C C[packed_scales ? ntx : 1];
+            if constexpr (packed_scales) {
+#pragma unroll
+                for (int n = 0; n < ntx; ++n) {
+                    mma(C[n], A[n][k01/QI8_0], B);
+                }
+            }
 #pragma unroll
             for (int n = 0; n < ntx; ++n) {
-                tile_C C;
-                mma(C, A[n][k01/QI8_0], B);
-
+                if constexpr (!packed_scales) {
+                    C[0] = tile_C{};
+                    mma(C[0], A[n][k01/QI8_0], B);
+                }
 #pragma unroll
                 for (int l = 0; l < tile_C::ne; ++l) {
-                    sum[(j0/tile_C::J + n)*tile_C::ne + l] += C.x[l]*dA[n][l/2][k01/QI8_0]*dB[l%2];
+                    float scale_a;
+                    if constexpr (packed_scales) {
+                        const half2 scales = dA[n][l/2][k01/scale_stride];
+                        scale_a = (k01/QI8_0)%2 == 0 ? __low2float(scales) : __high2float(scales);
+                    } else {
+                        scale_a = dA[n][l/2][k01/scale_stride];
+                    }
+                    sum[(j0/tile_C::J + n)*tile_C::ne + l] += C[packed_scales ? n : 0].x[l]*scale_a*dB[l%2];
                 }
             }
         }
@@ -1248,4 +1273,3 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
         }
     }
 }
-

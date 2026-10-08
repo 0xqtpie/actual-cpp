@@ -502,9 +502,14 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 #endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
     }
 
-    constexpr int blocks_per_tile_x_row = 2*MMQ_TILE_NE_K / QI8_0;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200
+    constexpr bool paired_scales = type == GGML_TYPE_Q8_0 && J == 128;
+#else
+    constexpr bool paired_scales = false;
+#endif
+    constexpr int blocks_per_tile_x_row = 2*MMQ_TILE_NE_K / QI8_0 / (paired_scales ? 2 : 1);
     constexpr int rows_per_warp = warp_size / blocks_per_tile_x_row;
-    const int kbxd = threadIdx.x % blocks_per_tile_x_row;
+    const int kbxd = (threadIdx.x % blocks_per_tile_x_row) * (paired_scales ? 2 : 1);
 
 #pragma unroll
     for (int i0 = 0; i0 < I; i0 += nwarps * rows_per_warp) {
@@ -517,7 +522,14 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
         const block_q8_0 * bxi = (const block_q8_0 *) x + kbx0 + i*stride + kbxd;
 
 #if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
-        x_df[i*sram_stride                           + kbxd] = bxi->d;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200
+        if constexpr (type == GGML_TYPE_Q8_0 && J == 128) {
+            reinterpret_cast<half2 *>(x_df)[i*sram_stride + kbxd/2] = __halves2half2(bxi[0].d, bxi[1].d);
+        } else
+#endif
+        {
+            x_df[i*sram_stride + kbxd] = bxi->d;
+        }
 #else
         x_df[i*(2*MMQ_TILE_NE_K/QI8_0) + i/(QI8_0/2) + kbxd] = bxi->d;
 #endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
