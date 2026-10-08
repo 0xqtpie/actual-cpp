@@ -1217,6 +1217,9 @@ struct test_case {
 
     virtual bool run_whole_graph() { return false; }
     virtual std::vector<ggml_tensor *> fusion_test_nodes() { return {}; }
+    // Computes of the whole graph on backend1, each on fresh inputs, before the compared one. With 2, the
+    // backend has warmed up and captured a CUDA graph, so the compared compute replays it on new inputs.
+    virtual int graph_replay_reps() { return 0; }
     virtual bool use_weight_context() { return false; }
 
     ggml_cgraph * gf = nullptr;
@@ -1485,6 +1488,17 @@ struct test_case {
 
             GGML_UNUSED(index);
         };
+
+        for (int i = 0; i < graph_replay_reps(); i++) {
+            if (ggml_backend_graph_compute(backend1, gf) != GGML_STATUS_SUCCESS) {
+                printf("graph compute failed [%s] ", ggml_backend_name(backend1));
+                return test_status_t::FAIL;
+            }
+            initialize_tensors(ctx.get());
+            if (ctx_weights) {
+                initialize_tensors(ctx_weights.get());
+            }
+        }
 
         std::vector<ggml_tensor *> fused_nodes_to_verify = fusion_test_nodes();
         if (fused_nodes_to_verify.size() == 0 && run_whole_graph()) {
@@ -4651,6 +4665,58 @@ struct test_mul_mat_shared_input_inplace : public test_case {
     }
 
     bool run_whole_graph() override { return true; }
+    int graph_replay_reps() override { return 2; }
+
+    std::string op_desc(ggml_tensor * tensor) override {
+        GGML_UNUSED(tensor);
+        return ggml_op_name(GGML_OP_MUL_MAT);
+    }
+};
+
+// shared input reused across graph evaluations: both consumers share the weight type, so the
+// shared-quantization entry left by one evaluation matches the first consumer of the next one.
+// graph_replay_reps re-randomizes x between evaluations (and the CUDA backend captures and replays
+// a graph), so an entry that survives an evaluation boundary produces stale outputs.
+struct test_mul_mat_shared_input_replay : public test_case {
+    const ggml_type type_w;
+    const int64_t n;
+    const int64_t k;
+    const int64_t t;
+
+    std::string vars() override {
+        return VARS_TO_STR4(type_w, n, k, t);
+    }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    uint64_t op_flops(ggml_tensor * tensor) override {
+        GGML_UNUSED(tensor);
+        return 2 * 2 * n * k * t;
+    }
+
+    test_mul_mat_shared_input_replay(ggml_type type_w = GGML_TYPE_Q8_0, int64_t n = 1024, int64_t k = 5120, int64_t t = 512)
+        : type_w(type_w), n(n), k(k), t(t) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, t);
+        ggml_set_name(x, "x");
+        ggml_tensor * w1 = ggml_new_tensor_2d(ctx, type_w, k, n);
+        ggml_set_name(w1, "w1");
+        ggml_tensor * w2 = ggml_new_tensor_2d(ctx, type_w, k, n);
+        ggml_set_name(w2, "w2");
+        ggml_tensor * y1 = ggml_mul_mat(ctx, w1, x);
+        ggml_set_name(y1, "y1");
+        ggml_tensor * y2 = ggml_mul_mat(ctx, w2, x);
+        ggml_set_name(y2, "y2");
+        ggml_tensor * out = ggml_add(ctx, y1, y2);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    bool run_whole_graph() override { return true; }
+    int graph_replay_reps() override { return 2; }
 
     std::string op_desc(ggml_tensor * tensor) override {
         GGML_UNUSED(tensor);
@@ -4714,6 +4780,7 @@ struct test_mul_mat_shared_input : public test_case {
     }
 
     bool run_whole_graph() override { return true; }
+    int graph_replay_reps() override { return 2; }
 
     std::string op_desc(ggml_tensor * tensor) override {
         GGML_UNUSED(tensor);
@@ -9357,6 +9424,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_shared_input_inplace(GGML_TYPE_Q8_0, 1024, 5120, 512));
     test_cases.emplace_back(new test_mul_mat_shared_input_inplace(GGML_TYPE_Q4_K, 1024, 5120, 512));
     test_cases.emplace_back(new test_mul_mat_shared_input(1024, 5120, 512));
+    test_cases.emplace_back(new test_mul_mat_shared_input_replay(GGML_TYPE_Q8_0, 1024, 5120, 512));
+    test_cases.emplace_back(new test_mul_mat_shared_input_replay(GGML_TYPE_Q4_K, 1024, 5120, 512));
 
     // m == 1, with n on both sides of MMVF_MAX_BATCH_SIZE (8): mmvf below, operand swap above
     for (int64_t n : {1, 7, 8, 9, 16, 128, 512}) {
