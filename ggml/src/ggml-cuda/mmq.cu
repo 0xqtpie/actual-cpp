@@ -212,13 +212,15 @@ static void ggml_cuda_mul_mat_q_impl(
                 if (ctx.cuda_graph_capture_active) {
                     // would need to grow during capture: skip the cache for this op
                 } else {
+                    // grow at least 2x so the retired buffers together stay smaller than the live one
+                    const size_t new_size = std::max(nbytes_src1_q8_1, 2*sq.buffer_size);
                     void * new_buffer = nullptr;
-                    CUDA_CHECK(cudaMalloc(&new_buffer, nbytes_src1_q8_1));
+                    CUDA_CHECK(cudaMalloc(&new_buffer, new_size));
                     if (sq.buffer != nullptr) {
                         sq.retired.push_back({sq.buffer, sq.buffer_size});
                     }
                     sq.buffer      = new_buffer;
-                    sq.buffer_size = nbytes_src1_q8_1;
+                    sq.buffer_size = new_size;
                     shared_quant_publish = true;
                 }
             } else {
