@@ -120,6 +120,7 @@ option(LLAMA_BUILD_APP       "llama: build the unified binary"                  
 option(LLAMA_BUILD_UI        "llama: build the embedded Web UI for server"                                       ON)
 option(LLAMA_USE_PREBUILT_UI "llama: use prebuilt UI from HF Bucket when available (requires LLAMA_BUILD_UI=ON)" ON)
 option(ACI_BUILD_EMBEDDED_SERVER_CONTEXT "aci: build server-context for embedded continuous batching"             OFF)
+option(ACI_TOKS "aci: encode verified BPE vocab families with the vendored toks tokenizer (vendor/toks)"         ON)
 
 option(LLAMA_TOOLS_INSTALL "llama: install tools" ${LLAMA_TOOLS_INSTALL_DEFAULT})
 option(LLAMA_TESTS_INSTALL "llama: install tests" ON)
@@ -202,6 +203,10 @@ endif()
 #
 # build the library
 #
+
+if (ACI_TOKS)
+    add_subdirectory(vendor/toks)
+endif()
 
 add_subdirectory(src)
 

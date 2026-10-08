@@ -1,6 +1,8 @@
 *
 !*.*
 !snapshots/
+!toks-challenge/
+!toks-challenge/**
 *.o
 ggml-common.h
 **/*.swp
