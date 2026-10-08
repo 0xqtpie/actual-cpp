@@ -137,8 +137,21 @@ static void ggml_cuda_mul_mat_q_impl(
         // Shared-quant candidates size the workspace for the max J_max over both MMQ
         // fallback variants, because later consumers of the same input may have weight
         // row counts that select the fallback kernel (ne01 % 128 != 0).
-        const int jmax_plain = ggml_cuda_mmq_get_J_max(src0->type, /*fallback=*/false, cc, ne11);
-        const int jmax_fallback = ggml_cuda_mmq_get_J_max(src0->type, /*fallback=*/true, cc, ne11);
+        // get_J_max walks the whole config table; during CUDA graph capture that host time is not hidden by GPU work
+        int (&jmax_memo_ne11)[2 * GGML_TYPE_COUNT] = ctx.mmq_jmax_memo_ne11;
+        int (&jmax_memo)[2 * GGML_TYPE_COUNT]       = ctx.mmq_jmax_memo;
+        auto mmq_jmax_memoized = [&](const ggml_type type, const bool fallback) -> int {
+            const int cc_ctx = ggml_cuda_info().devices[ctx.device].cc;
+            GGML_ASSERT(cc_ctx == cc && "J_max memo assumed a fixed cc for this context");
+            const int idx = 2 * (int) type + (fallback ? 1 : 0);
+            if (jmax_memo_ne11[idx] != (int) ne11 || jmax_memo_ne11[idx] == 0) {
+                jmax_memo_ne11[idx] = (int) ne11;
+                jmax_memo[idx]       = ggml_cuda_mmq_get_J_max(type, fallback, cc, ne11);
+            }
+            return jmax_memo[idx];
+        };
+        const int jmax_plain    = mmq_jmax_memoized(src0->type, /*fallback=*/false);
+        const int jmax_fallback = mmq_jmax_memoized(src0->type, /*fallback=*/true);
         const size_t nbytes_src1_q8_1 = ne13*ne12 * ne11*ne10_padded * y_block_size/y_values_per_block +
             (glu_up || use_native_fp4 ? jmax_plain : std::max(jmax_plain, jmax_fallback)) * sizeof(block_q8_1_mmq);
         ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool());
@@ -158,7 +171,7 @@ static void ggml_cuda_mul_mat_q_impl(
         auto & sq = ctx.mmq_shared_quant;
         bool shared_quant_hit = false;
         const bool shared_quant_candidate =
-            !shared_quant && !glu_up && !use_native_fp4 &&
+            ne11 >= 128 && !shared_quant && !glu_up && !use_native_fp4 &&
             src1->type == GGML_TYPE_F32 && ctx.curr_stream_no == 0 &&
             ne12 == 1 && ne13 == 1 && ne11 >= 128 && ne10 % 4 == 0 && ne10_padded % QK8_1_MMQ == 0 &&
             src1->nb[1] == ts_src1*ne10 && src1->nb[2] == ts_src1*ne10*ne11 &&

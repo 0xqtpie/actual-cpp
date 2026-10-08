@@ -1621,6 +1621,9 @@ struct ggml_backend_cuda_context {
     // bumped at every graph evaluation walk (ggml-cuda.cu); entries created in
     // an older walk are never matched, so recycled tensor addresses cannot alias
     uint64_t mmq_shared_quant_generation = 0;
+    // last ggml_cuda_mmq_get_J_max result per (type, fallback), keyed by ne11 (cc is fixed per device)
+    int mmq_jmax_memo_ne11[2 * GGML_TYPE_COUNT] = {};
+    int mmq_jmax_memo[2 * GGML_TYPE_COUNT] = {};
     // true between cudaStreamBeginCapture and cudaStreamEndCapture of this
     // backend's own CUDA graph capture (ggml-cuda.cu); device memory managed
     // outside the stream (cudaMalloc) must not be allocated or grown then
