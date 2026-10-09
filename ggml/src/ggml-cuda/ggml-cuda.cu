@@ -3614,6 +3614,40 @@ static bool ggml_cuda_has_rms_silu_projection(const ggml_cgraph * graph, int i) 
 }
 
 // try and fuse nodes and return the number of nodes to skip
+// ADD(x, bias) -> SOFTPLUS -> MUL(w) where bias and w are dim-0 vectors (the gated-delta-net decay gate)
+static bool ggml_cuda_can_fuse_add_softplus_mul(const ggml_cgraph * cgraph, int i) {
+    if (!ggml_can_fuse(cgraph, i, { GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_MUL })) {
+        return false;
+    }
+    const ggml_tensor * add      = cgraph->nodes[i];
+    const ggml_tensor * softplus = cgraph->nodes[i + 1];
+    const ggml_tensor * mul      = cgraph->nodes[i + 2];
+    if (ggml_get_unary_op(softplus) != GGML_UNARY_OP_SOFTPLUS || softplus->src[0] != add ||
+        (mul->src[0] != softplus && mul->src[1] != softplus) || mul->src[0] == mul->src[1]) {
+        return false;
+    }
+    const ggml_tensor * x    = add->src[0];
+    const ggml_tensor * bias = add->src[1];
+    const ggml_tensor * w    = mul->src[0] == softplus ? mul->src[1] : mul->src[0];
+    for (const ggml_tensor * t : { add, softplus, mul, x, bias, w }) {
+        if (t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t) || t->data == nullptr) {
+            return false;
+        }
+    }
+    const int64_t ne0 = add->ne[0];
+    if (!ggml_are_same_shape(add, x) || !ggml_are_same_shape(add, softplus) || !ggml_are_same_shape(add, mul) ||
+        bias->ne[0] != ne0 || ggml_nelements(bias) != ne0 || w->ne[0] != ne0 || ggml_nelements(w) != ne0 ||
+        ggml_nelements(mul) > INT_MAX) {
+        return false;
+    }
+    const auto overlaps = [](const ggml_tensor * a, const ggml_tensor * b) {
+        const char * as = (const char *) a->data;
+        const char * bs = (const char *) b->data;
+        return as < bs + ggml_nbytes(b) && bs < as + ggml_nbytes(a);
+    };
+    return (mul->data == x->data || !overlaps(mul, x)) && !overlaps(mul, bias) && !overlaps(mul, w);
+}
+
 // try_fuse result: node i fully handled (by a launch or by elision) and no further nodes consumed
 static constexpr int GGML_CUDA_FUSE_NODE_ELIDED = -1;
 
@@ -4485,6 +4519,11 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     if (i + 1 < cgraph->n_nodes && cuda_ctx->stream_context().concurrent_events.empty() &&
         ggml_cuda_try_mul_mat_vec_q_pair(*cuda_ctx, node, cgraph->nodes[i + 1])) {
         return 1;
+    }
+
+    if (ggml_cuda_can_fuse_add_softplus_mul(cgraph, i)) {
+        ggml_cuda_op_add_softplus_mul(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2]);
+        return 2;
     }
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE, GGML_OP_VIEW, GGML_OP_SET_ROWS }, {})) {

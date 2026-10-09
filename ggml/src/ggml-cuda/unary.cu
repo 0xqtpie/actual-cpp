@@ -257,6 +257,34 @@ void ggml_cuda_op_expm1(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 void ggml_cuda_op_softplus(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_op_unary<op_softplus>(ctx, dst);
 }
+
+// softplus(x + bias) * w with bias and w broadcast along dim 0: the k_bin_bcast(op_add), unary softplus
+// and k_bin_bcast(op_mul) chain in one launch, same float operations in the same order
+static __global__ void add_softplus_mul_f32(const float * x, const float * bias, const float * w, float * dst,
+                                            const int ne0, const int n) {
+    ggml_cuda_pdl_lc();
+    const int i = blockDim.x*blockIdx.x + threadIdx.x;
+    ggml_cuda_pdl_sync();
+    if (i >= n) {
+        return;
+    }
+    const int i0 = i % ne0;
+    dst[i] = op_softplus(x[i] + bias[i0]) * w[i0];
+}
+
+void ggml_cuda_op_add_softplus_mul(ggml_backend_cuda_context & ctx, ggml_tensor * add, ggml_tensor * softplus,
+                                   ggml_tensor * mul) {
+    const ggml_tensor * x    = add->src[0];
+    const ggml_tensor * bias = add->src[1];
+    const ggml_tensor * w    = mul->src[0] == softplus ? mul->src[1] : mul->src[0];
+    const int n   = (int) ggml_nelements(mul);
+    const int ne0 = (int) mul->ne[0];
+    const int block_size = 256;
+    const ggml_cuda_kernel_launch_params launch_params =
+        ggml_cuda_kernel_launch_params((n + block_size - 1) / block_size, block_size, 0, ctx.stream());
+    ggml_cuda_kernel_launch(add_softplus_mul_f32, launch_params, (const float *) x->data, (const float *) bias->data,
+                            (const float *) w->data, (float *) mul->data, ne0, n);
+}
 /* gated ops */
 
 template <float (*op)(float), typename T>
