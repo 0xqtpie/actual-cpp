@@ -4788,6 +4788,79 @@ struct test_mul_mat_shared_input : public test_case {
     }
 };
 
+// decode-stack adjacent Q4_K matvec pair: two MUL_MATs reading the same src1
+// back to back (activation-reuse pair path), plus a variant where src1 is
+// overwritten in place between the two matvecs, which must not reuse the
+// stale activation. Geometry matches ggml_cuda_try_mul_mat_vec_q_pair:
+// f32 contiguous src1 with 5 rows, Q4_K weights in a USAGE_WEIGHTS buffer.
+struct test_mul_mat_vec_pair : public test_case {
+    const int64_t k;  // reduction dim
+    const int64_t n;  // weight rows (odd: matvec row tail)
+    const int mode;   // 0: plain adjacent pair, 1: src1 overwritten in place between the matvecs
+
+    std::string vars() override {
+        return "mmvq_pair," + VARS_TO_STR3(k, n, mode);
+    }
+
+    double max_nmse_err() override {
+        // quantized-weight matvec tolerance; a stale-activation reuse is O(1) NMSE
+        return 5e-4;
+    }
+
+    uint64_t op_flops(ggml_tensor * tensor) override {
+        GGML_UNUSED(tensor);
+        return 2 * 2 * n * k * 5; // two MUL_MATs over a 5-row input
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    bool use_weight_context() override { return true; }
+
+    std::string op_desc(ggml_tensor * tensor) override {
+        GGML_UNUSED(tensor);
+        return "MUL_MAT_VEC_PAIR";
+    }
+
+    test_mul_mat_vec_pair(int64_t k = 5120, int64_t n = 129, int mode = 0) : k(k), n(n), mode(mode) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        GGML_ASSERT(!use_weight_context());
+        return build_graph(ctx, nullptr);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        GGML_ASSERT(ctx_weights);
+        // x: publishable f32 matvec input with 5 rows, produced by the graph
+        // so it is written exactly once before the matvecs
+        ggml_tensor * a  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, 5);
+        ggml_set_name(a, "a");
+        ggml_tensor * x  = ggml_rms_norm(ctx, a, 1e-5f);
+        ggml_set_name(x, "x");
+        // Q4_K weights in the weight context so the buffer is USAGE_WEIGHTS
+        ggml_tensor * w1 = ggml_new_tensor_2d(ctx_weights, GGML_TYPE_Q4_K, k, n);
+        ggml_set_name(w1, "w1");
+        ggml_tensor * w2 = ggml_new_tensor_2d(ctx_weights, GGML_TYPE_Q4_K, k, n);
+        ggml_set_name(w2, "w2");
+        ggml_tensor * y1 = ggml_mul_mat(ctx, w1, x);
+        ggml_set_name(y1, "y1");
+        if (mode == 1) {
+            // overwrite x in place between the two matvecs: the second matvec
+            // reads the updated bytes and must never see a stale quantized
+            // activation of the pre-write values
+            ggml_tensor * z = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, 5);
+            ggml_set_name(z, "z");
+            ggml_tensor * s = ggml_add_inplace(ctx, x, z);
+            ggml_set_name(s, "s");
+            ggml_tensor * y2 = ggml_mul_mat(ctx, w2, s);
+            ggml_set_name(y2, "y2");
+            return ggml_add(ctx, y1, y2);
+        }
+        ggml_tensor * y2 = ggml_mul_mat(ctx, w2, x);
+        ggml_set_name(y2, "y2");
+        return ggml_add(ctx, y1, y2);
+    }
+};
+
 // GGML_OP_MUL_MAT_ID
 struct test_mul_mat_id : public test_case {
     const ggml_type type_a;
@@ -9431,6 +9504,32 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_shared_input(1024, 5120, 512));
     test_cases.emplace_back(new test_mul_mat_shared_input_replay(GGML_TYPE_Q8_0, 1024, 5120, 512));
     test_cases.emplace_back(new test_mul_mat_shared_input_replay(GGML_TYPE_Q4_K, 1024, 5120, 512));
+
+    // decode-stack mmvq regressions (Q4_K/Q6_K/Q8_0 mul_mat_vector_q, n <= 8):
+    // - odd weight-row counts m in {33, 129} so the last CUDA block has
+    //   inactive rows whose weight reads must be bounded (96987e458)
+    // - k with a tail vs the 512-element MATRIX_ROW_PADDING of the quantized
+    //   activation row: Q4_K/Q6_K need k % 256 == 0 (256 and 768), Q8_0 allows
+    //   any k % 32 == 0 (256+32 and 512+32)
+    for (ggml_type type_w : {GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0}) {
+        const std::vector<int64_t> ks = type_w == GGML_TYPE_Q8_0
+            ? std::vector<int64_t>({256 + 32, 2*256 + 32})
+            : std::vector<int64_t>({1*256, 3*256});
+        for (int64_t n : {1, 3, 8}) {
+            for (int64_t m : {33, 129}) {
+                for (int64_t k : ks) {
+                    test_cases.emplace_back(new test_mul_mat(type_w, GGML_TYPE_F32, m, n, k, {1, 1}, {1, 1}));
+                }
+            }
+        }
+    }
+
+    // adjacent Q4_K matvec pair on one src1 (activation reuse), and the
+    // in-place src1 overwrite variant that must not reuse the stale activation
+    test_cases.emplace_back(new test_mul_mat_vec_pair(1*256, 129, 0));
+    test_cases.emplace_back(new test_mul_mat_vec_pair(1*256, 129, 1));
+    test_cases.emplace_back(new test_mul_mat_vec_pair(5120, 129, 0));
+    test_cases.emplace_back(new test_mul_mat_vec_pair(5120, 129, 1));
 
     // m == 1, with n on both sides of MMVF_MAX_BATCH_SIZE (8): mmvf below, operand swap above
     for (int64_t n : {1, 7, 8, 9, 16, 128, 512}) {
