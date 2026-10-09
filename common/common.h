@@ -997,6 +997,11 @@ struct common_memory {
 // Batch utils
 //
 
+// effective physical ubatch as llama_context will clamp it:
+//   min(n_batch, n_ubatch == 0 ? n_batch : n_ubatch)
+// mirrors the clamp in the llama_context constructor (src/llama-context.cpp)
+uint32_t common_effective_n_ubatch(uint32_t n_batch, uint32_t n_ubatch);
+
 void common_batch_clear(struct llama_batch & batch);
 
 void common_batch_add(

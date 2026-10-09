@@ -16,6 +16,7 @@
 #include <cmath>
 #include <chrono>
 #include <cstdarg>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <filesystem>
@@ -434,6 +435,17 @@ std::string common_params_get_system_info(const common_params & params) {
 #endif
 
     return os.str();
+}
+
+// [TAG_RS_STATE_ROLLBACK_SUPPORT]
+// effective physical ubatch as llama_context will clamp it (llama-context ctor):
+//   n_ubatch_eff = min(n_batch, n_ubatch == 0 ? n_batch : n_ubatch)
+// (the ctor additionally clamps n_batch to n_ctx under causal attention, which can only
+// shrink the ubatch further; that clamp is context-dependent and not mirrored here - the
+// load check compares against the largest value the ubatch can take for these flags.)
+// factored out so the pre-context rollback window check and tests share one definition.
+uint32_t common_effective_n_ubatch(uint32_t n_batch, uint32_t n_ubatch) {
+    return std::min(n_batch, n_ubatch == 0 ? n_batch : n_ubatch);
 }
 
 //
@@ -1232,6 +1244,67 @@ struct common_init_result::impl {
     std::vector<llama_sampler_seq_config> samplers_seq_config;
 };
 
+// [TAG_RS_STATE_ROLLBACK_SUPPORT]
+// read the DFlash/DSpark trained block size from the draft model's GGUF header,
+//   without loading the draft (mirrors the metadata key the impl reads at
+//   common/speculative.cpp:1007-1014: "dflash.block_size")
+// returns 0 when the key is absent, unparsable or the file cannot be opened
+static uint32_t common_speculative_dflash_block_size(const std::string & path) {
+    if (path.empty() || !string_ends_with(path, ".gguf")) {
+        return 0;
+    }
+
+    struct gguf_init_params params = {};
+    params.no_alloc = true;
+    params.ctx      = nullptr;
+
+    gguf_context * ctx = gguf_init_from_file(path.c_str(), params);
+    if (ctx == nullptr) {
+        return 0;
+    }
+
+    uint32_t block_size = 0;
+
+    const int64_t idx = gguf_find_key(ctx, "dflash.block_size");
+    if (idx != -1) {
+        switch (gguf_get_kv_type(ctx, idx)) {
+            case GGUF_TYPE_UINT32: {
+                block_size = gguf_get_val_u32(ctx, idx);
+                break;
+            }
+            case GGUF_TYPE_INT32: {
+                const int32_t v = gguf_get_val_i32(ctx, idx);
+                block_size = v > 0 ? (uint32_t) v : 0;
+                break;
+            }
+            case GGUF_TYPE_UINT64: {
+                const uint64_t v = gguf_get_val_u64(ctx, idx);
+                block_size = v > 0 && v <= UINT32_MAX ? (uint32_t) v : 0;
+                break;
+            }
+            case GGUF_TYPE_INT64: {
+                const int64_t v = gguf_get_val_i64(ctx, idx);
+                block_size = v > 0 && v <= (int64_t) UINT32_MAX ? (uint32_t) v : 0;
+                break;
+            }
+            case GGUF_TYPE_STRING: {
+                const char * s = gguf_get_val_str(ctx, idx);
+                if (s != nullptr) {
+                    const int v = std::atoi(s);
+                    block_size = v > 0 ? (uint32_t) v : 0;
+                }
+                break;
+            }
+            default:
+                break;
+        }
+    }
+
+    gguf_free(ctx);
+
+    return block_size;
+}
+
 common_init_result::common_init_result(common_params & params, bool model_only) :
     pimpl(new impl{}) {
     auto mparams = common_model_params_to_llama(params);
@@ -1339,12 +1412,53 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
     //       currently this is not supported. so we disable the partial rollback
     if (cparams.n_rs_seq > 0 && (llama_model_is_recurrent(model) || llama_model_is_hybrid(model))) {
         auto & types = params.speculative.types;
-
         for (int i = 0; i < (int) types.size(); i++) {
+            // [TAG_RS_STATE_ROLLBACK_SUPPORT]
+            // RS rollback is exact for any drafter that only ever advances the target through
+            // the standard verify window (draft + 1 positions, all within n_rs_seq): the draft
+            // context is rolled back separately and never needs target state beyond the
+            // accepted prefix. draft-dflash/draft-dspark qualify: their accept() is a noop
+            // (speculative.cpp:1308) and the noise-block draft runs entirely on ctx_dft.
+            // Upstream removed this guard wholesale in d14ce3dab (llama : MTP clean-up, #23269).
+            // ngram methods still require checkpointing in addition to partial RS rollback,
+            // so they (and eagle3, untested here) keep the disable.
             if (types[i] == COMMON_SPECULATIVE_TYPE_NONE) {
                 continue;
             }
             if (types[i] == COMMON_SPECULATIVE_TYPE_DRAFT_MTP) {
+                continue;
+            }
+            if (types[i] == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH || types[i] == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK) {
+                // [TAG_RS_STATE_ROLLBACK_SUPPORT]
+                // n_rs_seq was set from the raw, pre-clamp draft.n_max (need_n_rs_seq(),
+                // common.h:390-396); the impl clamps only its own copy later
+                // (common/speculative.cpp:1024-1032: DFlash -> block_size-1, DSpark -> block_size).
+                // Without clamping here, `--spec-draft-n-max 64` with a block_size=8 drafter
+                // allocates 65 recurrent-state snapshot planes per layer
+                // (llama-memory-recurrent.cpp:99, mem_size * (1 + n_rs_seq)) and
+                // `--ubatch 64 --spec-draft-n-max 64` aborts in split_equal
+                // (GGML_ASSERT(n_ubatch > n_keep_tail), llama-batch.cpp:609).
+                // Clamp to the trained block size read from the draft GGUF header before the
+                // target context (and its RS buffers) are created. Rolling back beyond n_rs_seq
+                // is still safe if it ever happens: seq_rm returns false and the server falls
+                // back to checkpoint restore (server-context.cpp:4521-4524).
+                const uint32_t block_size = common_speculative_dflash_block_size(params.speculative.draft.mparams.path);
+                if (block_size > 0) {
+                    const uint32_t n_rs_seq_max = types[i] == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK ? block_size : block_size - 1;
+                    if (cparams.n_rs_seq > n_rs_seq_max) {
+                        LOG_WRN("%s: %s: recurrent rollback window %u exceeds the drafter's trained block size %u -- clamping to %u "
+                                "(see --spec-draft-n-max, --ubatch)\n", __func__,
+                                common_speculative_type_to_str(types[i]).c_str(),
+                                cparams.n_rs_seq, block_size, n_rs_seq_max);
+                        cparams.n_rs_seq = n_rs_seq_max;
+                    }
+                } else {
+                    // the draft metadata could not be read; keep the user value so we never
+                    // under-allocate (draft.size() <= n_rs_seq is the safety direction)
+                    LOG_WRN("%s: %s: could not read 'dflash.block_size' from '%s' - using the requested rollback window %u\n",
+                            __func__, common_speculative_type_to_str(types[i]).c_str(),
+                            params.speculative.draft.mparams.path.c_str(), cparams.n_rs_seq);
+                }
                 continue;
             }
 
@@ -1354,6 +1468,27 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
                     common_speculative_type_to_str(types[i]).c_str());
 
             break;
+        }
+
+        // [TAG_RS_STATE_ROLLBACK_SUPPORT]
+        // the trailing (1 + n_rs_seq) tokens of each seq must fit in a single ubatch; a window that
+        //   does not fit cannot be split (split_equal would fail every batch with
+        //   "n_ubatch (..) must be larger than the recurrent rollback keep-tail (..)"). refuse by
+        //   name at load instead of failing on the first decode. clamping n_rs_seq to n_ubatch - 1
+        //   instead would be safe (rollback beyond n_rs_seq falls back to checkpoint restore,
+        //   server-context.cpp:4521-4524) but silently degrades every rejected draft to a full
+        //   checkpoint restore - refuse so the user picks the flags consciously.
+        // compare against the *effective* ubatch, mirroring the llama_context ctor clamp
+        //   (src/llama-context.cpp: n_ubatch = min(n_batch, n_ubatch == 0 ? n_batch : n_ubatch)):
+        //   `--batch 64 --ubatch 512 --spec-draft-n-max 127` passes a raw-ubatch check (512 > 128)
+        //   but every hybrid-target decode would then fail in split_equal on the real ubatch (64).
+        const uint32_t n_ubatch_eff = common_effective_n_ubatch((uint32_t) params.n_batch, (uint32_t) params.n_ubatch);
+        if (cparams.n_rs_seq > 0 && n_ubatch_eff <= cparams.n_rs_seq + 1) {
+            COM_ERR("the recurrent rollback window (%u draft tokens) requires an effective ubatch of at least %u tokens, "
+                    "but --batch %u and --ubatch %u give an effective ubatch of %u - "
+                    "increase the ubatch size or reduce the draft length (--spec-draft-n-max)\n",
+                    cparams.n_rs_seq, cparams.n_rs_seq + 2, (uint32_t) params.n_batch, (uint32_t) params.n_ubatch, n_ubatch_eff);
+            return;
         }
     }
 

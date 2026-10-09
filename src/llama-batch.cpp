@@ -606,7 +606,19 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
     //   n_keep_tail tokens remaining for a future ubatch, so that the trailing n_keep_tail tokens
     //   of each seq are never split across ubatches
     if (n_keep_tail > 0) {
-        GGML_ASSERT(n_ubatch > n_keep_tail);
+        // [TAG_RS_STATE_ROLLBACK_SUPPORT]
+        // the trailing (1 + n_rs_seq) tokens of each seq must stay in the same ubatch for the
+        //   rollback snapshots to remain valid - a window that does not fit cannot be split,
+        //   so fail this batch instead of aborting. load-time refusal for the common flags
+        //   lives in common.cpp (common_init_result); direct llama API users control
+        //   n_rs_seq / n_ubatch via llama_context_params.
+        if (n_ubatch <= n_keep_tail) {
+            LLAMA_LOG_ERROR("%s: n_ubatch (%u) must be larger than the recurrent rollback keep-tail (%u) - "
+                            "the trailing 1 + n_rs_seq tokens of a sequence must fit in a single ubatch; "
+                            "increase the ubatch size or reduce the rollback window "
+                            "(e.g. --ubatch / --spec-draft-n-max)\n", __func__, n_ubatch, n_keep_tail);
+            return {};
+        }
 
         auto n_remaining = [&](uint32_t s) {
             return (uint32_t) (seq_set_map[cur_seq_set[s]].size() - cur_idx[s]);

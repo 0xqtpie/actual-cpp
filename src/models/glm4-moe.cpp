@@ -159,6 +159,13 @@ llama_model_glm4_moe::graph::graph(const llama_model & model, const llm_graph_pa
     // Only process up to last layer (skip final NextN layer)
     // Final layer tensors are loaded but not processed in forward pass
     for (int il = 0; il < n_layer; ++il) {
+        // DFlash/EAGLE3: publish the layer input (pre-norm residual stream)
+        if ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
+            res->t_layer_inp[il] = inpL;
+            cb(res->t_layer_inp[il], "layer_inp", il);
+            ggml_build_forward_expand(gf, res->t_layer_inp[il]);
+        }
+
         ggml_tensor * inpSA = inpL;
 
         // Pre-attention norm

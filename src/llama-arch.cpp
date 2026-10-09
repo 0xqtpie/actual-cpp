@@ -340,6 +340,12 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
     { LLM_KV_NORM_BEFORE_RESIDUAL,  "%s.norm_before_residual" },
     { LLM_KV_NORM_BEFORE_FC,        "%s.norm_before_fc"       },
 
+    { LLM_KV_DFLASH_BLOCK_SIZE,       "%s.block_size"       },
+    { LLM_KV_DFLASH_CONV_KERNEL_SIZE, "%s.conv_kernel_size" },
+    { LLM_KV_DFLASH_CONV_GROUP_SIZE,  "%s.conv_group_size"  },
+    { LLM_KV_DFLASH_SELECTOR_RANK,    "%s.selector_rank"    },
+    { LLM_KV_DFLASH_SELECTOR_TOP_K,   "%s.selector_top_k"   },
+
     { LLM_KV_SHORTCONV_L_CACHE, "%s.shortconv.l_cache" },
     // sentence-transformers dense modules feature dims
     { LLM_KV_DENSE_2_FEAT_IN,        "%s.dense_2_feat_in"  },
@@ -672,6 +678,13 @@ static const std::map<llm_tensor, const char *> LLM_TENSOR_NAMES = {
     { LLM_TENSOR_DSPARK_MARKOV_W1,                       "markov_w1" },
     { LLM_TENSOR_DSPARK_MARKOV_W2,                       "markov_w2" },
     { LLM_TENSOR_DSPARK_CONF_PROJ,                       "conf_proj" },
+    { LLM_TENSOR_DFLASH_ATTN_CONV_BASE,                  "blk.%d.attn_conv_base" },
+    { LLM_TENSOR_DFLASH_ATTN_CONV_PROJ,                  "blk.%d.attn_conv_proj" },
+    { LLM_TENSOR_DFLASH_FFN_CONV_BASE,                   "blk.%d.ffn_conv_base" },
+    { LLM_TENSOR_DFLASH_FFN_CONV_PROJ,                   "blk.%d.ffn_conv_proj" },
+    { LLM_TENSOR_DFLASH_SELECTOR_PREV,                   "selector_predecessor" },
+    { LLM_TENSOR_DFLASH_SELECTOR_NEXT,                   "selector_successor" },
+    { LLM_TENSOR_DFLASH_SELECTOR_HIDDEN,                 "selector_hidden" },
 };
 
 // declare information about the model weight tensors:
@@ -962,6 +975,13 @@ static const std::map<llm_tensor, llm_tensor_info> LLM_TENSOR_INFOS = {
     {LLM_TENSOR_DSPARK_MARKOV_W1,           {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_GET_ROWS}},
     {LLM_TENSOR_DSPARK_MARKOV_W2,           {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
     {LLM_TENSOR_DSPARK_CONF_PROJ,           {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_DFLASH_ATTN_CONV_BASE,      {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+    {LLM_TENSOR_DFLASH_ATTN_CONV_PROJ,      {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_DFLASH_FFN_CONV_BASE,       {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+    {LLM_TENSOR_DFLASH_FFN_CONV_PROJ,       {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_DFLASH_SELECTOR_PREV,       {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_GET_ROWS}},
+    {LLM_TENSOR_DFLASH_SELECTOR_NEXT,       {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_GET_ROWS}},
+    {LLM_TENSOR_DFLASH_SELECTOR_HIDDEN,     {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
 };
 
 LLM_KV::LLM_KV(llm_arch arch, const char * suffix) : arch(arch), suffix(suffix) {}
@@ -1077,9 +1097,72 @@ bool llm_arch_supports_rs_rollback(const llm_arch & arch) {
     switch (arch) {
         case LLM_ARCH_QWEN35:
         case LLM_ARCH_QWEN35MOE:
+        case LLM_ARCH_QWEN4EXP:
         case LLM_ARCH_DEEPSEEK4:
         case LLM_ARCH_NEMOTRON_H:
         case LLM_ARCH_NEMOTRON_H_MOE:
+        case LLM_ARCH_KIMI_LINEAR:
+            return true;
+        default:
+            return false;
+    }
+}
+
+// true when the arch's build graph publishes res->t_layer_inp[il], i.e. the pre-norm
+// residual stream of every layer, which DFlash/EAGLE3 target-side extraction requires.
+// This list must exactly mirror the graphs that assign res->t_layer_inp in src/models/
+// (test-llama-archs.cpp pins the two together):
+//   llama.cpp (llama, llama-embed)          qwen3.cpp (qwen3)
+//   qwen3moe.cpp (qwen3moe)                 qwen3next.cpp (qwen3next)
+//   qwen35.cpp (qwen35)                     qwen35moe.cpp (qwen35moe)
+//   qwen4exp.cpp (qwen4exp, hc-stream mean) deepseek2.cpp (deepseek2, deepseek2ocr, mistral4)
+//   deepseek32.cpp (deepseek32)             deepseek4.cpp (deepseek4, hc-stream mean)
+//   glm4-moe.cpp (glm4-moe)                 glm-dsa.cpp (glm-dsa)
+//   kimi-linear.cpp (kimi-linear)           hunyuan-vl.cpp (hunyuan-vl, hunyuan-dense)
+//   mimo2.cpp (mimo2)                       minimax-m2.cpp (minimax-m2)
+//   gemma4.cpp (gemma4)                     openai-moe.cpp (gpt-oss)
+//   muse-glimmer.cpp (muse-glimmer)
+// dflash/eagle3 drafts have no t_layer_inp taps of their own (their graphs never assign
+// res->t_layer_inp), so they cannot serve as extraction targets.
+bool llm_arch_extracts_layer_inp(const llm_arch & arch) {
+    switch (arch) {
+        case LLM_ARCH_LLAMA:
+        case LLM_ARCH_LLAMA_EMBED:
+        case LLM_ARCH_QWEN3:
+        case LLM_ARCH_QWEN3MOE:
+        case LLM_ARCH_QWEN3NEXT:
+        case LLM_ARCH_QWEN35:
+        case LLM_ARCH_QWEN35MOE:
+        case LLM_ARCH_QWEN4EXP:
+        case LLM_ARCH_DEEPSEEK4:
+        case LLM_ARCH_GLM4_MOE:
+        case LLM_ARCH_GLM_DSA:
+        case LLM_ARCH_DEEPSEEK2:
+        case LLM_ARCH_DEEPSEEK2OCR:
+        case LLM_ARCH_DEEPSEEK32:
+        case LLM_ARCH_MISTRAL4:
+        case LLM_ARCH_KIMI_LINEAR:
+        case LLM_ARCH_HUNYUAN_VL:
+        case LLM_ARCH_HUNYUAN_DENSE:
+        case LLM_ARCH_MIMO2:
+        case LLM_ARCH_MINIMAX_M2:
+        case LLM_ARCH_GEMMA4:
+        case LLM_ARCH_OPENAI_MOE:
+        case LLM_ARCH_MUSE_GLIMMER:
+            return true;
+        default:
+            return false;
+    }
+}
+
+// true when the arch's build graph publishes the post-loop entry res->t_layer_inp[n_layer]
+// (the final residual stream entering the output norm), which a drafter may request via
+// target_layer_id == n_layer. Only deepseek4 (deepseek4.cpp:1374) and mimo2 (mimo2.cpp:239)
+// publish it; every other extracting graph stops at il < n_layer.
+bool llm_arch_extracts_layer_inp_final(const llm_arch & arch) {
+    switch (arch) {
+        case LLM_ARCH_DEEPSEEK4:
+        case LLM_ARCH_MIMO2:
             return true;
         default:
             return false;

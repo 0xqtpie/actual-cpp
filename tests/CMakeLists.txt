@@ -293,6 +293,13 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
 
     llama_build_and_test(test-llama-archs.cpp)
 
+    # DFlash layer-input extraction consistency (M1/M2) and the backend-sampling
+    # multi-output guard (B1 regression); both CPU-only, no fixtures needed.
+    llama_test(test-llama-archs NAME test-layer-inp-extraction
+        ARGS --extract-test -s 1068021971)
+    llama_test(test-llama-archs NAME test-backend-sampling-multi-output
+        ARGS --backend-sampling-test -s 1068021971)
+
     if (GGML_METAL)
         llama_test(test-llama-archs NAME test-qwen4exp-mtp-metal
             ARGS -a qwen4exp -s 1068021971)
@@ -331,6 +338,11 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     set_tests_properties(test-recurrent-state-rollback-nemotron-h PROPERTIES
         FIXTURES_REQUIRED generate-models
     )
+
+    # byte-exact partial-accept recurrent-state rollback for every arch on the
+    # RS rollback allow-list (llm_arch_supports_rs_rollback); builds its own
+    # synthetic fixtures in-process via the test-llama-archs machinery
+    llama_build_and_test(test-rs-rollback-exact.cpp)
 endif()
 
 llama_build_and_test(test-chat-peg-parser.cpp peg-parser/simple-tokenize.cpp)
@@ -345,6 +357,11 @@ llama_test_cmd(
         -P ${CMAKE_CURRENT_SOURCE_DIR}/test-convert-hf-to-gguf-options.cmake
 )
 llama_build_and_test(test-chat-template.cpp)
+
+# CPU end-to-end draft -> verify -> accept loop for the DFlash1 / DSpark block
+# drafters on tiny synthetic models (greedy losslessness vs plain decoding,
+# both DSpark anchor formats, backend sampling on and off)
+llama_build_and_test(test-dflash-e2e.cpp)
 llama_build_and_test(test-aci-reasoning-effort-clamp.cpp WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
 llama_build_and_test(test-kv-occupancy.cpp)
 llama_build_and_test(test-log.cpp)
@@ -383,6 +400,10 @@ llama_build(test-thread-safety.cpp)
 
 llama_build_and_test(test-arg-parser.cpp)
 llama_build_and_test(test-model-resolution.cpp)
+# the rollback-window load check must use the clamped ubatch
+llama_build_and_test(test-effective-ubatch.cpp)
+# malformed d2t is refused at load, not GGML_ABORT at graph build
+llama_build_and_test(test-dflash-d2t-load.cpp)
 # the test serves its repos from an httplib server, and the library links it privately
 target_link_libraries(test-model-resolution PRIVATE cpp-httplib)
 
