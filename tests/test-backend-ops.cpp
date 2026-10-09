@@ -4332,6 +4332,366 @@ struct test_gdn_extreme_gate : public test_gated_delta_net {
     }
 };
 
+// GDN_STATE_GATHER: whole-graph reproduction of the Qwen3.8 decode op chain around the
+// gated_delta_net, so the decode-stack CUDA fusions actually see the model-shaped graph:
+//
+//   GET_ROWS(ssm_cache) -> reshape_4d -> gdn(q,k,v,g,b, state)   (state gather, elided copy)
+//   GET_ROWS(ssm_cache) -> extra rows -> CPY into cache view      (build_rs "extra" copy)
+//   CPY(view(gdn tail) -> view(ssm_cache))                        (state write-back)
+//
+// Mirrors src/llama-graph.cpp build_rs (3360-3378) and src/models/delta-net-base.cpp
+// build_recurrent_attn (555-603). The written-back ssm_cache contents are compared as a
+// test output in addition to the attention output. The build_rs state-zero clear and the
+// zero-sized extra copy of plain decode are omitted (the matcher ignores them).
+struct test_gdn_state_gather : public test_case {
+    const int64_t head_count;
+    const int64_t head_size;
+    const int64_t n_seq_tokens;
+    const int64_t n_seqs;
+    const int64_t n_rs_extra; // rollback rows build_rs moves with a second GET_ROWS+CPY
+
+    std::string vars() override {
+        return VARS_TO_STR5(head_count, head_size, n_seq_tokens, n_seqs, n_rs_extra);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "GDN_STATE_GATHER";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    test_gdn_state_gather(int64_t head_count = 4, int64_t head_size = 128, int64_t n_seq_tokens = 1,
+            int64_t n_seqs = 1, int64_t n_rs_extra = 0)
+        : head_count(head_count), head_size(head_size), n_seq_tokens(n_seq_tokens),
+          n_seqs(n_seqs), n_rs_extra(n_rs_extra) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t S_v = head_size;
+        const int64_t H   = head_count;
+        const int64_t T   = n_seq_tokens;
+        const int64_t B   = n_seqs;
+        const int64_t D   = S_v * S_v * H; // per-sequence state row size (n_embd_s)
+
+        // the recurrent-state cache: one row per (rollback slot, sequence), like
+        // llama_memory_recurrent's s_l tensor (src/llama-memory-recurrent.cpp:101)
+        const int64_t n_rs = B + n_rs_extra;
+        ssm_cache = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D, n_rs);
+        ggml_set_name(ssm_cache, "ssm_cache");
+
+        // build_rs (src/llama-graph.cpp:3360-3378)
+        ggml_tensor * states = ggml_reshape_2d(ctx, ssm_cache, D, n_rs);
+        ggml_tensor * s_copy_main  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, B);
+        ggml_set_name(s_copy_main, "s_copy_main");
+
+        // the state rows the gdn consumes (GET_ROWS at llama-graph.cpp:3370, then the
+        // reshape_4d qwen35.cpp:392 applies) — expanded first so the extra-row copy below
+        // lands between the GET_ROWS and the gdn, exactly as build_rs orders it
+        ggml_tensor * state = ggml_reshape_4d(ctx,
+            ggml_get_rows(ctx, states, s_copy_main), S_v, S_v, H, B);
+        if (gf != nullptr) {
+            ggml_build_forward_expand(gf, state);
+        }
+
+        // the extra rows build_rs copies into the cache tail (llama-graph.cpp:3374-3378);
+        // zero-sized (and omitted) in plain decode, real rows when rollback is enabled —
+        // the copy writes the cache between the GET_ROWS and the gdn, which is exactly
+        // what makes the model refuse the gather when rollback keeps its state rows
+        if (n_rs_extra > 0) {
+            ggml_tensor * s_copy_extra = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_rs_extra);
+            ggml_set_name(s_copy_extra, "s_copy_extra");
+            ggml_tensor * states_extra = ggml_get_rows(ctx, states, s_copy_extra);
+            if (gf != nullptr) {
+                ggml_build_forward_expand(gf, ggml_cpy(ctx, states_extra,
+                    ggml_view_2d(ctx, ssm_cache, D, n_rs_extra, ssm_cache->nb[1], B * ssm_cache->nb[1])));
+            }
+        }
+
+        // the delta-net inputs (qwen35.cpp build_layer_attn_linear shapes)
+        ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S_v, H, T, B);
+        ggml_tensor * k = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S_v, H, T, B);
+        ggml_tensor * v = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S_v, H, T, B);
+        ggml_tensor * g = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1,  H, T, B);
+        ggml_tensor * b = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1,  H, T, B);
+        ggml_set_name(q, "q");
+        ggml_set_name(k, "k");
+        ggml_set_name(v, "v");
+        ggml_set_name(g, "g");
+        ggml_set_name(b, "beta");
+        // q/k are L2-normalised in qwen35 before delta_net
+        q = ggml_l2_norm(ctx, q, 1e-6f);
+        k = ggml_l2_norm(ctx, k, 1e-6f);
+
+        // the gdn (delta-net-base.cpp:402, K=1: output carries the final state only)
+        ggml_tensor * gdn_out = ggml_gated_delta_net(ctx, q, k, v, g, b, state, /*K=*/1);
+
+        // the attention output view (delta-net-base.cpp:577-582)
+        out_attn = ggml_view_4d(ctx, gdn_out, S_v, H, T, B,
+            ggml_row_size(gdn_out->type, S_v),
+            ggml_row_size(gdn_out->type, S_v * H),
+            ggml_row_size(gdn_out->type, S_v * H * T), 0);
+        ggml_set_name(out_attn, "attn_out");
+        // expand the gdn itself before the write-back, so the snapshot CPY is a node
+        // after it (the cache-write matcher requires the cpy to follow the gdn)
+        if (gf != nullptr) {
+            ggml_build_forward_expand(gf, out_attn);
+        }
+
+        // the state write-back (delta-net-base.cpp:591-603): the gdn snapshot tail is copied
+        // into the cache rows the next decode step gathers (kv_head = 0 here)
+        const size_t row_size = ssm_cache->nb[1];
+        ggml_tensor * src = ggml_view_3d(ctx, gdn_out,
+            D, B, /*n_written=*/1,
+            ggml_row_size(gdn_out->type, D),
+            ggml_row_size(gdn_out->type, D * B),
+            ggml_row_size(gdn_out->type, S_v * H * T * B));
+        ggml_tensor * dst = ggml_view_3d(ctx, ssm_cache,
+            D, B, 1, row_size, B * row_size, 0);
+        if (gf != nullptr) {
+            ggml_build_forward_expand(gf, ggml_cpy(ctx, src, dst));
+        }
+
+        // the whole cache is compared as an output: the write-back rows, the extra rows and
+        // the untouched rows (a fused kernel writing outside its slot would be caught)
+        cache_check = ggml_view_2d(ctx, ssm_cache, D, n_rs, row_size, 0);
+        ggml_set_name(cache_check, "ssm_state");
+        if (gf != nullptr) {
+            ggml_build_forward_expand(gf, cache_check);
+        }
+
+        // final reshape as the model's output projection input would see ([S_v*H, T*B])
+        return ggml_reshape_2d(ctx, out_attn, S_v * H, T * B);
+    }
+
+    // verify the final output and the written-back state/cache tensors
+    std::vector<ggml_tensor *> fusion_test_nodes() override {
+        return { out_attn, cache_check };
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "s_copy_main") == 0 || strcmp(t->name, "s_copy_extra") == 0) {
+                // row indices: sequence i reads live row i, extra rows sit at the tail
+                std::vector<int32_t> data(ggml_nelements(t));
+                const int32_t base = strcmp(t->name, "s_copy_extra") == 0 ? (int32_t) n_seqs : 0;
+                for (int64_t i = 0; i < ggml_nelements(t); i++) {
+                    data[i] = base + (int32_t) i;
+                }
+                if (!data.empty()) {
+                    ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(int32_t));
+                }
+            } else if (strcmp(t->name, "g") == 0) {
+                init_tensor_uniform(t, -20.0f, -1e-4f);
+            } else if (strcmp(t->name, "beta") == 0) {
+                init_tensor_uniform(t, 0.0f, 1.0f);
+            } else if (strcmp(t->name, "v") == 0) {
+                init_tensor_uniform(t, -0.3f, 5.0f);
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+
+  private:
+    ggml_tensor * out_attn    = nullptr;
+    ggml_tensor * cache_check = nullptr;
+    ggml_tensor * ssm_cache   = nullptr;
+};
+
+// SSM_CONV_STATE: whole-graph reproduction of the Qwen3.8 conv-state op chain, as
+// llm_build_delta_net_base::build_conv_state (src/models/delta-net-base.cpp:449-525) builds it:
+//
+//   GET_ROWS(conv_cache) -> reshape_3d {d_conv-1, channels, n_seqs}          (elided)
+//   transpose(qkv_mixed) -> CONCAT(state, x, dim 0)                          (elided)
+//   SSM_CONV(concat, conv1d_weight) [+ ADD bias] + SILU                      (fused)
+//   CPY(view(concat, last d_conv-1 cols from start s) -> view(conv_cache))   (elided snapshot)
+//
+// The written-back conv_cache contents are compared as a test output in addition to the conv
+// output. Qwen3.8 applies SSM_CONV -> SILU without a bias (qwen35.cpp:395-398); Mamba-style
+// models insert the ADD — both forms are covered.
+struct test_ssm_conv_state : public test_case {
+    const int64_t d_conv;    // conv kernel size (Qwen3.8: 4)
+    const int64_t channels; // conv channels (Qwen3.8: 10240; must be % 128 == 0 for the fusion)
+    const int64_t n_tokens;
+    const int64_t n_seqs;
+    const int64_t n_snap;    // rollback snapshot copies (n_rs_seq + 1)
+    const bool    fuse_bias; // ADD(bias) between conv and silu (Mamba-style)
+
+    std::string vars() override {
+        return VARS_TO_STR6(d_conv, channels, n_tokens, n_seqs, n_snap, fuse_bias);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "SSM_CONV_STATE";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    test_ssm_conv_state(int64_t d_conv = 4, int64_t channels = 1024, int64_t n_tokens = 1,
+            int64_t n_seqs = 1, int64_t n_snap = 1, bool fuse_bias = false)
+        : d_conv(d_conv), channels(channels), n_tokens(n_tokens), n_seqs(n_seqs),
+          n_snap(n_snap), fuse_bias(fuse_bias) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t d_state   = d_conv - 1;
+        const int64_t nr        = channels;
+        const int64_t n_t       = n_tokens;
+        const int64_t row_count = d_state * nr;
+
+        // the conv-state cache: row s is rollback slot s, the last row stays untouched so a
+        // fused kernel writing outside its slot is caught (the model's r_l layout:
+        // (s_slot * mem_size + kv_head) * row_size with mem_size=1, kv_head=0)
+        const int64_t n_rs = n_snap + 1;
+        conv_cache = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, row_count, n_rs);
+        ggml_set_name(conv_cache, "conv_cache");
+
+        // build_rs + reshape (delta-net-base.cpp:463-466)
+        ggml_tensor * states = ggml_reshape_2d(ctx, conv_cache, row_count, n_rs);
+        ggml_tensor * s_copy = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_seqs);
+        ggml_set_name(s_copy, "s_copy");
+        ggml_tensor * conv_states = ggml_reshape_3d(ctx,
+            ggml_get_rows(ctx, states, s_copy), d_state, nr, n_seqs);
+
+        // qkv_mixed [channels, n_t, n_seqs] transposed to {n_t, nr, n_seqs} (delta-net-base.cpp:469)
+        ggml_tensor * qkv_mixed = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, nr, n_t, n_seqs);
+        ggml_set_name(qkv_mixed, "qkv_mixed");
+        ggml_tensor * x_t = ggml_transpose(ctx, qkv_mixed);
+
+        // the concat input (delta-net-base.cpp:472)
+        ggml_tensor * conv_input = ggml_concat(ctx, conv_states, x_t, 0);
+        ggml_set_name(conv_input, "conv_input");
+
+        // the snapshot copies (delta-net-base.cpp:479-522): the last d_state columns
+        // starting at s_idx, written into rollback slot s_slot of the cache
+        const size_t row_size = conv_cache->nb[1];
+        for (int64_t t = 1; t <= n_snap; ++t) {
+            const int64_t s_idx  = std::max<int64_t>(0, conv_input->ne[0] - d_state - n_snap + t);
+            const int64_t s_slot = n_snap - t;
+
+            ggml_tensor * conv_state_last = ggml_view_3d(ctx, conv_input,
+                    d_state, nr, n_seqs,
+                    conv_input->nb[1], conv_input->nb[2],
+                    ggml_row_size(conv_input->type, s_idx));
+            ggml_tensor * conv_state_update = ggml_view_2d(ctx, conv_cache,
+                    row_count, n_seqs, row_size, s_slot * row_size);
+            if (gf != nullptr) {
+                ggml_build_forward_expand(gf, ggml_cpy(ctx, conv_state_last, conv_state_update));
+            }
+        }
+
+        // the consumer (qwen35.cpp:395-399): SSM_CONV -> SILU; the bias ADD is the
+        // Mamba-style variant also matched by the fusion
+        ggml_tensor * conv1d_w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d_conv, nr);
+        ggml_set_name(conv1d_w, "conv1d_w");
+        out_conv = ggml_ssm_conv(ctx, conv_input, conv1d_w);
+        if (fuse_bias) {
+            ggml_tensor * bias = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, nr);
+            ggml_set_name(bias, "bias");
+            out_conv = ggml_add(ctx, out_conv, bias);
+        }
+        out_conv = ggml_silu(ctx, out_conv);
+        ggml_set_name(out_conv, "conv_out");
+        // expand the conv chain before the cache check so the snapshot CPYs sit between the
+        // CONCAT and the SSM_CONV in node order, exactly as the model builds it
+        if (gf != nullptr) {
+            ggml_build_forward_expand(gf, out_conv);
+        }
+
+        // the whole cache is compared as an output: the snapshot rows and the untouched row
+        cache_check = ggml_view_2d(ctx, conv_cache, row_count, n_rs, row_size, 0);
+        ggml_set_name(cache_check, "conv_state");
+        if (gf != nullptr) {
+            ggml_build_forward_expand(gf, cache_check);
+        }
+
+        return out_conv;
+    }
+
+    std::vector<ggml_tensor *> fusion_test_nodes() override {
+        return { out_conv, cache_check };
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "s_copy") == 0) {
+                // the live conv state sits in rollback slot 0's row
+                std::vector<int32_t> data(ggml_nelements(t), 0);
+                ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(int32_t));
+            } else if (strcmp(t->name, "conv1d_w") == 0) {
+                init_tensor_uniform(t, -1.0f, 1.0f);
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+
+  private:
+    ggml_tensor * out_conv     = nullptr;
+    ggml_tensor * cache_check  = nullptr;
+    ggml_tensor * conv_cache   = nullptr;
+};
+
+// ADD_SOFTPLUS_MUL: the Qwen3.8 GDN decay gate (src/models/qwen35.cpp:373-377):
+//   alpha [num_v_heads, n_tokens, n_seqs] + ssm_dt [num_v_heads] -> SOFTPLUS -> * ssm_a [num_v_heads]
+// with ssm_dt/ssm_a broadcast along dim 0, as the model's 1-D [ssm_dt_rank] tensors are.
+struct test_add_softplus_mul : public test_case {
+    const int64_t dt_rank;    // num_v_heads
+    const int64_t n_tokens;
+    const int64_t n_seqs;
+    const bool    refusal;    // multi-use softplus: matcher must refuse (ggml_node_has_n_uses)
+
+    std::string vars() override {
+        return VARS_TO_STR4(dt_rank, n_tokens, n_seqs, refusal);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "ADD_SOFTPLUS_MUL";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    test_add_softplus_mul(int64_t dt_rank = 48, int64_t n_tokens = 1, int64_t n_seqs = 1,
+            bool refusal = false)
+        : dt_rank(dt_rank), n_tokens(n_tokens), n_seqs(n_seqs), refusal(refusal) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        // alpha: [num_v_heads, n_tokens, n_seqs] (qwen35.cpp:369-370)
+        ggml_tensor * alpha = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, dt_rank, n_tokens, n_seqs);
+        ggml_set_name(alpha, "alpha");
+        // ssm_dt / ssm_a: 1-D [ssm_dt_rank] (qwen35.cpp:84-85)
+        ggml_tensor * ssm_dt = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, dt_rank);
+        ggml_tensor * ssm_a  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, dt_rank);
+        ggml_set_name(ssm_dt, "ssm_dt");
+        ggml_set_name(ssm_a,  "ssm_a");
+
+        ggml_tensor * alpha_biased   = ggml_add(ctx, alpha, ssm_dt);
+        ggml_tensor * alpha_softplus = ggml_softplus(ctx, alpha_biased);
+        ggml_tensor * gate           = ggml_mul(ctx, alpha_softplus, ssm_a);
+
+        if (refusal) {
+            // give the softplus a second consumer: the matcher's ggml_can_fuse use-count
+            // check (ggml_node_has_n_uses) must refuse the fusion
+            return ggml_add(ctx, gate, alpha_softplus);
+        }
+        return gate;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "ssm_a") == 0) {
+                // -A_log.exp(): small negative decay gates
+                init_tensor_uniform(t, -8.0f, -0.001f);
+            } else if (strcmp(t->name, "ssm_dt") == 0) {
+                init_tensor_uniform(t, -1.0f, 1.0f);
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // GGML_OP_GATED_LINEAR_ATTN
 struct test_gla : public test_case {
     const ggml_type type;
@@ -10488,6 +10848,30 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 128, n_tokens, 1));
         test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 128, n_tokens, 2));
     }
+
+    // decode-stack whole-graph cases: reproduce the Qwen3.8 model op chains (GET_ROWS state
+    // gather + cache write-back, conv-state CONCAT + snapshot CPYs, decay-gate
+    // ADD->SOFTPLUS->MUL) so the PR's CUDA fusion matchers fire in CI. The written-back
+    // state/cache tensors are compared as outputs. Multi-sequence variants exercise the
+    // matchers' refusals (the state gather and conv-state fusion are single-sequence only).
+    // GDN state gather: decode sizes and the chunked-prefill refusal at 128 tokens
+    test_cases.emplace_back(new test_gdn_state_gather(4, 128, 1, 1));
+    test_cases.emplace_back(new test_gdn_state_gather(4, 128, 4, 1));
+    test_cases.emplace_back(new test_gdn_state_gather(4, 128, 1, 2));   // refusal: n_seqs=2
+    test_cases.emplace_back(new test_gdn_state_gather(4, 128, 128, 1)); // refusal: n_tokens>=128
+    // with the build_rs extra-row copy between the GET_ROWS and the gdn
+    test_cases.emplace_back(new test_gdn_state_gather(4, 128, 1, 1, /*n_rs_extra=*/2));
+    // conv-state: snapshot window starts (n_t=1) and full window (n_t=4 == d_conv)
+    test_cases.emplace_back(new test_ssm_conv_state(4, 1024, 1, 1));
+    test_cases.emplace_back(new test_ssm_conv_state(4, 1024, 4, 1));
+    test_cases.emplace_back(new test_ssm_conv_state(4, 2048, 1, 1));
+    test_cases.emplace_back(new test_ssm_conv_state(4, 1024, 1, 2));    // refusal: n_seqs=2
+    test_cases.emplace_back(new test_ssm_conv_state(4, 1024, 1, 1, /*n_snap=*/2)); // rollback snapshots
+    test_cases.emplace_back(new test_ssm_conv_state(4, 1024, 1, 1, 1, /*fuse_bias=*/true));
+    // decay gate: Qwen3.8 shape (48 v-heads) and refusal (softplus with a second consumer)
+    test_cases.emplace_back(new test_add_softplus_mul(48, 1, 1));
+    test_cases.emplace_back(new test_add_softplus_mul(48, 4, 2));
+    test_cases.emplace_back(new test_add_softplus_mul(48, 1, 1, /*refusal=*/true));
     for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_I8, GGML_TYPE_I16, GGML_TYPE_I32}) {
         for (int64_t lead : {1, 3, 31, 32, 33}) {
             test_cases.emplace_back(new test_concat(type, {lead, 37, 2, 3}, 35, 0, 16));
