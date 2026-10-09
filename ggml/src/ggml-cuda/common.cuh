@@ -1560,6 +1560,74 @@ struct ggml_backend_cuda_context {
     ggml_cuda_pool & pool() {
         return pool(device);
     }
+
+    // Shared MMQ activation-quantization cache (populated in mmq.cu): within one
+    // graph evaluation, every mul_mat consuming the same contiguous f32 input
+    // tensor and the same weight type reuses a single q8_1 quantization. Keyed
+    // by the input tensor object, whose data its producing node writes exactly
+    // once before any consumer executes (ggml allocator keeps the buffer live
+    // until the last use), so every consumer reads identical bytes ->
+    // bitwise-exact sharing.
+    //
+    // The q8_1 bytes live in a DEDICATED cudaMalloc allocation owned by this
+    // context and grown on demand -- NEVER in the ggml_cuda pool: the VMM pool
+    // is a LIFO stack (allocations and frees must nest strictly, see
+    // ggml_cuda_pool_vmm::free in ggml-cuda.cu), so a chunk that outlives the
+    // op that allocated it makes later pool frees happen out of order. The
+    // dedicated allocation also keeps the address stable across CUDA graph
+    // capture/replay: the address is baked into captured kernels, so a buffer
+    // replaced by growth is retired (kept allocated) until the context is
+    // destroyed, never freed while a captured graph may reference it.
+    struct mmq_shared_quant_cache {
+        const ggml_tensor * src1        = nullptr;
+        const void       * src1_data   = nullptr;
+        ggml_type          type_x      = GGML_TYPE_COUNT;
+        uint64_t           generation  = 0;
+        int64_t            ne11        = 0;
+        int64_t            ne10_padded = 0;
+        void             * buffer      = nullptr;  // dedicated device buffer (cudaMalloc)
+        size_t            buffer_size = 0;         // capacity in bytes
+        // buffers replaced by growth; kept allocated so their addresses stay
+        // valid for CUDA graphs captured against them (freed in ~ggml_backend_cuda_context)
+        std::vector<std::pair<void *, size_t>> retired;
+
+        // Host-side invalidation for in-graph writes (ggml-cuda.cu node walk):
+        // if any node dispatched AFTER the publishing mul_mat writes into the
+        // byte range of the cached input tensor (in-place op, CPY/SET into a
+        // VIEW of it, any dst overlapping src1's bytes), the cached q8_1 bytes
+        // are stale and the entry must be dropped. Same-buffer byte-range
+        // overlap test, equivalent to `overlaps`/`overlaps_input` in
+        // ggml-cuda.cu; ggml_nbytes is only meaningful for the src1 tensor the
+        // entry was keyed on, so the check is src1-range vs dst-range.
+        // O(1) per node (two compares); pure CPU bookkeeping, no GPU cost, and
+        // a no-op when the entry is invalid (the common case after each bump).
+        bool invalidates(const ggml_tensor * dst) const {
+            if (src1 == nullptr || dst == nullptr) {
+                return false;
+            }
+            const uintptr_t c_begin = (uintptr_t) src1->data;
+            const uintptr_t d_begin  = (uintptr_t) dst->data;
+            return d_begin < c_begin + (uintptr_t) ggml_nbytes(src1) &&
+                   c_begin < d_begin + (uintptr_t) ggml_nbytes(dst);
+        }
+        void invalidate() {
+            src1        = nullptr;
+            src1_data   = nullptr;
+            type_x      = GGML_TYPE_COUNT;
+            ne11        = 0;
+            ne10_padded = 0;
+        }
+    } mmq_shared_quant;
+    // bumped at every graph evaluation walk (ggml-cuda.cu); entries created in
+    // an older walk are never matched, so recycled tensor addresses cannot alias
+    uint64_t mmq_shared_quant_generation = 0;
+    // last ggml_cuda_mmq_get_J_max result per (type, fallback), keyed by ne11 (cc is fixed per device)
+    int mmq_jmax_memo_ne11[2 * GGML_TYPE_COUNT] = {};
+    int mmq_jmax_memo[2 * GGML_TYPE_COUNT] = {};
+    // true between cudaStreamBeginCapture and cudaStreamEndCapture of this
+    // backend's own CUDA graph capture (ggml-cuda.cu); device memory managed
+    // outside the stream (cudaMalloc) must not be allocated or grown then
+    bool cuda_graph_capture_active = false;
 };
 
 struct ggml_cuda_mm_fusion_args_host {
