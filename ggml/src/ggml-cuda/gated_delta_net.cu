@@ -907,7 +907,6 @@ static void launch_gated_delta_net(
         int64_t neqk1, int64_t rq3,
         float scale, int64_t state_slot_stride, int K,
         const int32_t * state_rows, int64_t state_row_stride, cudaStream_t stream) {
-    //TODO: Add chunked kernel for even faster pre-fill
     const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
     const int num_warps = 4;
     dim3      grid_dims(H, n_seqs, (S_v + num_warps - 1) / num_warps);
@@ -1065,8 +1064,8 @@ static void ggml_cuda_op_gated_delta_net_impl(
         ((uintptr_t) q_d) % 16 == 0 && ((uintptr_t) k_d) % 16 == 0 && ((uintptr_t) v_d) % 16 == 0 &&
         sq1 % 4 == 0 && sq2 % 4 == 0 && sq3 % 4 == 0 && sv1 % 4 == 0 && sv2 % 4 == 0 && sv3 % 4 == 0;
     int64_t n_full = 0;
-    // U1 note: the chunked prefill kernel reads s_d directly (no row indirection), so it is
-    // disabled when the decode lineage's state gather supplies state_rows instead.
+    // the chunked kernel reads s_d without row indirection, so it cannot run when a
+    // state gather supplies state_rows
     if (gather == nullptr && cc == GGML_CUDA_CC_BLACKWELL && !kda && !keep_rs && S_v == 128 && n_tokens >= GGML_CUDA_GDN_CHUNKED_MIN_TOKENS && cp_async_available(cc) && aligned) {
         n_full = (n_tokens / GDN_CHUNK) * GDN_CHUNK;
     }
@@ -1117,11 +1116,6 @@ static void ggml_cuda_op_gated_delta_net_impl(
 
 void ggml_cuda_op_gated_delta_net(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_op_gated_delta_net_impl(ctx, dst, nullptr, nullptr);
-}
-
-void ggml_cuda_op_gated_delta_net_fused_cache(
-        ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_cuda_gated_delta_net_fused_cache cache) {
-    ggml_cuda_op_gated_delta_net_impl(ctx, dst, &cache, nullptr);
 }
 
 void ggml_cuda_op_gated_delta_net_fused(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
