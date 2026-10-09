@@ -703,6 +703,18 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     std::unique_lock<std::mutex> lock(ggml_cuda_lock);
     ggml_cuda_lock_cv.wait(lock, []{ return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0; });
 
+    // Free the shared MMQ activation-quantization dedicated buffer(s) (mmq.cu).
+    // These are plain cudaMalloc allocations, never pool chunks, so freeing them
+    // here cannot violate the VMM pool's LIFO order.
+    if (mmq_shared_quant.buffer != nullptr) {
+        CUDA_CHECK(cudaFree(mmq_shared_quant.buffer));
+        mmq_shared_quant.buffer = nullptr;
+    }
+    for (auto & b : mmq_shared_quant.retired) {
+        CUDA_CHECK(cudaFree(b.first));
+    }
+    mmq_shared_quant.retired.clear();
+
     if (copy_event != nullptr) {
         CUDA_CHECK(cudaEventDestroy(copy_event));
     }
@@ -4240,6 +4252,21 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
         if (!use_cuda_graph || cuda_graph_update_required) {
             [[maybe_unused]] int prev_i = 0;
 
+            // New graph evaluation: retire the shared MMQ activation-quantization entry
+            // (mmq.cu) so quantizations from a previous evaluation are never reused.
+            // The dedicated buffer itself is kept allocated (its address may be baked
+            // into a captured CUDA graph); only the cache key is invalidated. Pure
+            // CPU bookkeeping: safe under capture.
+            {
+                auto & sq = cuda_ctx->mmq_shared_quant;
+                sq.src1 = nullptr;
+                sq.src1_data = nullptr;
+                sq.type_x = GGML_TYPE_COUNT;
+                sq.ne11 = 0;
+                sq.ne10_padded = 0;
+                cuda_ctx->mmq_shared_quant_generation++;
+            }
+
             if (stream_ctx.concurrent_events.size() > 0) {
                 should_launch_concurrent_events = true;
                 for (const auto & [tensor, event] : stream_ctx.concurrent_events) {
@@ -4344,6 +4371,18 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     continue;
                 }
 
+                // Shared MMQ activation-quantization (mmq.cu): if this node's
+                // destination overlaps the byte range of the cached input
+                // tensor, the cached q8_1 bytes would be stale for any later
+                // mul_mat hit -> drop the entry BEFORE dispatching this node.
+                // Covers in-place ops, CPY/SET into a VIEW of the input, and
+                // any writer whose dst range overlaps [src1->data, +nbytes).
+                // Views/no-ops and non-compute nodes never write, so the check
+                // sits after those filters. O(1) per node, host-only.
+                if (cuda_ctx->mmq_shared_quant.invalidates(node)) {
+                    cuda_ctx->mmq_shared_quant.invalidate();
+                }
+
                 int nodes_to_skip = ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
 
                 if (nodes_to_skip != 0) {
@@ -4353,6 +4392,23 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                             nodes_to_skip + 1, ggml_op_name(node->op), node->name,
                             ggml_op_name(cgraph->nodes[last_fused]->op), cgraph->nodes[last_fused]->name);
 #endif
+                    // Fused multi-node dispatch: the fused kernel executes the
+                    // skipped nodes' kernels for them, so the walk never
+                    // dispatches them individually. Check every consumed
+                    // node's dst for overlap too (the first node, `node`, was
+                    // already checked above; the fused consumers here run in
+                    // the same stream-0 order, so any stale-bytes hazard of an
+                    // individually-dispatched node applies identically).
+                    for (int j = i + 1; j <= i + nodes_to_skip && j < cgraph->n_nodes; ++j) {
+                        if (ggml_cuda_is_view_or_noop(cgraph->nodes[j]) ||
+                                (cgraph->nodes[j]->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+                            continue;
+                        }
+                        if (cuda_ctx->mmq_shared_quant.invalidates(cgraph->nodes[j])) {
+                            cuda_ctx->mmq_shared_quant.invalidate();
+                            break;
+                        }
+                    }
                     i += nodes_to_skip;
                     continue;
                 }
@@ -4390,6 +4446,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             }
 
             CUDA_CHECK(cudaStreamEndCapture(cuda_ctx->stream(), &graph->graph));
+            cuda_ctx->cuda_graph_capture_active = false;
             graph_evaluated_or_captured = true; // CUDA graph has been captured
 
             std::lock_guard<std::mutex> lock(ggml_cuda_lock);
@@ -4487,6 +4544,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         }
 
         CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
+        cuda_ctx->cuda_graph_capture_active = true;
     }
 
     ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cgraph, use_cuda_graph, cuda_graph_update_required, graph_key);
