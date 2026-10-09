@@ -2812,6 +2812,293 @@ static int ggml_cuda_try_gdn_cache_fusion(
     return skip;
 }
 
+// GET_ROWS that copies one recurrent-state row per sequence for a later gated_delta_net (through
+// reshapes only): the gdn kernel can read the cache row itself, so the copy is skipped. Limited to a
+// single sequence, where each warp reads its state shard before writing any snapshot over it.
+static int32_t ggml_cuda_tensor_use_count(const ggml_cgraph * cgraph, const ggml_tensor * t) {
+    const size_t hash_pos = ggml_hash_find(&cgraph->visited_hash_set, t);
+    if (!ggml_bitset_get(cgraph->visited_hash_set.used, hash_pos)) {
+        return 0;
+    }
+    return cgraph->use_counts[hash_pos];
+}
+
+static const ggml_tensor * ggml_cuda_root_of(const ggml_tensor * t) {
+    while (t->view_src != nullptr) {
+        t = t->view_src;
+    }
+    return t;
+}
+
+// returns the GET_ROWS feeding gdn's state (or nullptr), validating the whole chain
+static const ggml_tensor * ggml_cuda_gdn_state_getrows(const ggml_cgraph * cgraph, const ggml_tensor * gdn) {
+    if (gdn->op != GGML_OP_GATED_DELTA_NET || gdn->src[2]->ne[3] != 1) {
+        return nullptr;
+    }
+    const ggml_tensor * t = gdn->src[5];
+    while (t != nullptr && t->op == GGML_OP_RESHAPE) {
+        if (ggml_cuda_tensor_use_count(cgraph, t) != 1 || (t->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+            return nullptr;
+        }
+        t = t->src[0];
+    }
+    if (t == nullptr || t->op != GGML_OP_GET_ROWS || t->type != GGML_TYPE_F32 || t->view_src != nullptr ||
+        (t->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_cuda_tensor_use_count(cgraph, t) != 1) {
+        return nullptr;
+    }
+    const ggml_tensor * src  = t->src[0];
+    const ggml_tensor * rows = t->src[1];
+    if (src->type != GGML_TYPE_F32 || rows->type != GGML_TYPE_I32 || !ggml_is_contiguous(t) ||
+        src->nb[0] != sizeof(float) || t->ne[1] != 1 || t->ne[2] != 1 || t->ne[3] != 1 ||
+        src->ne[0] != t->ne[0] || src->ne[2] != 1 || src->ne[3] != 1 ||
+        !ggml_is_contiguous(rows) || rows->ne[0] != 1 || src->data == nullptr || rows->data == nullptr ||
+        ggml_nelements(gdn->src[5]) != t->ne[0]) {
+        return nullptr;
+    }
+    return t;
+}
+
+// true when node n writes into the memory of t (same root tensor, or overlapping bytes after allocator reuse)
+static bool ggml_cuda_node_writes_into(const ggml_tensor * n, const ggml_tensor * t) {
+    const ggml_tensor * root = ggml_cuda_root_of(t);
+    if (ggml_cuda_root_of(n) == root) {
+        return true;
+    }
+    const char * lo = (const char *) root->data;
+    const char * hi = lo + ggml_nbytes(root);
+    const char * d  = (const char *) n->data;
+    return d != nullptr && d < hi && d + ggml_nbytes(n) > lo;
+}
+
+// nothing between the GET_ROWS (node gr_idx) and the gdn (node gdn_idx) may write the cache or row ids it reads
+static bool ggml_cuda_gdn_state_gather_ok(const ggml_cgraph * cgraph, int gr_idx, int gdn_idx) {
+    const ggml_tensor * gr = cgraph->nodes[gr_idx];
+    for (int j = gr_idx + 1; j < gdn_idx; ++j) {
+        const ggml_tensor * n = cgraph->nodes[j];
+        if (ggml_cuda_is_view_or_noop(n)) {
+            continue;
+        }
+        if (ggml_cuda_node_writes_into(n, gr->src[0]) || ggml_cuda_node_writes_into(n, gr->src[1])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static constexpr int GGML_CUDA_GDN_GATHER_WINDOW = 64;
+
+static bool ggml_cuda_try_gdn_state_gather(const ggml_cgraph * cgraph, int gdn_idx,
+                                           ggml_cuda_gated_delta_net_state_gather & gather) {
+    const ggml_tensor * gr = ggml_cuda_gdn_state_getrows(cgraph, cgraph->nodes[gdn_idx]);
+    if (gr == nullptr) {
+        return false;
+    }
+    int gr_idx = -1;
+    for (int j = gdn_idx - 1; j >= 0 && j >= gdn_idx - GGML_CUDA_GDN_GATHER_WINDOW; --j) {
+        if (cgraph->nodes[j] == gr) {
+            gr_idx = j;
+            break;
+        }
+    }
+    if (gr_idx < 0 || !ggml_cuda_gdn_state_gather_ok(cgraph, gr_idx, gdn_idx)) {
+        return false;
+    }
+    gather.src        = (const float *) gr->src[0]->data;
+    gather.rows       = (const int32_t *) gr->src[1]->data;
+    gather.row_stride = (int64_t) (gr->src[0]->nb[1] / sizeof(float));
+    return true;
+}
+
+// true when node gr_idx is a GET_ROWS whose copy a later gdn will gather instead
+static bool ggml_cuda_gdn_state_getrows_skippable(const ggml_cgraph * cgraph, int gr_idx) {
+    const ggml_tensor * gr = cgraph->nodes[gr_idx];
+    if (gr->op != GGML_OP_GET_ROWS) {
+        return false;
+    }
+    const int end = std::min(cgraph->n_nodes, gr_idx + GGML_CUDA_GDN_GATHER_WINDOW + 1);
+    for (int j = gr_idx + 1; j < end; ++j) {
+        const ggml_tensor * n = cgraph->nodes[j];
+        if (n->op == GGML_OP_GATED_DELTA_NET && ggml_cuda_gdn_state_getrows(cgraph, n) == gr) {
+            return ggml_cuda_gdn_state_gather_ok(cgraph, gr_idx, j);
+        }
+    }
+    return false;
+}
+
+// SSM_CONV whose input is CONCAT(reshape(GET_ROWS(conv cache, rows)), transpose(x)) and whose CONCAT also
+// feeds the conv-cache snapshot CPYs: one kernel at the SSM_CONV reads the cache row and x directly and
+// writes the snapshots, so the GET_ROWS, CONCAT and CPY launches are skipped. Single sequence only.
+struct ggml_cuda_ssm_conv_state_match {
+    int gr_idx;
+    int concat_idx;
+    int n_cpy;
+    int cpy_idx[GGML_CUDA_SSM_CONV_STATE_MAX_SNAP];
+    ggml_cuda_ssm_conv_state_fusion fusion;
+};
+
+static bool ggml_cuda_match_ssm_conv_state(const ggml_cgraph * cgraph, int conv_idx, ggml_cuda_ssm_conv_state_match & m) {
+    const ggml_tensor * conv = cgraph->nodes[conv_idx];
+    if (conv->op != GGML_OP_SSM_CONV || conv->src[1]->ne[0] != 4 || conv->src[1]->type != GGML_TYPE_F32) {
+        return false;
+    }
+    const ggml_tensor * cat = conv->src[0];
+    if (cat->op != GGML_OP_CONCAT || ggml_get_op_params_i32(cat, 0) != 0 || cat->type != GGML_TYPE_F32 ||
+        cat->view_src != nullptr || (cat->flags & GGML_TENSOR_FLAG_OUTPUT) || !ggml_is_contiguous(cat) ||
+        cat->ne[2] != 1 || cat->ne[3] != 1) {
+        return false;
+    }
+    const int64_t d_state = 3;
+    const int64_t nr      = cat->ne[1];
+    const int64_t n_t     = cat->ne[0] - d_state;
+    if (n_t < 1 || n_t > GGML_CUDA_SSM_CONV_STATE_MAX_T || nr % 128 != 0) {
+        return false;
+    }
+    // src0: reshape(s) of the GET_ROWS
+    const ggml_tensor * t = cat->src[0];
+    if (t->ne[0] != d_state || t->ne[1] != nr) {
+        return false;
+    }
+    while (t->op == GGML_OP_RESHAPE) {
+        if (ggml_cuda_tensor_use_count(cgraph, t) != 1 || (t->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+            return false;
+        }
+        t = t->src[0];
+    }
+    const ggml_tensor * gr = t;
+    if (gr->op != GGML_OP_GET_ROWS || gr->type != GGML_TYPE_F32 || gr->view_src != nullptr ||
+        (gr->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_cuda_tensor_use_count(cgraph, gr) != 1 ||
+        !ggml_is_contiguous(gr) || gr->ne[0] != d_state * nr || gr->ne[1] != 1 ||
+        gr->src[0]->type != GGML_TYPE_F32 || gr->src[0]->nb[0] != sizeof(float) || gr->src[0]->ne[0] != gr->ne[0] ||
+        gr->src[1]->type != GGML_TYPE_I32 || gr->src[1]->ne[0] != 1 || gr->src[0]->data == nullptr ||
+        gr->src[1]->data == nullptr) {
+        return false;
+    }
+    // src1: transpose of the new tokens
+    const ggml_tensor * xt = cat->src[1];
+    if (xt->op != GGML_OP_TRANSPOSE || xt->type != GGML_TYPE_F32 || xt->ne[0] != n_t || xt->ne[1] != nr ||
+        xt->ne[2] != 1 || xt->data == nullptr || xt->nb[0] < sizeof(float) || xt->nb[1] < sizeof(float) ||
+        (xt->nb[0] % sizeof(float)) != 0 || (xt->nb[1] % sizeof(float)) != 0) {
+        return false;
+    }
+    // locate nodes, nearest first
+    m.gr_idx = m.concat_idx = -1;
+    for (int j = conv_idx - 1; j >= 0 && j >= conv_idx - GGML_CUDA_GDN_GATHER_WINDOW; --j) {
+        if (cgraph->nodes[j] == cat) {
+            m.concat_idx = j;
+        } else if (cgraph->nodes[j] == gr) {
+            m.gr_idx = j;
+            break;
+        }
+    }
+    if (m.gr_idx < 0 || m.concat_idx < 0 || m.gr_idx > m.concat_idx) {
+        return false;
+    }
+    // every use of the CONCAT besides the conv is a view consumed only by a snapshot CPY between them
+    const ggml_tensor * cache_root = ggml_cuda_root_of(gr->src[0]);
+    m.n_cpy = 0;
+    int n_views = 0;
+    for (int j = m.concat_idx + 1; j < conv_idx; ++j) {
+        const ggml_tensor * n = cgraph->nodes[j];
+        if (n->op == GGML_OP_VIEW && n->view_src == cat) {
+            ++n_views;
+            continue;
+        }
+        if (n->op != GGML_OP_CPY || n->src[0]->op != GGML_OP_VIEW || n->src[0]->view_src != cat) {
+            continue;
+        }
+        const ggml_tensor * v = n->src[0];
+        const ggml_tensor * u = n->src[1];
+        if (m.n_cpy == GGML_CUDA_SSM_CONV_STATE_MAX_SNAP || (n->flags & GGML_TENSOR_FLAG_OUTPUT) ||
+            ggml_cuda_tensor_use_count(cgraph, v) != 1 || v->ne[0] != d_state || v->ne[1] != nr || v->ne[2] != 1 ||
+            v->nb[0] != sizeof(float) || v->nb[1] != cat->nb[1] || v->view_offs % sizeof(float) != 0 ||
+            u->type != GGML_TYPE_F32 || !ggml_is_contiguous(u) || ggml_nelements(u) != d_state * nr ||
+            ggml_cuda_root_of(u) != cache_root || u->data == nullptr) {
+            return false;
+        }
+        const int64_t start = (int64_t) (v->view_offs / sizeof(float));
+        if (start < 0 || start > n_t) {
+            return false;
+        }
+        m.cpy_idx[m.n_cpy]             = j;
+        m.fusion.snap_dst[m.n_cpy]     = (float *) u->data;
+        m.fusion.snap_start[m.n_cpy]   = (int) start;
+        ++m.n_cpy;
+    }
+    if (n_views != m.n_cpy || ggml_cuda_tensor_use_count(cgraph, cat) != 1 + m.n_cpy) {
+        return false;
+    }
+    // the snapshot rows are written in kernel order, not CPY order, so they must be disjoint
+    for (int a = 0; a < m.n_cpy; ++a) {
+        for (int b = a + 1; b < m.n_cpy; ++b) {
+            const float * pa = m.fusion.snap_dst[a];
+            const float * pb = m.fusion.snap_dst[b];
+            if (pa < pb + d_state * nr && pb < pa + d_state * nr) {
+                return false;
+            }
+        }
+    }
+    // the GET_ROWS read the cache and the CONCAT read x; the conv now reads both, so nothing in between
+    // may write the conv cache or the row ids (after the GET_ROWS), or x (after the CONCAT)
+    for (int j = m.gr_idx + 1; j < conv_idx; ++j) {
+        const ggml_tensor * n = cgraph->nodes[j];
+        if (ggml_cuda_is_view_or_noop(n) || j == m.concat_idx) {
+            continue;
+        }
+        bool is_cpy = false;
+        for (int k = 0; k < m.n_cpy; ++k) {
+            is_cpy |= m.cpy_idx[k] == j;
+        }
+        if (is_cpy || (n->op == GGML_OP_GET_ROWS && ggml_cuda_gdn_state_getrows_skippable(cgraph, j))) {
+            continue;
+        }
+        if (ggml_cuda_node_writes_into(n, gr->src[0]) || ggml_cuda_node_writes_into(n, gr->src[1]) ||
+            (j > m.concat_idx && ggml_cuda_node_writes_into(n, xt))) {
+            return false;
+        }
+        // the snapshot writes move to the conv, so nothing in between may read the conv cache either
+        for (int k = 0; k < GGML_MAX_SRC && n->src[k] != nullptr; ++k) {
+            if (ggml_cuda_root_of(n->src[k]) == cache_root) {
+                return false;
+            }
+        }
+    }
+    m.fusion.state_src        = (const float *) gr->src[0]->data;
+    m.fusion.state_rows       = (const int32_t *) gr->src[1]->data;
+    m.fusion.state_row_stride = (int64_t) (gr->src[0]->nb[1] / sizeof(float));
+    m.fusion.x                = (const float *) xt->data;
+    m.fusion.x_stride_t       = (int64_t) (xt->nb[0] / sizeof(float));
+    m.fusion.x_stride_c       = (int64_t) (xt->nb[1] / sizeof(float));
+    m.fusion.n_snap           = m.n_cpy;
+    return true;
+}
+
+// true when node i is a GET_ROWS, CONCAT or snapshot CPY that a later fused SSM_CONV takes over
+static bool ggml_cuda_ssm_conv_state_elides(const ggml_cgraph * cgraph, int i) {
+    const ggml_op op = cgraph->nodes[i]->op;
+    if (op != GGML_OP_GET_ROWS && op != GGML_OP_CONCAT && op != GGML_OP_CPY) {
+        return false;
+    }
+    const int end = std::min(cgraph->n_nodes, i + GGML_CUDA_GDN_GATHER_WINDOW + 1);
+    for (int j = i + 1; j < end; ++j) {
+        if (cgraph->nodes[j]->op != GGML_OP_SSM_CONV) {
+            continue;
+        }
+        ggml_cuda_ssm_conv_state_match m;
+        if (!ggml_cuda_match_ssm_conv_state(cgraph, j, m)) {
+            continue;
+        }
+        if (i == m.gr_idx || i == m.concat_idx) {
+            return true;
+        }
+        for (int k = 0; k < m.n_cpy; ++k) {
+            if (m.cpy_idx[k] == i) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 static bool ggml_cuda_topk_moe_fusion(const struct ggml_cgraph * cgraph, int node_idx, ggml_cuda_topk_moe_args & args) {
     args.sigmoid         = false;
     args.sqrt_softplus   = false;
@@ -3327,6 +3614,9 @@ static bool ggml_cuda_has_rms_silu_projection(const ggml_cgraph * graph, int i) 
 }
 
 // try and fuse nodes and return the number of nodes to skip
+// try_fuse result: node i fully handled (by a launch or by elision) and no further nodes consumed
+static constexpr int GGML_CUDA_FUSE_NODE_ELIDED = -1;
+
 static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
 
     static bool disable_fusion = getenv("GGML_CUDA_DISABLE_FUSION") != nullptr && std::atoi(getenv("GGML_CUDA_DISABLE_FUSION"));
@@ -3486,16 +3776,47 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     }
 
     // gated_delta_net -> cpy: scatter recurrent-state snapshots into the cache
+
+    // recurrent-state GET_ROWS read directly by the gated_delta_net below: nothing to launch
+    if (node->op == GGML_OP_GET_ROWS && ggml_cuda_gdn_state_getrows_skippable(cgraph, i)) {
+        return GGML_CUDA_FUSE_NODE_ELIDED;
+    }
+
+    // conv-state GET_ROWS / CONCAT / snapshot CPY taken over by the fused SSM_CONV below
+    if (ggml_cuda_ssm_conv_state_elides(cgraph, i)) {
+        return GGML_CUDA_FUSE_NODE_ELIDED;
+    }
+
+    if (node->op == GGML_OP_SSM_CONV) {
+        ggml_cuda_ssm_conv_state_match m;
+        if (ggml_cuda_match_ssm_conv_state(cgraph, i, m)) {
+            if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SSM_CONV, GGML_OP_ADD, GGML_OP_UNARY }, { GGML_UNARY_OP_SILU })) {
+                ggml_cuda_op_ssm_conv_state(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2], m.fusion);
+                return 2;
+            }
+            if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SSM_CONV, GGML_OP_UNARY }, { GGML_UNARY_OP_SILU })) {
+                ggml_cuda_op_ssm_conv_state(*cuda_ctx, node, nullptr, cgraph->nodes[i + 1], m.fusion);
+                return 1;
+            }
+            ggml_cuda_op_ssm_conv_state(*cuda_ctx, node, nullptr, nullptr, m.fusion);
+            return GGML_CUDA_FUSE_NODE_ELIDED;
+        }
+    }
+
+    // gated_delta_net (+ state gather) -> cpy: scatter recurrent-state snapshots into the cache
     if (node->op == GGML_OP_GATED_DELTA_NET) {
-        ggml_cuda_gated_delta_net_fused_cache fused_state_cpy;
-        const int nodes_to_skip = ggml_cuda_try_gdn_cache_fusion(cgraph, i, fused_state_cpy);
-        if (nodes_to_skip > 0) {
+        ggml_cuda_gated_delta_net_fused_cache  fused_state_cpy;
+        ggml_cuda_gated_delta_net_state_gather gather;
+        const int  nodes_to_skip = ggml_cuda_try_gdn_cache_fusion(cgraph, i, fused_state_cpy);
+        const bool gathered      = ggml_cuda_try_gdn_state_gather(cgraph, i, gather);
+        if (nodes_to_skip > 0 || gathered) {
 #ifdef GGML_CUDA_DEBUG
-            GGML_LOG_INFO("%s: fused gated_delta_net snapshot copies for %s (skipped %d nodes)\n",
-                          __func__, node->name, nodes_to_skip);
+            GGML_LOG_INFO("%s: fused gated_delta_net for %s (skipped %d nodes, state gather %d)\n",
+                          __func__, node->name, nodes_to_skip, gathered);
 #endif
-            ggml_cuda_op_gated_delta_net_fused_cache(*cuda_ctx, node, fused_state_cpy);
-            return nodes_to_skip;
+            ggml_cuda_op_gated_delta_net_fused(*cuda_ctx, node, nodes_to_skip > 0 ? &fused_state_cpy : nullptr,
+                                               gathered ? &gather : nullptr);
+            return nodes_to_skip > 0 ? nodes_to_skip : GGML_CUDA_FUSE_NODE_ELIDED;
         }
     }
 
@@ -4389,6 +4710,10 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 }
 
                 int nodes_to_skip = ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
+
+                if (nodes_to_skip == GGML_CUDA_FUSE_NODE_ELIDED) {
+                    continue;
+                }
 
                 if (nodes_to_skip != 0) {
 #ifdef GGML_CUDA_DEBUG

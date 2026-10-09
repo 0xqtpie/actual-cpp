@@ -204,3 +204,101 @@ void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst, g
                           out->nb[2], nc, nr, n_t, n_s, stream);
     }
 }
+
+// same arithmetic as ssm_conv_f32 (window x[i..i+d_conv-1] dotted with w in j order, then + b), with the
+// window built from the cache row and the new tokens instead of a materialized concat
+template <bool apply_silu, size_t split_d_inner, size_t d_conv>
+static __global__ void ssm_conv_state_f32(const ggml_cuda_ssm_conv_state_fusion f, const float * src1_ptr,
+                                          const float * bias_ptr, const int src1_nb1, float * dst_ptr,
+                                          const int dst_nb0, const int dst_nb1, const int64_t n_t) {
+    ggml_cuda_pdl_lc();
+    const float * GGML_CUDA_RESTRICT src1 = src1_ptr;
+    const float * GGML_CUDA_RESTRICT bias = bias_ptr;
+    float       * GGML_CUDA_RESTRICT dst  = dst_ptr;
+    const int tid  = threadIdx.x;
+    const int bidy = blockIdx.y;
+    const int c    = bidy * split_d_inner + tid;
+
+    const float * w_block = (const float *) ((const char *) src1 + bidy * split_d_inner * src1_nb1);
+    float *       y_block = (float *) ((char *) dst + bidy * split_d_inner * dst_nb0);
+    const int stride_w = src1_nb1 / sizeof(float);
+    const int stride_y = dst_nb1 / sizeof(float);
+
+    constexpr int max_window = d_conv - 1 + GGML_CUDA_SSM_CONV_STATE_MAX_T;
+    float window[max_window];
+    float w[d_conv] = { 0.0f };
+
+    ggml_cuda_pdl_sync();
+#pragma unroll
+    for (size_t j = 0; j < d_conv; j++) {
+        w[j] = w_block[tid * stride_w + j];
+    }
+    const float * row = f.state_src + f.state_rows[0] * f.state_row_stride + c * (int64_t) (d_conv - 1);
+#pragma unroll
+    for (size_t j = 0; j < d_conv - 1; j++) {
+        window[j] = row[j];
+    }
+#pragma unroll
+    for (int t = 0; t < GGML_CUDA_SSM_CONV_STATE_MAX_T; t++) {
+        if (t < n_t) {
+            window[d_conv - 1 + t] = f.x[t * f.x_stride_t + c * f.x_stride_c];
+        }
+    }
+
+    float b = bias != nullptr ? bias[c] : 0.0f;
+
+#pragma unroll
+    for (int i = 0; i < GGML_CUDA_SSM_CONV_STATE_MAX_T; i++) {
+        if (i < n_t) {
+            float sumf = 0.0f;
+#pragma unroll
+            for (size_t j = 0; j < d_conv; j++) {
+                sumf += window[i + j] * w[j];
+            }
+            sumf += b;
+            y_block[i * stride_y + tid] = apply_silu ? ggml_cuda_op_silu_single(sumf) : sumf;
+        }
+    }
+
+    for (int s = 0; s < f.n_snap; s++) {
+        float * out = f.snap_dst[s] + c * (int64_t) (d_conv - 1);
+#pragma unroll
+        for (int t = 0; t < GGML_CUDA_SSM_CONV_STATE_MAX_T + 1; t++) {
+            if (t == f.snap_start[s]) {
+#pragma unroll
+                for (size_t j = 0; j < d_conv - 1; j++) {
+                    out[j] = window[t + j];
+                }
+            }
+        }
+    }
+}
+
+void ggml_cuda_op_ssm_conv_state(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * bias_add_node,
+                                 ggml_tensor * silu_dst, const ggml_cuda_ssm_conv_state_fusion & fusion) {
+    const struct ggml_tensor * src1 = dst->src[1];  // conv1d.weight
+    const bool fuse_bias = bias_add_node != nullptr;
+    const bool fuse_silu = silu_dst != nullptr;
+    GGML_ASSERT(!fuse_bias || fuse_silu);
+    const struct ggml_tensor * bias = fuse_bias ? (bias_add_node->src[0] == dst ? bias_add_node->src[1] : bias_add_node->src[0]) : nullptr;
+    const struct ggml_tensor * out  = fuse_silu ? silu_dst : dst;
+
+    const int64_t nc  = src1->ne[0];
+    const int64_t nr  = dst->src[0]->ne[1];
+    const int64_t n_t = out->ne[1];
+    GGML_ASSERT(out->ne[0] == nr && out->ne[2] == 1 && nc == 4 && n_t <= GGML_CUDA_SSM_CONV_STATE_MAX_T);
+    GGML_ASSERT(src1->nb[0] == sizeof(float) && out->type == GGML_TYPE_F32);
+
+    const int threads = 128;
+    GGML_ASSERT(nr % threads == 0);
+    const dim3 blocks(1, nr / threads, 1);
+    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks, threads, 0, ctx.stream());
+    const float * bias_d = fuse_bias ? (const float *) bias->data : nullptr;
+    if (fuse_silu) {
+        ggml_cuda_kernel_launch(ssm_conv_state_f32<true, 128, 4>, launch_params, fusion, (const float *) src1->data,
+                                bias_d, (int) src1->nb[1], (float *) out->data, (int) out->nb[0], (int) out->nb[1], n_t);
+    } else {
+        ggml_cuda_kernel_launch(ssm_conv_state_f32<false, 128, 4>, launch_params, fusion, (const float *) src1->data,
+                                bias_d, (int) src1->nb[1], (float *) out->data, (int) out->nb[0], (int) out->nb[1], n_t);
+    }
+}
