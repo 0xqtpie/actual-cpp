@@ -3648,6 +3648,51 @@ static bool ggml_cuda_can_fuse_add_softplus_mul(const ggml_cgraph * cgraph, int 
     return (mul->data == x->data || !overlaps(mul, x)) && !overlaps(mul, bias) && !overlaps(mul, w);
 }
 
+// ADD whose result feeds RMS_NORM -> MUL(weight) as well as later nodes (a residual stream): one launch
+// computes the sum, stores it for the later consumers and produces the normalized product
+static bool ggml_cuda_can_fuse_add_rms_norm(const ggml_cgraph * cgraph, int i) {
+    if (i + 2 >= cgraph->n_nodes) {
+        return false;
+    }
+    const ggml_tensor * add  = cgraph->nodes[i];
+    const ggml_tensor * norm = cgraph->nodes[i + 1];
+    const ggml_tensor * mul  = cgraph->nodes[i + 2];
+    if (add->op != GGML_OP_ADD || norm->op != GGML_OP_RMS_NORM || mul->op != GGML_OP_MUL || norm->src[0] != add ||
+        (mul->src[0] != norm && mul->src[1] != norm)) {
+        return false;
+    }
+    if (!ggml_cuda_can_fuse(cgraph, i + 1, { GGML_OP_RMS_NORM, GGML_OP_MUL }, {})) {
+        return false;
+    }
+    const ggml_tensor * a = add->src[0];
+    const ggml_tensor * b = add->src[1];
+    const ggml_tensor * w = mul->src[0] == norm ? mul->src[1] : mul->src[0];
+    for (const ggml_tensor * t : { add, a, b, mul, w }) {
+        if (t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t) || t->data == nullptr) {
+            return false;
+        }
+    }
+    if (!ggml_are_same_shape(add, a) || !ggml_are_same_shape(add, b) || !ggml_are_same_shape(add, mul) ||
+        add->ne[2] != 1 || add->ne[3] != 1 || w->ne[0] != add->ne[0] || w->ne[2] != 1 || w->ne[3] != 1 ||
+        add->ne[1] % w->ne[1] != 0 || add->ne[0] > INT_MAX || add->ne[1] > INT_MAX) {
+        return false;
+    }
+    // each block reads its row of a and b before the reduction barrier and writes that row afterwards, so the
+    // outputs may alias an input exactly (the allocator's in-place reuse) but not partially
+    const auto unsafe = [](const ggml_tensor * x, const ggml_tensor * y) {
+        const char * xs = (const char *) x->data;
+        const char * ys = (const char *) y->data;
+        return xs != ys && xs < ys + ggml_nbytes(y) && ys < xs + ggml_nbytes(x);
+    };
+    const auto overlaps = [](const ggml_tensor * x, const ggml_tensor * y) {
+        const char * xs = (const char *) x->data;
+        const char * ys = (const char *) y->data;
+        return xs < ys + ggml_nbytes(y) && ys < xs + ggml_nbytes(x);
+    };
+    return !unsafe(mul, a) && !unsafe(mul, b) && !unsafe(add, a) && !unsafe(add, b) && !overlaps(mul, add) &&
+           !overlaps(mul, w) && !overlaps(add, w);
+}
+
 // try_fuse result: node i fully handled (by a launch or by elision) and no further nodes consumed
 static constexpr int GGML_CUDA_FUSE_NODE_ELIDED = -1;
 
@@ -4523,6 +4568,11 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
 
     if (ggml_cuda_can_fuse_add_softplus_mul(cgraph, i)) {
         ggml_cuda_op_add_softplus_mul(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2]);
+        return 2;
+    }
+
+    if (cuda_ctx->stream_context().concurrent_events.empty() && ggml_cuda_can_fuse_add_rms_norm(cgraph, i)) {
+        ggml_cuda_op_add_rms_norm_fused(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2]);
         return 2;
     }
 

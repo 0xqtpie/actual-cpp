@@ -185,7 +185,7 @@ void ggml_cuda_op_rms_norm_silu_gate(ggml_backend_cuda_context & ctx, const ggml
 }
 
 template <int block_size, int columns = 0>
-static __global__ void add_rms_norm_mul_f32(const float * x, const float * y, const float * weight,
+static __global__ void add_rms_norm_mul_prefill_f32(const float * x, const float * y, const float * weight,
                                            float * residual, float * dst, int ncols, float eps) {
     if constexpr (columns > 0) {
         ncols = columns;
@@ -230,13 +230,51 @@ void ggml_cuda_op_add_rms_norm_mul(ggml_backend_cuda_context & ctx, ggml_tensor 
     float * r = (float *) residual->data;
     float * out = (float *) dst->data;
     if (ncols == 5120) {
-        add_rms_norm_mul_f32<1024, 5120><<<nrows, 1024, 32*sizeof(float), ctx.stream()>>>(x, y, w, r, out, ncols, eps);
+        add_rms_norm_mul_prefill_f32<1024, 5120><<<nrows, 1024, 32*sizeof(float), ctx.stream()>>>(x, y, w, r, out, ncols, eps);
     } else if (ncols < 1024) {
-        add_rms_norm_mul_f32<256><<<nrows, 256, 32*sizeof(float), ctx.stream()>>>(x, y, w, r, out, ncols, eps);
+        add_rms_norm_mul_prefill_f32<256><<<nrows, 256, 32*sizeof(float), ctx.stream()>>>(x, y, w, r, out, ncols, eps);
     } else {
-        add_rms_norm_mul_f32<1024><<<nrows, 1024, 32*sizeof(float), ctx.stream()>>>(x, y, w, r, out, ncols, eps);
+        add_rms_norm_mul_prefill_f32<1024><<<nrows, 1024, 32*sizeof(float), ctx.stream()>>>(x, y, w, r, out, ncols, eps);
     }
     CUDA_CHECK(cudaGetLastError());
+}
+
+// residual ADD followed by RMS_NORM * weight: same arithmetic as k_bin_bcast(op_add) then
+// rms_norm_f32<block_size, true>, with the sum kept in a register between the two
+template <int block_size>
+static __global__ void add_rms_norm_mul_f32(const float * a, const float * b, float * sum_dst, float * dst,
+                                            const int ncols, const float eps, const float * mul,
+                                            const int64_t mul_stride_row, const uint3 mul_ncols_packed,
+                                            const uint3 mul_nrows_packed) {
+    ggml_cuda_pdl_lc();
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+
+    a       += int64_t(row)*ncols;
+    b       += int64_t(row)*ncols;
+    sum_dst += int64_t(row)*ncols;
+    dst     += int64_t(row)*ncols;
+    mul     += fastmodulo(row, mul_nrows_packed) * mul_stride_row;
+
+    float tmp = 0.0f;
+
+    ggml_cuda_pdl_sync();
+    for (int col = tid; col < ncols; col += block_size) {
+        const float xi = a[col] + b[col];
+        sum_dst[col] = xi;
+        tmp += xi * xi;
+    }
+
+    extern __shared__ float s_sum[];
+    tmp = block_reduce<block_reduce_method::SUM, block_size>(tmp, s_sum);
+
+    const float mean = tmp / ncols;
+    const float scale = rsqrtf(mean + eps);
+
+    for (int col = tid; col < ncols; col += block_size) {
+        const int mul_col = fastmodulo(col, mul_ncols_packed);
+        dst[col]          = scale * sum_dst[col] * mul[mul_col];
+    }
 }
 
 template <int block_size>
@@ -809,4 +847,35 @@ void ggml_cuda_op_l2_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int64_t s03 = nb03 / ts0;
 
     l2_norm_f32_cuda(src0_d, dst_d, ne00, ne01, ne02, ne03, s01, s02, s03, eps, stream);
+}
+
+void ggml_cuda_op_add_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * add, ggml_tensor * rms_norm,
+                                     ggml_tensor * mul_tensor) {
+    float eps = 0.0f;
+    memcpy(&eps, rms_norm->op_params, sizeof(float));
+    GGML_ASSERT(eps >= 0.0f);
+    const ggml_tensor * mul_src = mul_tensor->src[0] == rms_norm ? mul_tensor->src[1] : mul_tensor->src[0];
+
+    const int ncols = (int) add->ne[0];
+    const int nrows = (int) add->ne[1];
+    const dim3 blocks_num(nrows, 1, 1);
+    const uint3 mul_ncols_packed = init_fastdiv_values((uint32_t) mul_src->ne[0]);
+    const uint3 mul_nrows_packed = init_fastdiv_values((uint32_t) mul_src->ne[1]);
+    const int64_t mul_stride_row = mul_src->nb[1] / sizeof(float);
+    const float * a = (const float *) add->src[0]->data;
+    const float * b = (const float *) add->src[1]->data;
+    float * sum_dst = (float *) add->data;
+    float * dst     = (float *) mul_tensor->data;
+    const float * mul = (const float *) mul_src->data;
+    if (ncols < 1024) {
+        const dim3 block_dims(256, 1, 1);
+        const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params{blocks_num, block_dims, 32 * sizeof(float), ctx.stream()};
+        ggml_cuda_kernel_launch(add_rms_norm_mul_f32<256>, launch_params, a, b, sum_dst, dst, ncols, eps, mul,
+                                mul_stride_row, mul_ncols_packed, mul_nrows_packed);
+    } else {
+        const dim3 block_dims(1024, 1, 1);
+        const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params{blocks_num, block_dims, 32 * sizeof(float), ctx.stream()};
+        ggml_cuda_kernel_launch(add_rms_norm_mul_f32<1024>, launch_params, a, b, sum_dst, dst, ncols, eps, mul,
+                                mul_stride_row, mul_ncols_packed, mul_nrows_packed);
+    }
 }
