@@ -9320,6 +9320,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {d_conv - 1 + 64, d_inner, 4, 1}, {d_conv, d_inner, 1, 1}));
         }
     }
+    // decode-stack: conv-state snapshot (register-resident, ssm_conv_state_f32) boundary
+    // positions with two sequences (commit 37b894dc0): first token of the conv window
+    // (n_tokens=1) and a full snapshot window (n_tokens=4 == d_conv)
+    test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {4, 1024, 2, 1}, {4, 1024, 1, 1})); // snapshot window start, 2 seqs
+    test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {7, 1024, 2, 1}, {4, 1024, 1, 1})); // full snapshot window (n_t=4), 2 seqs
 
     // fused ssm_conv + (optional) bias_add + silu. The bias-only graph (no silu) is intentionally
     // not tested since there's no fusion for that pattern in ggml_cuda_can_fuse.
@@ -10377,6 +10382,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 128, 128, 1, 1, false, false, 1, true));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 128, 200, 2, 2, false, false, 1, true));
+    // decode-stack: bracket the GGML_CUDA_GDN_CHUNKED_MIN_TOKENS=128 chunked-prefill refusal
+    // boundary (127/128/129) and decode sizes (1/5) with the decode-side state gather, in
+    // both single- and multi-sequence modes (commit 015628fa5)
+    for (int64_t n_tokens : {1, 5, 127, 128, 129}) {
+        test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 128, n_tokens, 1));
+        test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 128, n_tokens, 2));
+    }
     for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_I8, GGML_TYPE_I16, GGML_TYPE_I32}) {
         for (int64_t lead : {1, 3, 31, 32, 33}) {
             test_cases.emplace_back(new test_concat(type, {lead, 37, 2, 3}, 35, 0, 16));
