@@ -641,6 +641,8 @@ struct common_params {
     bool    cache_idle_slots    = true;  // save and clear idle slots upon starting a new task
     int32_t n_ctx_checkpoints   = 32;    // max number of context checkpoints per slot
     int32_t checkpoint_min_step = 8192;  // minimum spacing between context checkpoints
+    int32_t n_prefill_decode_cap = 0;    // max prompt tokens per step while any slot decodes (0 = no cap, -1 = n_ubatch)
+    int32_t n_prefill_min_chunk  = 128;  // smallest prompt chunk started for a slot when the budget is short
     int32_t cache_ram_mib       = 8192;  // -1 = no limit, 0 - disable, 1 = 1 MiB, etc.
     size_t  cache_ram_bytes     = 0;     // exact byte limit when nonzero (overrides cache_ram_mib)
 

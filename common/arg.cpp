@@ -1752,6 +1752,26 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CHECKPOINT_MIN_SPACING_NT").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--prefill-decode-cap"}, "N",
+        string_format("max prompt tokens processed per step while any slot is decoding (default: %d, 0 = no cap, -1 = n_ubatch)", params.n_prefill_decode_cap),
+        [](common_params & params, int value) {
+            if (value < -1) {
+                throw std::invalid_argument("prefill-decode-cap must be -1, 0 or positive");
+            }
+            params.n_prefill_decode_cap = value;
+        }
+    ).set_env("LLAMA_ARG_PREFILL_DECODE_CAP").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--prefill-min-chunk"}, "N",
+        string_format("smallest prompt chunk started for a request when the step budget is short (default: %d)", params.n_prefill_min_chunk),
+        [](common_params & params, int value) {
+            if (value < 1) {
+                throw std::invalid_argument("prefill-min-chunk must be positive");
+            }
+            params.n_prefill_min_chunk = value;
+        }
+    ).set_env("LLAMA_ARG_PREFILL_MIN_CHUNK").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"-cram", "--cache-ram"}, "N",
         string_format("set the maximum cache size in MiB (default: %d, -1 - no limit, 0 - disable)"
             "[(more info)](https://github.com/ggml-org/llama.cpp/pull/16391)", params.cache_ram_mib),

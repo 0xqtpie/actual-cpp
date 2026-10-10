@@ -1,4 +1,5 @@
 #include "server-context.h"
+#include "server-prefill-budget.h"
 #include "server-chat.h"
 #include "server-common.h"
 #include "server-http.h"
@@ -3728,20 +3729,24 @@ private:
         // next, batch any pending prompts without exceeding n_batch
         if (params_base.cont_batching || batch.size() == 0) {
             bool add_ok = true; // false means the batch is full, skip remaining slots
-            auto * prompt_reference = slot_batched;
-            const auto n_prefilling = std::count_if(slots.begin(), slots.end(), [&](server_slot & slot) {
-                if (slot.state != SLOT_STATE_PROCESSING_PROMPT && slot.state != SLOT_STATE_STARTED) {
-                    return false;
-                }
-                if (!prompt_reference) {
-                    prompt_reference = &slot;
-                }
-                return prompt_reference->can_batch_with(slot);
-            });
-            const int32_t prompt_budget = std::max<int32_t>(1,
-                (n_batch - batch.size()) / std::max<int32_t>(1, n_prefilling));
 
-            iterate(slots, [&](server_slot & slot) {
+            auto budget = server_prefill_budget::make(n_batch, batch.size(),
+                params_base.n_prefill_decode_cap < 0 ? n_ubatch : params_base.n_prefill_decode_cap,
+                std::min<int32_t>(n_ubatch, params_base.n_prefill_min_chunk));
+
+            // prompts are served oldest request first
+            std::vector<server_slot *> order;
+            order.reserve(slots.size());
+            for (auto & slot : slots) {
+                order.push_back(&slot);
+            }
+            std::stable_sort(order.begin(), order.end(), [](const server_slot * a, const server_slot * b) {
+                const int64_t ia = a->task ? a->task->id : INT64_MAX;
+                const int64_t ib = b->task ? b->task->id : INT64_MAX;
+                return ia < ib;
+            });
+
+            iterate(order, [&](server_slot & slot) {
                 if (!add_ok || batch.size() >= n_batch) {
                     return; // batch is full, skip remaining slots
                 }
@@ -3763,6 +3768,15 @@ private:
 
                 // this slot still has a prompt to be processed
                 if (slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_STARTED) {
+                    // older prompts used this step's budget; wait for the next step
+                    // (a new task's cached prefix is not known yet, so assume the whole prompt remains)
+                    const int32_t remaining_est = slot.state == SLOT_STATE_STARTED
+                        ? slot.task->n_tokens()
+                        : slot.task->n_tokens() - slot.prompt.n_tokens();
+                    if (slot.can_split() && budget.grant(remaining_est) == 0) {
+                        return;
+                    }
+
                     const auto & input_tokens = slot.task->tokens;
 
                     // used to determine the number of tokens added to the batch for the current slot
@@ -4138,9 +4152,11 @@ private:
                     const auto last_user_pos = spans.last_user_message_pos();
 
                     // add prompt tokens for processing in the current batch
-                    const int32_t slot_batch_end = slot.can_split()
-                        ? std::min<int32_t>(n_batch, n_tokens_prev + prompt_budget)
-                        : n_batch;
+                    int32_t slot_batch_end = n_batch;
+                    if (slot.can_split()) {
+                        const int32_t granted = budget.grant(slot.task->n_tokens() - slot.prompt.n_tokens());
+                        slot_batch_end = std::min<int32_t>(n_batch, n_tokens_prev + std::max<int32_t>(1, granted));
+                    }
                     while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < slot_batch_end) {
                         // get next token to process
                         llama_token cur_tok = input_tokens[slot.prompt.n_tokens()];
@@ -4201,6 +4217,7 @@ private:
 
                     // the number of tokens added to the batch for the current slot
                     const auto n_tokens_cur = batch.size() - n_tokens_prev;
+                    budget.consume(n_tokens_cur);
 
                     const auto n_tokens_start = slot.prompt.n_tokens() - n_tokens_cur;
 
