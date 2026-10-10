@@ -933,9 +933,17 @@ static __device__ __forceinline__ float vec_dot_q4_K_q8_1(
     const int j  = bq8_offset/2;
     const int jm = j & 1;
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == GGML_CUDA_CC_BLACKWELL
+    const uint32_t * words = reinterpret_cast<const uint32_t *>(scales);
+    const uint32_t shift = 16 * jm;
+    const uint32_t s0 = (words[0] >> shift) & 0xffff;
+    const uint32_t s2 = (words[1] >> shift) & 0xffff;
+    const uint32_t s4 = (words[2] >> shift) & 0xffff;
+#else
     const uint32_t s0 = scales[jm + 0];
     const uint32_t s2 = scales[jm + 2];
     const uint32_t s4 = scales[jm + 4];
+#endif
 
     const uint32_t hi = (uint32_t) -(int32_t) (j >= 2);
 
