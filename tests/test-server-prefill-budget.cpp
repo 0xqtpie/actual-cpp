@@ -81,6 +81,19 @@ int main() {
         CHECK_EQ(b.grant(0), 0);
         CHECK_EQ(b.grant(-5), 0);
     }
+    // defer: nothing remaining is never deferred (empty prompt on a BOS-less vocab must reach its release path)
+    {
+        auto b = server_prefill_budget::make(2048, 0, 0, 128);
+        b.consume(2000);
+        CHECK_EQ(b.defer(true, 0), 0);
+        CHECK_EQ(b.defer(true, -1), 0);
+        CHECK_EQ(b.defer(true, 16000), 1);   // leftover 48 < min chunk, long prompt waits
+        CHECK_EQ(b.defer(true, 40), 0);      // fits in the leftover
+        CHECK_EQ(b.defer(false, 16000), 0);  // non-splittable slots are never deferred
+        auto full = server_prefill_budget::make(2048, 2048, 0, 128);
+        CHECK_EQ(full.defer(true, 0), 0);
+        CHECK_EQ(full.defer(true, 10), 1);
+    }
     // every token of a set of prompts is eventually scheduled, oldest finishing first
     {
         std::vector<int> rem = {5000, 3000, 9000, 200};

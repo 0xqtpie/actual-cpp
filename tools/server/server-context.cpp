@@ -3773,7 +3773,7 @@ private:
                     const int32_t remaining_est = slot.state == SLOT_STATE_STARTED
                         ? slot.task->n_tokens()
                         : slot.task->n_tokens() - slot.prompt.n_tokens();
-                    if (slot.can_split() && budget.grant(remaining_est) == 0) {
+                    if (budget.defer(slot.can_split(), remaining_est)) {
                         return;
                     }
 

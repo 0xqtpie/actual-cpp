@@ -43,4 +43,11 @@ struct server_prefill_budget {
     }
 
     void consume(int32_t n) { used += n; }
+
+    // true = leave this slot for the next step. A slot with nothing left to
+    // prefill (e.g. an empty prompt on a vocab without BOS) is never deferred,
+    // so the caller still reaches its release/finish path.
+    bool defer(bool can_split, int32_t remaining) const {
+        return can_split && remaining > 0 && grant(remaining) == 0;
+    }
 };
