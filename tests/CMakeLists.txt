@@ -372,6 +372,10 @@ if (LLAMA_TESTS_INSTALL)
     install(TARGETS test-server-task RUNTIME)
 endif()
 llama_test(test-server-task)
+
+add_executable(test-server-prefill-budget test-server-prefill-budget.cpp)
+target_include_directories(test-server-prefill-budget PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+llama_test(test-server-prefill-budget)
 llama_build_and_test(
     test-peg-parser.cpp
     peg-parser/simple-tokenize.cpp
