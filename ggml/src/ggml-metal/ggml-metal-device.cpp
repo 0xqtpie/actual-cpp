@@ -767,6 +767,11 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
 
     const bool bc_inp = op->src[0]->ne[0] % 32 != 0;
 
+    // The tensor-API matmul2d path: a static K tile is only safe when K is a
+    // multiple of the tile width; otherwise fall back to the clamped
+    // dynamic-K path (see kernels/mul_mm.metal).
+    const bool k_aligned = op->src[0]->ne[0] % 32 == 0;
+
     constexpr int NRA = SZ_SIMDGROUP * N_MM_BLOCK_Y * N_MM_SIMD_GROUP_Y;
     constexpr int NRB = SZ_SIMDGROUP * N_MM_BLOCK_X * N_MM_SIMD_GROUP_X;
 
@@ -783,19 +788,20 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
     const int16_t r3   = (int16_t) (ne13 / op->src[0]->ne[3]);
 
     snprintf(base, 256, "kernel_mul_mm_%s_%s", ggml_type_name(tsrc0), ggml_type_name(tsrc1));
-    snprintf(name, 256, "%s_bci=%d_bco=%d_ne12=%d_ne13=%d_r2=%d_r3=%d",
-             base, bc_inp, bc_out, ne12, ne13, r2, r3);
+    snprintf(name, 256, "%s_bci=%d_bco=%d_ne12=%d_ne13=%d_r2=%d_r3=%d_ka=%d",
+             base, bc_inp, bc_out, ne12, ne13, r2, r3, k_aligned);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
         ggml_metal_cv_t cv = ggml_metal_cv_init();
 
-        ggml_metal_cv_set_bool(cv, bc_inp, FC_MUL_MM + 0);
-        ggml_metal_cv_set_bool(cv, bc_out, FC_MUL_MM + 1);
-        ggml_metal_cv_set_int16(cv, ne12,  FC_MUL_MM + 2);
-        ggml_metal_cv_set_int16(cv, ne13,  FC_MUL_MM + 3);
-        ggml_metal_cv_set_int16(cv, r2,    FC_MUL_MM + 4);
-        ggml_metal_cv_set_int16(cv, r3,    FC_MUL_MM + 5);
+        ggml_metal_cv_set_bool (cv, bc_inp,     FC_MUL_MM + 0);
+        ggml_metal_cv_set_bool (cv, bc_out,     FC_MUL_MM + 1);
+        ggml_metal_cv_set_int16(cv, ne12,       FC_MUL_MM + 2);
+        ggml_metal_cv_set_int16(cv, ne13,       FC_MUL_MM + 3);
+        ggml_metal_cv_set_int16(cv, r2,         FC_MUL_MM + 4);
+        ggml_metal_cv_set_int16(cv, r3,         FC_MUL_MM + 5);
+        ggml_metal_cv_set_bool (cv, k_aligned,  FC_MUL_MM + 6);
 
         res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
 

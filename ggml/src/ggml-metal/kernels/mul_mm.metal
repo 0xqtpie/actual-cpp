@@ -7,9 +7,81 @@ constant short FC_mul_mm_ne12  [[function_constant(FC_MUL_MM + 2)]];
 constant short FC_mul_mm_ne13  [[function_constant(FC_MUL_MM + 3)]];
 constant short FC_mul_mm_r2    [[function_constant(FC_MUL_MM + 4)]];
 constant short FC_mul_mm_r3    [[function_constant(FC_MUL_MM + 5)]];
+constant bool FC_mul_mm_k_aligned [[function_constant(FC_MUL_MM + 6)]];
 
 // each block_q contains 16*nl weights
 #ifdef GGML_METAL_HAS_TENSOR
+// Load + dequantize the A tile for the K-block starting at loop_k into threadgroup
+// memory, zero-padding partial K blocks and rows beyond M (shared by the static-K
+// and dynamic-K matmul2d paths of kernel_mul_mm).
+template<
+    typename SA, typename SA_4x4,
+    typename block_q, short nl, void (*dequantize_func)(device const block_q *, short, thread SA_4x4 &),
+    typename T0, typename T0_4x4>
+METAL_FUNC void ggml_mul_mm_load_tile_a(
+        device const char * srcA,
+        constant ggml_metal_kargs_mul_mm & args,
+        threadgroup SA * sa,
+        uint64_t offset0,
+        int ra, int loop_k, int K, int M,
+        ushort tiitg) {
+    constexpr int A_WORK_ITEMS = (SZ_SIMDGROUP * N_MM_BLOCK_Y * N_MM_SIMD_GROUP_Y) * N_MM_NK;
+    constexpr int NUM_THREADS  = N_SIMDWIDTH * N_MM_SIMD_GROUP_X * N_MM_SIMD_GROUP_Y;
+
+    for (int work = tiitg; work < A_WORK_ITEMS; work += NUM_THREADS) {
+        const int row = work / N_MM_NK;
+        const int k_chunk = work % N_MM_NK;
+        const int k_pos = loop_k + k_chunk * 16;
+        const short k_base = k_chunk * 16;
+
+        // Bounds check: skip device read if row is out of matrix bounds
+        if (ra + row < M) {
+            if (is_same<T0_4x4, block_q>::value && FC_mul_mm_bc_inp) {
+                // Element-wise reads when K is not aligned (nb01 not aligned for half4x4/float4x4).
+                // MSL spec Table 2.5: half4x4 requires 8-byte alignment. When K is odd,
+                // nb01 = K*2 is not 8-byte aligned, so odd-row pointers are misaligned.
+                // Mirrors the legacy kernel's existing guard.
+                device const T0 * row_ptr = (device const T0 *)(srcA + args.nb01 * (ra + row) + offset0);
+
+                FOR_UNROLL (short i = 0; i < 16; i++) {
+                    sa[row * N_MM_NK_TOTAL + (k_base + i)] = (k_pos + i < K) ? (SA) row_ptr[k_pos + i] : (SA)0;
+                }
+            } else {
+                const int block_idx = k_pos / (16 * nl);
+                const short il = (k_pos / 16) % nl;
+
+                device const block_q * row_ptr = (device const block_q *)(srcA + args.nb01 * (ra + row) + offset0);
+
+                SA_4x4 temp_a;
+                dequantize_func(row_ptr + block_idx, il, temp_a);
+
+                FOR_UNROLL (short i = 0; i < 16; i++) {
+                    // Zero-pad A for K positions beyond valid range (handles partial K iterations)
+                    sa[row * N_MM_NK_TOTAL + (k_base + i)] = (k_pos + i < K) ? temp_a[i/4][i%4] : (SA)0;
+                }
+            }
+        } else {
+            // Zero-pad rows beyond matrix bounds
+            FOR_UNROLL (short i = 0; i < 16; i++) {
+                sa[row * N_MM_NK_TOTAL + (k_base + i)] = (SA)0;
+            }
+        }
+    }
+}
+
+template <typename C_T>
+METAL_FUNC void ggml_mul_mm_store_tile_c(
+        thread C_T & cT,
+        device char * dst,
+        int im, int M, int N, int ra, int rb) {
+    // Store result tile to output matrix (with batch offset)
+    // cT.store handles bounds checking via tD's extents (M, N)
+    device float * dstBatch = (device float *)dst + im * N * M;
+
+    auto tD = tensor(dstBatch, dextents<int32_t, 2>(M, N), array<int, 2>({1, M}));
+    cT.store(tD.slice(ra, rb));
+}
+
 template<
     typename SA, typename SA_4x4, typename SA_8x8,
     typename SB, typename SB_2x4, typename SB_8x8,
@@ -50,10 +122,6 @@ kernel void kernel_mul_mm(
     // Threadgroup memory for dequantized A tile only
     threadgroup SA * sa = (threadgroup SA *)(shmem);
 
-    // Work-item count for A loading
-    constexpr int A_WORK_ITEMS = NRA * N_MM_NK;
-    constexpr int NUM_THREADS = N_SIMDWIDTH * N_MM_SIMD_GROUP_X * N_MM_SIMD_GROUP_Y;
-
     // tA wraps threadgroup memory
     auto tA = tensor(sa, dextents<int32_t, 2>(N_MM_NK_TOTAL, NRA));
 
@@ -62,10 +130,42 @@ kernel void kernel_mul_mm(
     const int strideB = args.nb11 / sizeof(T1);
     auto tB = tensor(ptrB, dextents<int32_t, 2>(K, N), array<int, 2>({1, strideB}));
 
-    // Configure matmul operation
-    // note: K is dynamic_extent (clamped to the valid range in PHASE 2), since a static
-    //       N_MM_NK_TOTAL K tile would read src1 out of bounds when K % N_MM_NK_TOTAL != 0
-    // ref: https://github.com/ggml-org/llama.cpp/pull/27064
+    if (FC_mul_mm_k_aligned) {
+        // Static-K matmul2d descriptor: K is a compile-time constant here, so
+        // the MPP op specializes its tile shape without runtime extent math.
+        // Correct only when K % N_MM_NK_TOTAL == 0, which the host guarantees
+        // via the function constant.
+        mpp::tensor_ops::matmul2d<
+            mpp::tensor_ops::matmul2d_descriptor(
+                NRB, NRA, N_MM_NK_TOTAL, false, true, true,
+                mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
+            execution_simdgroups<N_MM_SIMD_GROUP_X * N_MM_SIMD_GROUP_Y>> mm_aligned;
+
+        auto cT = mm_aligned.get_destination_cooperative_tensor<decltype(tB), decltype(tA), float>();
+
+        for (int loop_k = 0; loop_k < K; loop_k += N_MM_NK_TOTAL) {
+            ggml_mul_mm_load_tile_a<SA, SA_4x4, block_q, nl, dequantize_func, T0, T0_4x4>(
+                    srcA, args, sa, offset0, ra, loop_k, K, M, tiitg);
+
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            auto mA = tA.slice(0, 0);
+            auto mB = tB.slice(loop_k, rb);
+
+            mm_aligned.run(mB, mA, cT);
+
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        ggml_mul_mm_store_tile_c(cT, dst, im, M, N, ra, rb);
+
+        return;
+    }
+
+    // Dynamic-K path (K not a multiple of N_MM_NK_TOTAL): the K extent of the
+    // matmul2d op must be derived from the operand tensors and clamped per
+    // iteration, otherwise the last partial K tile reads src1 out of bounds
+    // (MSL spec 2.22.2). Ref: https://github.com/ggml-org/llama.cpp/pull/27064
     mpp::tensor_ops::matmul2d<
         mpp::tensor_ops::matmul2d_descriptor(
             NRB, NRA, static_cast<int>(dynamic_extent), false, true, true,
@@ -76,46 +176,8 @@ kernel void kernel_mul_mm(
 
     // Accumulate partial results over K dimension
     for (int loop_k = 0; loop_k < K; loop_k += N_MM_NK_TOTAL) {
-        // === PHASE 1: Dequantization of A into threadgroup memory ===
-        for (int work = tiitg; work < A_WORK_ITEMS; work += NUM_THREADS) {
-            const int row = work / N_MM_NK;
-            const int k_chunk = work % N_MM_NK;
-            const int k_pos = loop_k + k_chunk * 16;
-            const short k_base = k_chunk * 16;
-
-            // Bounds check: skip device read if row is out of matrix bounds
-            if (ra + row < M) {
-                if (is_same<T0_4x4, block_q>::value && FC_mul_mm_bc_inp) {
-                    // Element-wise reads when K is not aligned (nb01 not aligned for half4x4/float4x4).
-                    // MSL spec Table 2.5: half4x4 requires 8-byte alignment. When K is odd,
-                    // nb01 = K*2 is not 8-byte aligned, so odd-row pointers are misaligned.
-                    // Mirrors the legacy kernel's existing guard.
-                    device const T0 * row_ptr = (device const T0 *)(srcA + args.nb01 * (ra + row) + offset0);
-
-                    FOR_UNROLL (short i = 0; i < 16; i++) {
-                        sa[row * N_MM_NK_TOTAL + (k_base + i)] = (k_pos + i < K) ? (SA) row_ptr[k_pos + i] : (SA)0;
-                    }
-                } else {
-                    const int block_idx = k_pos / (16 * nl);
-                    const short il = (k_pos / 16) % nl;
-
-                    device const block_q * row_ptr = (device const block_q *)(srcA + args.nb01 * (ra + row) + offset0);
-
-                    SA_4x4 temp_a;
-                    dequantize_func(row_ptr + block_idx, il, temp_a);
-
-                    FOR_UNROLL (short i = 0; i < 16; i++) {
-                        // Zero-pad A for K positions beyond valid range (handles partial K iterations)
-                        sa[row * N_MM_NK_TOTAL + (k_base + i)] = (k_pos + i < K) ? temp_a[i/4][i%4] : (SA)0;
-                    }
-                }
-            } else {
-                // Zero-pad rows beyond matrix bounds
-                FOR_UNROLL (short i = 0; i < 16; i++) {
-                    sa[row * N_MM_NK_TOTAL + (k_base + i)] = (SA)0;
-                }
-            }
-        }
+        ggml_mul_mm_load_tile_a<SA, SA_4x4, block_q, nl, dequantize_func, T0, T0_4x4>(
+                srcA, args, sa, offset0, ra, loop_k, K, M, tiitg);
 
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -132,12 +194,7 @@ kernel void kernel_mul_mm(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    // Store result tile to output matrix (with batch offset)
-    // cT.store handles bounds checking via tD's extents (M, N)
-    device float * dstBatch = (device float *)dst + im * N * M;
-
-    auto tD = tensor(dstBatch, dextents<int32_t, 2>(M, N), array<int, 2>({1, M}));
-    cT.store(tD.slice(ra, rb));
+    ggml_mul_mm_store_tile_c(cT, dst, im, M, N, ra, rb);
 }
 
 #else
