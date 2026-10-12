@@ -343,6 +343,7 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     # RS rollback allow-list (llm_arch_supports_rs_rollback); builds its own
     # synthetic fixtures in-process via the test-llama-archs machinery
     llama_build_and_test(test-rs-rollback-exact.cpp)
+    llama_build_and_test(test-rs-window-ngram.cpp)
 endif()
 
 llama_build_and_test(test-chat-peg-parser.cpp peg-parser/simple-tokenize.cpp)

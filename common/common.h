@@ -956,6 +956,9 @@ using common_init_result_ptr = std::unique_ptr<common_init_result>;
 common_init_result_ptr common_init_from_params(common_params & params, bool model_only = false);
 
 struct llama_model_params     common_model_params_to_llama  (      common_params & params);
+// recurrent rollback window widened for ngram-simple copy drafts beside a model drafter, capped by the ubatch
+uint32_t common_rs_window_for_ngram(const common_params & params, uint32_t n_rs_seq);
+
 struct llama_context_params   common_context_params_to_llama(const common_params & params);
 struct ggml_threadpool_params ggml_threadpool_params_from_cpu_params(const common_cpu_params & params);
 

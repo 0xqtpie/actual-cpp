@@ -1481,6 +1481,7 @@ private:
             llama_context_ptr ctx_tgt_fit;
             if (spec_mtp) {
                 auto cparams_tgt_fit = common_context_params_to_llama(candidate);
+                cparams_tgt_fit.n_rs_seq = common_rs_window_for_ngram(candidate, cparams_tgt_fit.n_rs_seq);
                 ctx_tgt_fit.reset(llama_init_from_model(model_tgt_fit.get(), cparams_tgt_fit));
                 if (ctx_tgt_fit == nullptr) {
                     SRV_ERR("%s", "[spec] failed to create target context metadata for MTP measurement\n");
@@ -1647,6 +1648,7 @@ private:
         auto verify_fit_host = [&](common_params & candidate, size_t sidecar_host) {
             auto model_params = common_model_params_to_llama(candidate);
             auto context_params = common_context_params_to_llama(candidate);
+            context_params.n_rs_seq = common_rs_window_for_ngram(candidate, context_params.n_rs_seq);
             std::vector<ggml_backend_dev_t> devices;
             uint32_t hp_ngl = 0;
             uint32_t hp_nct = 0;
@@ -1745,6 +1747,7 @@ private:
                         : nullptr;
                     auto model_params = common_model_params_to_llama(candidate);
                     auto context_params = common_context_params_to_llama(candidate);
+                    context_params.n_rs_seq = common_rs_window_for_ngram(candidate, context_params.n_rs_seq);
                     const common_params_fit_status fit_status = common_fit_params_with_shared_host(
                         candidate.model.path.c_str(), &model_params, &context_params,
                         candidate.tensor_split, candidate.tensor_buft_overrides.data(),
