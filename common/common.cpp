@@ -1475,6 +1475,12 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
             break;
         }
 
+        // ngram-simple copies can run past a drafter's block size; widen the window so they keep rollback too
+        if (cparams.n_rs_seq > 0 &&
+            std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE) != types.end()) {
+            cparams.n_rs_seq = std::max<uint32_t>(cparams.n_rs_seq, params.speculative.ngram_simple.size_m);
+        }
+
         // [TAG_RS_STATE_ROLLBACK_SUPPORT]
         // the trailing (1 + n_rs_seq) tokens of each seq must fit in a single ubatch; a window that
         //   does not fit cannot be split (split_equal would fail every batch with
