@@ -1428,6 +1428,11 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
             if (types[i] == COMMON_SPECULATIVE_TYPE_DRAFT_MTP) {
                 continue;
             }
+            if (types[i] == COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE) {
+                // stateless: accept() is a noop and draft() rereads the whole prompt each step, so there is
+                // no drafter state to roll back; the server caps its drafts at n_rs_seq
+                continue;
+            }
             if (types[i] == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH || types[i] == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK) {
                 // [TAG_RS_STATE_ROLLBACK_SUPPORT]
                 // n_rs_seq was set from the raw, pre-clamp draft.n_max (need_n_rs_seq(),
