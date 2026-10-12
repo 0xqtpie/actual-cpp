@@ -1475,11 +1475,7 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
             break;
         }
 
-        // ngram-simple copies can run past a drafter's block size; widen the window so they keep rollback too
-        if (cparams.n_rs_seq > 0 &&
-            std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE) != types.end()) {
-            cparams.n_rs_seq = std::max<uint32_t>(cparams.n_rs_seq, params.speculative.ngram_simple.size_m);
-        }
+        cparams.n_rs_seq = common_rs_window_for_ngram(params, cparams.n_rs_seq);
 
         // [TAG_RS_STATE_ROLLBACK_SUPPORT]
         // the trailing (1 + n_rs_seq) tokens of each seq must fit in a single ubatch; a window that
@@ -1817,6 +1813,20 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.load_mtp                    = std::find(params.speculative.types.begin(), params.speculative.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
 
     return mparams;
+}
+
+uint32_t common_rs_window_for_ngram(const common_params & params, uint32_t n_rs_seq) {
+    // ngram-simple copies can run past a model drafter's block size; widen the rollback window so long copies keep
+    // rollback too. The widening is optional, so it never exceeds what the effective ubatch can hold (the server caps
+    // drafts at the window) and never turns a config that loaded before into a startup refusal.
+    const auto & types = params.speculative.types;
+    if (n_rs_seq == 0 || std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE) == types.end()) {
+        return n_rs_seq;
+    }
+    const uint32_t n_ubatch_eff = common_effective_n_ubatch((uint32_t) params.n_batch, (uint32_t) params.n_ubatch);
+    const uint32_t ubatch_cap   = n_ubatch_eff > 2 ? n_ubatch_eff - 2 : 0;
+    const uint32_t widened      = std::min<uint32_t>(params.speculative.ngram_simple.size_m, ubatch_cap);
+    return std::max(n_rs_seq, widened);
 }
 
 struct llama_context_params common_context_params_to_llama(const common_params & params) {
