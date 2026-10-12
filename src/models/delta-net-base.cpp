@@ -501,7 +501,12 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state(
 
         const int64_t K = (int64_t) cparams.n_rs_seq + 1;
 
-        for (int64_t t = 1; t <= K; ++t) {
+        // a round rolls back at most n_tokens - 1 positions, so only the newest min(n_tokens, K) slots are ever read,
+        // matching the min(n_seq_tokens, K) state snapshots the GDN op writes
+        const int64_t n_tokens  = conv_input->ne[0] - conv_states->ne[0];
+        const int64_t n_written = std::min<int64_t>(n_tokens, K);
+
+        for (int64_t t = K - n_written + 1; t <= K; ++t) {
             const int64_t s_idx  = std::max<int64_t>(0, conv_input->ne[0] - conv_states->ne[0] - K + t);
             const int64_t s_slot = K - t;
 
