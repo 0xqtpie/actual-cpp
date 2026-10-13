@@ -50,8 +50,8 @@ static aci_batcher * create_batcher(const char * target_path, const char * draft
     std::fprintf(stderr, "speculative mode=%s dspark_status=%s\n", mode.c_str(), status.c_str());
 
     const bool activation_valid = draft_path == nullptr
-        ? mode == "none"
-        : mode == "dspark" && status == "enabled";
+        ? (mode == "none" || mode == "mtp")
+        : (mode == "dspark" && status == "enabled") || (mode == "dflash" && status == "enabled_dflash");
     if (!activation_valid) {
         std::fprintf(stderr, "unexpected DSpark activation state\n");
         aci_batcher_free(batcher);

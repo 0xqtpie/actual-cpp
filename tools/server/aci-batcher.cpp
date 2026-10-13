@@ -431,6 +431,79 @@ static bool aci_batcher_has_local_cuda_device() {
     return false;
 }
 
+static bool gguf_has_tensor(gguf_context * ctx, const char * name) {
+    return gguf_find_tensor(ctx, name) >= 0;
+}
+
+// Plain DFlash / DFlash2 block drafters (no DSpark Markov head) for any target architecture. The target model verifies
+// every drafted token, so the target's quantization does not change outputs and is not restricted.
+static bool model_path_dflash_draft_supported(
+        const std::string & target_path,
+        const std::string & draft_path,
+        uint32_t & block_size,
+        std::string & status) {
+    if (!string_ends_with(target_path, ".gguf") || !string_ends_with(draft_path, ".gguf")) {
+        status = "draft_not_gguf";
+        return false;
+    }
+    gguf_init_params params {};
+    params.no_alloc = true;
+    params.ctx      = nullptr;
+
+    gguf_context * tgt = gguf_init_from_file(target_path.c_str(), params);
+    if (tgt == nullptr) {
+        status = "target_metadata_unreadable";
+        return false;
+    }
+    std::string tgt_arch;
+    uint32_t tgt_embd = 0;
+    uint32_t tgt_layers = 0;
+    size_t tgt_vocab = 0;
+    const bool tgt_ok = gguf_get_string_kv(tgt, "general.architecture", tgt_arch) &&
+        gguf_get_u32_kv(tgt, (tgt_arch + ".embedding_length").c_str(), tgt_embd) &&
+        gguf_get_u32_kv(tgt, (tgt_arch + ".block_count").c_str(), tgt_layers) &&
+        gguf_get_array_size_kv(tgt, "tokenizer.ggml.tokens", GGUF_TYPE_STRING, tgt_vocab);
+    gguf_free(tgt);
+    if (!tgt_ok || tgt_embd == 0 || tgt_layers == 0 || tgt_vocab == 0) {
+        status = "target_metadata_incomplete";
+        return false;
+    }
+
+    gguf_context * ctx = gguf_init_from_file(draft_path.c_str(), params);
+    if (ctx == nullptr) {
+        status = "draft_metadata_unreadable";
+        return false;
+    }
+    std::string arch;
+    uint32_t embd = 0;
+    size_t n_target_layers = 0;
+    uint32_t max_target_layer = 0;
+    size_t vocab = 0;
+    const bool has_arch = gguf_get_string_kv(ctx, "general.architecture", arch);
+    const bool has_block_size = gguf_get_u32_kv(ctx, "dflash.block_size", block_size);
+    const bool meta_ok = gguf_get_u32_kv(ctx, "dflash.embedding_length", embd) &&
+        gguf_get_positive_i32_array_max_kv(ctx, "dflash.target_layers", n_target_layers, max_target_layer) &&
+        gguf_get_array_size_kv(ctx, "tokenizer.ggml.tokens", GGUF_TYPE_STRING, vocab);
+    const bool fc_ok = meta_ok && n_target_layers <= static_cast<size_t>(INT64_MAX / tgt_embd) &&
+        gguf_tensor_has_shape(ctx, "fc.weight", static_cast<int64_t>(n_target_layers * tgt_embd), embd);
+    const bool dspark_head = gguf_has_tensor(ctx, "markov_w1.weight");
+    gguf_free(ctx);
+
+    if (!has_arch || arch != "dflash" || dspark_head) {
+        status = "draft_not_dflash";
+        return false;
+    }
+    if (!has_block_size || block_size < 2) {
+        status = "draft_block_size_invalid";
+        return false;
+    }
+    if (!meta_ok || embd != tgt_embd || vocab != tgt_vocab || max_target_layer > tgt_layers || !fc_ok) {
+        status = "target_draft_incompatible";
+        return false;
+    }
+    return true;
+}
+
 bool aci_batcher_configure_dspark(
         common_params & params,
         const aci_batcher_speculative_options_v1 & options,
@@ -449,6 +522,20 @@ bool aci_batcher_configure_dspark(
     }
     if (!params.rpc_servers.empty()) {
         status = "distributed_execution_unsupported";
+        return false;
+    }
+    uint32_t dflash_block_size = 0;
+    std::string dflash_status;
+    if (model_path_dflash_draft_supported(params.model.path, draft_path, dflash_block_size, dflash_status)) {
+        params.speculative.types = { COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH };
+        params.speculative.draft.mparams.path = draft_path;
+        params.speculative.draft.n_max = static_cast<int32_t>(dflash_block_size - 1);
+        params.speculative.draft.n_min = 0;
+        status = "enabled_dflash";
+        return true;
+    }
+    if (dflash_status != "draft_not_dflash") {
+        status = dflash_status;
         return false;
     }
     if (!has_local_cuda_device) {
@@ -853,6 +940,8 @@ aci_batcher * aci_batcher_init_with_options_v2(
 
     if (dspark_configured && batcher->dspark_status == "enabled") {
         batcher->speculative_mode = "dspark";
+    } else if (dspark_configured && batcher->dspark_status == "enabled_dflash") {
+        batcher->speculative_mode = "dflash";
     } else if (std::find(
             batcher->params.speculative.types.begin(),
             batcher->params.speculative.types.end(),

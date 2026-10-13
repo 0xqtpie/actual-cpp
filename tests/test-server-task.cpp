@@ -633,7 +633,8 @@ struct temporary_gguf_file {
             enum llama_ftype ftype,
             bool dspark_tensors,
             uint32_t block_size = 0,
-            uint32_t embedding_length = 4) {
+            uint32_t embedding_length = 4,
+            bool fc_tensor_only = false) {
         static std::atomic<uint64_t> sequence { 0 };
         path = std::filesystem::temp_directory_path() /
             ("aci-dspark-test-" + std::to_string(sequence.fetch_add(1)) + ".gguf");
@@ -656,7 +657,15 @@ struct temporary_gguf_file {
         }
 
         ggml_context * tensor_ctx = nullptr;
-        if (dspark_tensors) {
+        if (fc_tensor_only) {
+            ggml_init_params init_params {};
+            init_params.mem_size = 8192;
+            tensor_ctx = ggml_init(init_params);
+            ggml_tensor * fc = ggml_new_tensor_2d(
+                tensor_ctx, GGML_TYPE_F32, embedding_length * 2, embedding_length);
+            ggml_set_name(fc, "fc.weight");
+            gguf_add_tensor(gguf, fc);
+        } else if (dspark_tensors) {
             ggml_init_params init_params {};
             init_params.mem_size = 8192;
             tensor_ctx = ggml_init(init_params);
@@ -771,9 +780,10 @@ static void test_aci_batcher_dspark_metadata_is_qualified(testing & t) {
     params.model.path = target.path.string();
     params.n_gpu_layers = -1;
     options.dspark_draft_path = plain_dflash_path.c_str();
-    t.assert_true("plain DFlash metadata is not mistaken for DSpark",
+    t.assert_true("plain DFlash metadata without its fc projection stays disabled",
                   !aci_batcher_configure_dspark(params, options, true, status));
-    t.assert_equal("plain DFlash reports a stable reason", std::string("draft_not_dspark"), status);
+    t.assert_equal("an incomplete DFlash draft reports a stable reason",
+                   std::string("target_draft_incompatible"), status);
 
     const std::string wrong_size_draft_path = wrong_size_draft.path.string();
     options.dspark_draft_path = wrong_size_draft_path.c_str();
@@ -781,6 +791,55 @@ static void test_aci_batcher_dspark_metadata_is_qualified(testing & t) {
                   !aci_batcher_configure_dspark(params, options, true, status));
     t.assert_equal("target and draft mismatch reports a stable reason",
                    std::string("target_draft_incompatible"), status);
+}
+
+static void test_aci_batcher_plain_dflash_is_enabled_on_any_gpu(testing & t) {
+    temporary_gguf_file quantized_target("qwen3", LLAMA_FTYPE_MOSTLY_Q4_K_M, false);
+    temporary_gguf_file dflash("dflash", LLAMA_FTYPE_MOSTLY_BF16, false, 8, 4, true);
+    temporary_gguf_file wrong_width("dflash", LLAMA_FTYPE_MOSTLY_BF16, false, 8, 2, true);
+    temporary_gguf_file dspark("dflash", LLAMA_FTYPE_MOSTLY_BF16, true, 7);
+
+    aci_batcher_speculative_options_v1 options = aci_batcher_default_speculative_options_v1();
+    const std::string dflash_path = dflash.path.string();
+    options.dspark_draft_path = dflash_path.c_str();
+
+    common_params params;
+    params.model.path = quantized_target.path.string();
+    params.n_gpu_layers = -1;
+    std::string status;
+    t.assert_true("a DFlash draft enables on a quantized target without CUDA",
+                  aci_batcher_configure_dspark(params, options, false, status));
+    t.assert_equal("DFlash reports its own status", std::string("enabled_dflash"), status);
+    t.assert_equal("DFlash drafts one less than its block", 7, params.speculative.draft.n_max);
+    t.assert_true("DFlash replaces the speculative type",
+                  params.speculative.types == std::vector<common_speculative_type> {
+                      COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH });
+
+    params = common_params {};
+    params.model.path = quantized_target.path.string();
+    params.n_gpu_layers = 0;
+    t.assert_true("DFlash needs GPU offload",
+                  !aci_batcher_configure_dspark(params, options, true, status));
+    t.assert_equal("CPU-only DFlash reports a stable reason", std::string("gpu_offload_disabled"), status);
+
+    const std::string wrong_path = wrong_width.path.string();
+    options.dspark_draft_path = wrong_path.c_str();
+    params = common_params {};
+    params.model.path = quantized_target.path.string();
+    params.n_gpu_layers = -1;
+    t.assert_true("a DFlash draft for another target width stays disabled",
+                  !aci_batcher_configure_dspark(params, options, false, status));
+    t.assert_equal("width mismatch reports a stable reason", std::string("target_draft_incompatible"), status);
+
+    const std::string dspark_path = dspark.path.string();
+    options.dspark_draft_path = dspark_path.c_str();
+    params = common_params {};
+    params.model.path = quantized_target.path.string();
+    params.n_gpu_layers = -1;
+    t.assert_true("a DSpark draft keeps the DSpark target rules",
+                  !aci_batcher_configure_dspark(params, options, true, status));
+    t.assert_equal("DSpark still rejects quantized targets",
+                   std::string("target_quantization_unqualified"), status);
 }
 
 static void test_prompt_cache_limit_resolution_is_exact(testing & t) {
@@ -1728,6 +1787,7 @@ int main() {
     t.test("ACI batcher DSpark options stay versioned", test_aci_batcher_dspark_options_are_versioned);
     t.test("ACI batcher DSpark policy fails closed", test_aci_batcher_dspark_policy_is_fail_closed);
     t.test("ACI batcher DSpark metadata is qualified", test_aci_batcher_dspark_metadata_is_qualified);
+    t.test("ACI batcher enables plain DFlash on any GPU", test_aci_batcher_plain_dflash_is_enabled_on_any_gpu);
     t.test("prompt cache resolves exact fit limits", test_prompt_cache_limit_resolution_is_exact);
     t.test("prompt cache fit reserve follows host memory domain", test_prompt_cache_fit_reservation_uses_host_memory_domain);
     t.test("sidecar fit reservations follow target device order", test_sidecar_fit_reservations_follow_target_device_order);
