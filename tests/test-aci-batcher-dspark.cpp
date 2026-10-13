@@ -4,6 +4,7 @@
 
 #include <array>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <thread>
 #include <vector>
@@ -139,6 +140,25 @@ int main(int argc, char ** argv) {
         aci_batcher_free(baseline);
         return 1;
     }
+    // Parallel parity is only demanded of the drafter when the target alone is batch-invariant: on CUDA a hybrid
+    // target's own greedy output already changes with batch composition, drafter or not.
+    std::fprintf(stderr, "running four parallel baseline generations\n");
+    bool baseline_batch_invariant = true;
+    {
+        std::array<json, 4> base_parallel;
+        std::vector<std::thread> base_threads;
+        for (size_t i = 0; i < base_parallel.size(); ++i) {
+            base_threads.emplace_back([&, i]() { run_generation(baseline, base_parallel[i]); });
+        }
+        for (std::thread & thread : base_threads) {
+            thread.join();
+        }
+        for (const json & choice : base_parallel) {
+            baseline_batch_invariant = baseline_batch_invariant && choice == baseline_choice;
+        }
+    }
+    std::fprintf(stderr, "baseline batch-invariant under four-way parallel: %s\n",
+                 baseline_batch_invariant ? "yes" : "no");
     aci_batcher_free(baseline);
 
     std::fprintf(stderr, "running DSpark greedy generation\n");
@@ -174,7 +194,7 @@ int main(int argc, char ** argv) {
         thread.join();
     }
     for (size_t i = 0; i < parallel_choices.size(); ++i) {
-        if (!parallel_ok[i] || parallel_choices[i] != baseline_choice) {
+        if (!parallel_ok[i] || (baseline_batch_invariant && parallel_choices[i] != baseline_choice)) {
             std::fprintf(stderr, "parallel greedy output %zu did not match baseline\n", i);
             aci_batcher_free(dspark);
             return 1;
