@@ -10,8 +10,6 @@ file(GLOB LLAMA_MODELS_SOURCES "models/*.cpp")
 
 add_library(llama
             ../include/llama.h
-            ../include/aci_ext.h
-            aci_ext.cpp
             llama.cpp
             llama-adapter.cpp
             llama-arch.cpp

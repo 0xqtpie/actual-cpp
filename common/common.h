@@ -521,6 +521,13 @@ struct common_params {
     std::string rpc_servers;  // comma-separated list of RPC servers (for ring init)
     int rpc_serve_port = 0;       // if > 0, run as RPC server on this port instead of HTTP server
     bool rpc_serve_cache = false; // enable local cache for RPC server mode
+    std::string rpc_serve_cache_dir; // override cache dir for RPC server mode (implies the cache is on)
+
+    // ACI fork (aci-server): engine-side speculative / responses-store
+    // options, see tools/server/aci-policy.h and aci-responses.h
+    std::string aci_dspark_draft;   // --dspark-draft block drafter, qualified at startup
+    bool aci_spec_auto = true;      // --spec-auto: embedded MTP-head auto rule
+    int32_t aci_responses_store_mib = 64; // --responses-store-mib: 0 disables storing
 
     std::set<std::string> model_alias;     // model aliases                                                 // NOLINT
     std::set<std::string> model_tags;      // model tags (informational, not used for routing)              // NOLINT

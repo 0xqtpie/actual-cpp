@@ -435,7 +435,10 @@ json server_task_result_cmpl_final::to_json_oaicompat() {
     if (verbose) {
         res["__verbose"] = to_json_non_oaicompat();
     }
-    if (generation_params.timings_per_token && timings.prompt_n >= 0) {
+    // ACI fork: a final result always reports its engine timings, so a
+    // managing daemon reads prompt/decode phases without changing the
+    // request (timings_per_token only adds them to partial results).
+    if (timings.prompt_n >= 0) {
         res.push_back({"timings", timings.to_json()});
     }
 
@@ -477,7 +480,10 @@ json server_task_result_cmpl_final::to_json_oaicompat_chat() {
     if (verbose) {
         res["__verbose"] = to_json_non_oaicompat();
     }
-    if (generation_params.timings_per_token && timings.prompt_n >= 0) {
+    // ACI fork: a final result always reports its engine timings, so a
+    // managing daemon reads prompt/decode phases without changing the
+    // request (timings_per_token only adds them to partial results).
+    if (timings.prompt_n >= 0) {
         res.push_back({"timings", timings.to_json()});
     }
 
@@ -518,7 +524,8 @@ json server_task_result_cmpl_final::to_json_oaicompat_chat_stream() {
                     usage_json_oaicompat()));
     }
 
-    if (generation_params.timings_per_token && timings.prompt_n >= 0) {
+    // ACI fork: the final chunk always reports engine timings (see above).
+    if (timings.prompt_n >= 0) {
         deltas.back().push_back({"timings", timings.to_json()});
     }
 

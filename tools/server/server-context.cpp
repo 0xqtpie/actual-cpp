@@ -4807,13 +4807,27 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             server_task_type type,
             const json & data,
             const std::vector<raw_buffer> & files,
-            task_response_type res_type) {
+            task_response_type res_type,
+            const std::function<void(const json &)> & on_final) {
     GGML_ASSERT(type == SERVER_TASK_TYPE_COMPLETION || type == SERVER_TASK_TYPE_INFILL);
 
     auto res = create_response();
     auto completion_id = gen_chatcmplid();
     auto & rd = res->rd;
     auto & params = this->params;
+
+    // ACI fork: /v1/responses completion hook (response store); never fails
+    // the response it observes
+    auto emit_final = [&on_final](const json & final_json) {
+        if (!on_final) {
+            return;
+        }
+        try {
+            on_final(final_json);
+        } catch (const std::exception & e) {
+            SRV_WRN("final-result observer failed: %s\n", e.what());
+        }
+    };
 
     res->set_req(&req); // will also set spipe if needed
 
@@ -4912,6 +4926,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             GGML_ASSERT(!arr.empty() && "empty results");
             if (arr.size() == 1) {
                 // if single request, return single object instead of array
+                emit_final(arr[0]);
                 res->ok(arr[0]);
             } else if (res_type == TASK_RESPONSE_TYPE_OAI_CHAT || res_type == TASK_RESPONSE_TYPE_OAI_CMPL) {
                 // if multiple results in OAI format, we need to re-format them
@@ -4957,9 +4972,12 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
         } else {
             res->data = format_oai_sse(first_result_json);
         }
+        if (dynamic_cast<server_task_result_cmpl_final*>(first_result.get()) != nullptr) {
+            emit_final(first_result_json);
+        }
         res->status = 200;
         res->content_type = "text/event-stream";
-        res->set_next([res_this = res.get(), res_type, sse_ping_interval](std::string & output) -> bool {
+        res->set_next([res_this = res.get(), res_type, sse_ping_interval, on_final](std::string & output) -> bool {
             static auto format_error = [](task_response_type res_type, const json & res_json) {
                 if (res_type == TASK_RESPONSE_TYPE_ANTHROPIC) {
                     return format_anthropic_sse({
@@ -5051,6 +5069,15 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                         output = format_oai_resp_sse(res_json);
                     } else {
                         output = format_oai_sse(res_json);
+                    }
+                    if (dynamic_cast<server_task_result_cmpl_final*>(result.get()) != nullptr && on_final) {
+                        // ACI fork: the response-store observer sees the final
+                        // result (for OAI_RESP: the terminal-event array)
+                        try {
+                            on_final(res_json);
+                        } catch (const std::exception & e) {
+                            SRV_WRN("final-result observer failed: %s\n", e.what());
+                        }
                     }
                 }
 
@@ -5197,6 +5224,11 @@ void server_routes::init_routes() {
             }
         }
 
+        // ACI fork: engine prompt-cache / KV-occupancy gauges (aci-engine.cpp)
+        if (aci_metrics) {
+            prometheus << aci_metrics();
+        }
+
         res->headers["Process-Start-Time-Unix"] = std::to_string(res_task->t_start);
         res->content_type = "text/plain; version=0.0.4";
         res->status = 200;
@@ -5328,6 +5360,12 @@ void server_routes::init_routes() {
                 props["chat_template_tool_use"] = tmpl_tools;
             }
         }
+
+        // ACI fork: engine capabilities block (aci-engine.cpp)
+        if (aci_props) {
+            props["aci"] = aci_props();
+        }
+
         res->ok(props);
         return res;
     };
@@ -5506,9 +5544,63 @@ void server_routes::init_routes() {
     this->post_responses_oai = [this](const server_http_req & req) {
         auto res = create_response();
         std::vector<raw_buffer> files;
-        json body = server_chat_convert_responses_to_chatcmpl(json::parse(req.body));
+        json body = json::parse(req.body);
+
+        // ACI fork: background mode needs a job queue and response retrieval,
+        // which this server does not have. Refuse it rather than answer
+        // synchronously a client that expects to poll.
+        if (json_value(body, "background", false)) {
+            res->error(format_error_response("background mode is not supported", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+
+        // ACI fork: previous_response_id chains, item_reference items and
+        // compaction items are expanded against the bounded in-memory store
+        // before the Responses -> Chat Completions conversion
+        // (tools/server/aci-responses.cpp)
+        bool store_response = true;
+        json expanded_input;
+        if (aci_responses) {
+            auto lookup = [this](const std::string & id, json & input, json & output) {
+                return aci_responses->get(id, input, output);
+            };
+            std::string expand_error;
+            json expanded;
+            if (!aci_responses_expand_request(body, lookup, expanded, expanded_input, store_response, expand_error)) {
+                res->status = 400;
+                if (aci_responses_is_previous_not_found(expand_error)) {
+                    res->data = safe_json_to_str(json { { "error", {
+                        { "message", expand_error },
+                        { "type", "invalid_request_error" },
+                        { "param", "previous_response_id" },
+                        { "code", "previous_response_not_found" },
+                    } } });
+                } else {
+                    res->error(format_error_response(expand_error, ERROR_TYPE_INVALID_REQUEST));
+                }
+                return res;
+            }
+            body = std::move(expanded);
+        }
+        SRV_DBG("converted request: %s\n", body.dump().c_str());
+        body = server_chat_convert_responses_to_chatcmpl(body);
         SRV_DBG("%s\n", "Request converted: OpenAI Responses -> OpenAI Chat Completions");
         SRV_DBG("converted request: %s\n", body.dump().c_str());
+
+        // store the expanded input plus the produced output items under the
+        // returned response id once the response completes
+        std::function<void(const json &)> on_final;
+        if (aci_responses && store_response) {
+            on_final = [this, expanded_input](const json & final_json) {
+                json response;
+                if (!aci_responses_final_response(final_json, response)) {
+                    return;
+                }
+                const std::string id = response.value("id", std::string());
+                aci_responses->store(id, expanded_input, response.value("output", json::array()));
+            };
+        }
+
         json body_parsed = oaicompat_chat_params_parse(
             body,
             meta->chat_params,
@@ -5518,10 +5610,45 @@ void server_routes::init_routes() {
             SERVER_TASK_TYPE_COMPLETION,
             body_parsed,
             files,
-            TASK_RESPONSE_TYPE_OAI_RESP);
+            TASK_RESPONSE_TYPE_OAI_RESP,
+            on_final);
     };
 
     this->post_responses_tok_oai = [this](const server_http_req & req) {
+        if (aci_responses) {
+            // ACI fork: count tokens over the expanded chain as well
+            auto res = create_response();
+            try {
+                const json body0 = json::parse(req.body);
+                auto lookup = [this](const std::string & id, json & input, json & output) {
+                    return aci_responses->get(id, input, output);
+                };
+                bool store_unused = false;
+                json expanded;
+                json expanded_input;
+                std::string expand_error;
+                if (!aci_responses_expand_request(body0, lookup, expanded, expanded_input, store_unused, expand_error)) {
+                    res->status = 400;
+                    if (aci_responses_is_previous_not_found(expand_error)) {
+                        res->data = safe_json_to_str(json { { "error", {
+                            { "message", expand_error },
+                            { "type", "invalid_request_error" },
+                            { "param", "previous_response_id" },
+                            { "code", "previous_response_not_found" },
+                        } } });
+                    } else {
+                        res->error(format_error_response(expand_error, ERROR_TYPE_INVALID_REQUEST));
+                    }
+                    return res;
+                }
+                server_http_req expanded_req = req;
+                expanded_req.body = expanded.dump();
+                return handle_count_tokens(ctx_server.vocab, ctx_server.mctx, expanded_req, TASK_RESPONSE_TYPE_OAI_RESP);
+            } catch (const std::exception & e) {
+                res->error(format_error_response(e.what(), ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+        }
         return handle_count_tokens(ctx_server.vocab, ctx_server.mctx, req, TASK_RESPONSE_TYPE_OAI_RESP);
     };
 

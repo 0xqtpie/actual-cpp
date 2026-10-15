@@ -5,11 +5,16 @@ include_directories(${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_BINARY_DIR})
 set(TARGET server-context)
 
 add_library(${TARGET} STATIC
-    aci-batcher.cpp
+    aci-engine.cpp
+    aci-engine.h
     aci-laya.cpp
+    aci-laya.h
+    aci-policy.cpp
+    aci-policy.h
+    aci-responses.cpp
+    aci-responses.h
     ../laya/laya.cpp
     ../laya/laya-decision.cpp
-    aci-batcher.h
     server-chat.cpp
     server-chat.h
     server-task.cpp
@@ -40,15 +45,13 @@ target_include_directories(${TARGET} PRIVATE ${CMAKE_SOURCE_DIR}/include)
 target_include_directories(${TARGET} PRIVATE ${CMAKE_SOURCE_DIR})
 target_link_libraries(${TARGET} PUBLIC llama-common mtmd ${CMAKE_THREAD_LIBS_INIT})
 
-if (ACI_SERVER_CONTEXT_ONLY)
-    return()
-endif()
-
 # llama-server-impl: server logic, reusable by app
 
 set(TARGET llama-server-impl)
 
 add_library(${TARGET}
+    aci-http.cpp
+    aci-http.h
     server.cpp
     server-http.cpp
     server-http.h
@@ -58,7 +61,7 @@ add_library(${TARGET}
 set_target_properties(${TARGET} PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
 
 target_include_directories(${TARGET} PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
-target_include_directories(${TARGET} PRIVATE ../mtmd ${CMAKE_SOURCE_DIR})
+target_include_directories(${TARGET} PRIVATE ../mtmd ../laya ${CMAKE_SOURCE_DIR})
 target_link_libraries(${TARGET} PUBLIC server-context llama-ui cpp-httplib ${CMAKE_THREAD_LIBS_INIT})
 
 if(LLAMA_TOOLS_INSTALL)
@@ -74,14 +77,3 @@ install(TARGETS ${TARGET} RUNTIME)
 
 target_link_libraries(${TARGET} PRIVATE llama-server-impl)
 target_compile_features(${TARGET} PRIVATE cxx_std_17)
-
-# aci-batcher-teardown-stress: UAF drain stress harness (off by default).
-# Enable with -DACI_BUILD_BATCHER_STRESS=ON to build a small program that
-# races aci_batcher_free against N in-flight aci_batcher_chat threads.
-if(ACI_BUILD_BATCHER_STRESS)
-    set(TARGET aci-batcher-teardown-stress)
-    add_executable(${TARGET} aci-batcher-teardown-stress.cpp)
-    target_link_libraries(${TARGET} PRIVATE server-context llama-common)
-    target_compile_features(${TARGET} PRIVATE cxx_std_17)
-    install(TARGETS ${TARGET} RUNTIME)
-endif()

@@ -364,6 +364,11 @@ static bool common_params_speculative_is_default_unset(const common_params_specu
 }
 
 static void common_params_apply_mtp_defaults(common_params & params) {
+    if (!params.aci_spec_auto || !params.aci_dspark_draft.empty()) {
+        // --spec-auto off, or a block drafter is configured explicitly; the
+        // engine-side startup policy (aci-policy.cpp) owns the same rule
+        return;
+    }
     const bool model_has_mtp = common_params_model_has_mtp_head(params.model.path);
     if (!model_has_mtp) {
         return;
@@ -3386,6 +3391,89 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.rpc_serve_cache = true;
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--rpc-serve-cache-dir"}, "DIR",
+        "Use DIR as the RPC serve mode cache directory (implies --rpc-serve-cache)",
+        [](common_params & params, const std::string & value) {
+            params.rpc_serve_cache_dir = value;
+            params.rpc_serve_cache = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    // ---- ACI fork: aci-server engine options (see tools/server/aci-policy.h) ----
+    add_opt(common_arg(
+        {"--mtp-draft"}, "FNAME",
+        "sidecar MTP draft model for speculative decoding (n_max 4, n_min 0)",
+        [](common_params & params, const std::string & value) {
+            params.speculative.types = { COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
+            params.speculative.types_user_set = true;
+            params.speculative.draft.mparams.path = value;
+            params.speculative.draft.n_max = 4;
+            params.speculative.draft.n_min = 0;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MTP_DRAFT"));
+    add_opt(common_arg(
+        {"--dspark-draft"}, "FNAME",
+        "DSpark/DFlash block draft model; qualified at startup against the target model\n"
+        "(plain DFlash first, DSpark needs a local CUDA device), the load is retried\n"
+        "without it when it fails",
+        [](common_params & params, const std::string & value) {
+            params.aci_dspark_draft = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_DSPARK_DRAFT"));
+    add_opt(common_arg(
+        {"--spec-auto"}, "[on|off]",
+        string_format("use an embedded MTP head automatically when the model has one and no speculative config is given (default: %s)",
+            params.aci_spec_auto ? "on" : "off"),
+        [](common_params & params, const std::string & value) {
+            if (is_truthy(value)) {
+                params.aci_spec_auto = true;
+            } else if (is_falsey(value)) {
+                params.aci_spec_auto = false;
+            } else {
+                throw std::invalid_argument("invalid value");
+            }
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SPEC_AUTO"));
+    add_opt(common_arg(
+        {"-fits", "--fit-strict"}, "[on|off]",
+        string_format("refuse to load when --fit cannot find a safe configuration ('on' or 'off', default: %s)",
+            params.fit_params_strict ? "on" : "off"),
+        [](common_params & params, const std::string & value) {
+            if (is_truthy(value)) {
+                params.fit_params_strict = true;
+            } else if (is_falsey(value)) {
+                params.fit_params_strict = false;
+            } else {
+                throw std::invalid_argument("invalid value");
+            }
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_FIT_STRICT"));
+    add_opt(common_arg(
+        {"-fith", "--fit-host-target"}, "MiB",
+        string_format("target margin for host memory for --fit (default: %zu MiB)", params.fit_params_host_target/(1024*1024)),
+        [](common_params & params, const std::string & value) {
+            params.fit_params_host_target = std::stoull(value) * 1024*1024;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_FIT_HOST_TARGET"));
+    add_opt(common_arg(
+        {"--media-remote-fetch"},
+        {"--no-media-remote-fetch"},
+        string_format("allow fetching http(s) media URLs referenced by requests (default: %s)", params.media_remote_fetch ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.media_remote_fetch = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MEDIA_REMOTE_FETCH"));
+    add_opt(common_arg(
+        {"--responses-store-mib"}, "N",
+        string_format("bounded in-memory /v1/responses store for previous_response_id, in MiB of serialized JSON (default: %d, 0 disables storing)",
+            params.aci_responses_store_mib),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("responses-store-mib must be zero or positive");
+            }
+            params.aci_responses_store_mib = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_RESPONSES_STORE_MIB"));
     add_opt(common_arg(
         {"--reuse-port"},
         string_format("allow multiple sockets to bind to the same port (default: %s)", params.reuse_port ? "enabled" : "disabled"),

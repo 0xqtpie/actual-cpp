@@ -2,7 +2,7 @@
 
 Native encoder and decision-head support is adapted from llama.cpp PR #29363,
 commit ffc55c93bc33c1935983c0177375669bf0d7de35. The application adapter uses the
-existing aci_batcher Chat Completions and Responses interfaces, including their
+aci-server Chat Completions and Responses interfaces, including their
 shared streaming serializers. No relay route or public API is added.
 
 The qualified checkpoint is `convaiinnovations/laya-multilingual` revision
