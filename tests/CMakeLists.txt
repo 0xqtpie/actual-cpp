@@ -398,14 +398,17 @@ target_include_directories(test-aci-responses PRIVATE ${PROJECT_SOURCE_DIR}/tool
 target_link_libraries(test-aci-responses PRIVATE server-context)
 
 # ACI fork: model-backed aci-server HTTP tests; the aci-server binary path and
-# the model files are passed explicitly (see the usage line in each file)
-llama_build(test-aci-server-dspark.cpp)
-target_include_directories(test-aci-server-dspark PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
-target_link_libraries(test-aci-server-dspark PRIVATE server-context cpp-httplib)
+# the model files are passed explicitly (see the usage line in each file).
+# They spawn the server with fork/exec, so they build on POSIX hosts only.
+if (NOT WIN32)
+    llama_build(test-aci-server-dspark.cpp)
+    target_include_directories(test-aci-server-dspark PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+    target_link_libraries(test-aci-server-dspark PRIVATE server-context cpp-httplib)
 
-llama_build(test-aci-server-laya.cpp)
-target_include_directories(test-aci-server-laya PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
-target_link_libraries(test-aci-server-laya PRIVATE server-context cpp-httplib)
+    llama_build(test-aci-server-laya.cpp)
+    target_include_directories(test-aci-server-laya PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+    target_link_libraries(test-aci-server-laya PRIVATE server-context cpp-httplib)
+endif()
 
 llama_build(test-thread-safety.cpp)
 

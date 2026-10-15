@@ -19,6 +19,13 @@
 #include <thread>
 #include <vector>
 
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 // ---------------------------------------------------------------------------
 // POST /v1/responses/compact
 // ---------------------------------------------------------------------------
@@ -313,11 +320,13 @@ int aci_server_run_laya(common_params & params, server_http_context & ctx_http) 
     SRV_INF("%s", "model loaded\n");
     SRV_INF("listening on %s\n", ctx_http.listening_address.c_str());
 
-    // clean shutdown on SIGINT / SIGTERM
+    // clean shutdown on SIGINT / SIGTERM (console Ctrl+C on Windows), the
+    // same registration server.cpp uses for the llama serving mode
     static std::function<void(int)> s_laya_shutdown;
     s_laya_shutdown = [&ctx_http](int) {
         ctx_http.stop();
     };
+#if defined (__unix__) || (defined (__APPLE__) && defined (__MACH__))
     struct sigaction sig_action;
     sig_action.sa_handler = [](int signal_value) {
         if (s_laya_shutdown) {
@@ -328,6 +337,16 @@ int aci_server_run_laya(common_params & params, server_http_context & ctx_http) 
     sig_action.sa_flags = 0;
     sigaction(SIGINT, &sig_action, nullptr);
     sigaction(SIGTERM, &sig_action, nullptr);
+#elif defined (_WIN32)
+    auto console_ctrl_handler = +[](DWORD ctrl_type) -> BOOL {
+        if (ctrl_type != CTRL_C_EVENT || !s_laya_shutdown) {
+            return FALSE;
+        }
+        s_laya_shutdown(SIGINT);
+        return TRUE;
+    };
+    SetConsoleCtrlHandler(reinterpret_cast<PHANDLER_ROUTINE>(console_ctrl_handler), true);
+#endif
 
     if (ctx_http.thread.joinable()) {
         ctx_http.thread.join(); // keep the main thread alive until shutdown

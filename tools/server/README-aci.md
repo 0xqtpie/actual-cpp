@@ -70,5 +70,8 @@ load (`aci-laya.*`, `aci_server_run_laya`).
 - `aci-http.*`: `/v1/responses/compact` and the laya serving mode.
 - `aci-responses.*`: the response store, `previous_response_id` /
   `item_reference` / `compaction` expansion.
+- `aci-glibc-compat.c`: with `-DACI_PORTABLE_LINUX=ON` (static Linux builds),
+  the shim plus static libstdc++/libgcc that let a binary built on a newer
+  distro run on glibc 2.35 (Ubuntu 22.04).
 - Tests: `tests/test-aci-policy.cpp`, `tests/test-aci-responses.cpp`,
   `tests/test-aci-server-dspark.cpp`, `tests/test-aci-server-laya.cpp`.
