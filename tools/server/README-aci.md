@@ -16,7 +16,7 @@ The daemon passes deployment facts and the model's sidecar files:
 
 ```
 aci-server -m MODEL [--mmproj F] [--mtp-draft F] [--dspark-draft F]
-  --host 127.0.0.1 --port P --alias ID -ngl auto -np N --kv-unified
+  --host 127.0.0.1 --port P --alias ID --parent-pid DAEMON_PID -ngl auto -np N --kv-unified
   --fit on --fit-strict on --fit-target MiB --fit-host-target MiB --fit-ctx 2048
   --cache-ram MiB [--no-cache-idle-slots] --ctx-checkpoints 0 [--rpc HOST:PORT,...]
   --no-media-remote-fetch --metrics --no-webui
@@ -32,6 +32,7 @@ with the per-spawn API key in `LLAMA_API_KEY`. Fork flags:
 | `--dspark-draft FILE` | DSpark/DFlash block drafter, qualified against the target at startup (plain DFlash first; DSpark needs a local CUDA device); the load is retried without it on failure |
 | `--spec-auto on\|off` | use an embedded MTP head when the model has one and no speculative config is given (default on) |
 | `--no-media-remote-fetch` | never fetch image/audio URLs from requests |
+| `--parent-pid PID` | exit as soon as process PID exits (every mode, including `--rpc-serve`), so a crashed or SIGKILLed daemon never leaves the engine holding model memory |
 | `--responses-store-mib N` | size of the bounded `/v1/responses` store (default 64; 0 disables storing and chaining) |
 | `--rpc-serve PORT` (`--rpc-serve-cache-dir DIR`) | run as a ggml RPC worker for a cluster leader instead of serving HTTP |
 | `--rpc-topology hub\|ring` | RPC topology (ring only in builds with `ACI_RPC_RING`) |
@@ -68,6 +69,7 @@ load (`aci-laya.*`, `aci_server_run_laya`).
   DFlash qualification), RPC registration, speculative-mode reporting.
 - `aci-engine.*`: startup wiring, the `/props` `aci` object, `/metrics` lines.
 - `aci-http.*`: `/v1/responses/compact` and the laya serving mode.
+- `aci-parent.*`: the `--parent-pid` watcher (getppid polling on POSIX, a process handle on Windows).
 - `aci-responses.*`: the response store, `previous_response_id` /
   `item_reference` / `compaction` expansion.
 - `aci-glibc-compat.c`: with `-DACI_PORTABLE_LINUX=ON` (static Linux builds),

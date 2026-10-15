@@ -3435,6 +3435,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SPEC_AUTO"));
     add_opt(common_arg(
+        {"--parent-pid"}, "PID",
+        "exit when process PID exits, so a managing process (such as the Actual client) never leaves the server running (default: off)",
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.aci_parent_pid = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_PARENT_PID"));
+    add_opt(common_arg(
         {"-fits", "--fit-strict"}, "[on|off]",
         string_format("refuse to load when --fit cannot find a safe configuration ('on' or 'off', default: %s)",
             params.fit_params_strict ? "on" : "off"),

@@ -528,6 +528,7 @@ struct common_params {
     std::string aci_dspark_draft;   // --dspark-draft block drafter, qualified at startup
     bool aci_spec_auto = true;      // --spec-auto: embedded MTP-head auto rule
     int32_t aci_responses_store_mib = 64; // --responses-store-mib: 0 disables storing
+    int32_t aci_parent_pid = 0;     // --parent-pid: exit when this process exits (0: off)
 
     std::set<std::string> model_alias;     // model aliases                                                 // NOLINT
     std::set<std::string> model_tags;      // model tags (informational, not used for routing)              // NOLINT

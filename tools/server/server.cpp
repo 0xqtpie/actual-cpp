@@ -6,6 +6,7 @@
 #include "server-tools.h"
 
 #include "aci-engine.h"
+#include "aci-parent.h"
 #include "aci-http.h"
 #include "aci-laya.h"
 #include "aci-policy.h"
@@ -111,6 +112,10 @@ int llama_server(int argc, char ** argv) {
     if (!common_params_parse(argc, argv, params, LLAMA_EXAMPLE_SERVER)) {
         return 1;
     }
+
+    // ACI fork: a managed engine exits with its manager (--parent-pid) in every
+    // mode below, so a crashed manager never leaves it holding model memory
+    aci_watch_parent(params.aci_parent_pid);
 
     // =========================================================================
     // RPC Serve Mode - Run as lightweight RPC worker instead of HTTP server
