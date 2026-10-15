@@ -834,6 +834,19 @@ static void test_mtp_fit_context_references_target_context(testing & t) {
     t.assert_equal("MTP fitting must not allocate recurrent speculative sequences", uint32_t(0), cparams.n_rs_seq);
 }
 
+static void test_draft_fit_context_references_target_context(testing & t) {
+    common_params params;
+    int target_marker = 0;
+    auto * ctx_tgt = reinterpret_cast<llama_context *>(&target_marker);
+
+    const llama_context_params cparams = server_speculative_fit_context_params(params, false, ctx_tgt);
+
+    t.assert_true("a draft model keeps the default context type", cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP);
+    t.assert_true("a block drafter (DFlash, DSpark) is measured against the target context",
+                  cparams.ctx_other == ctx_tgt);
+    t.assert_equal("draft fitting must not allocate recurrent speculative sequences", uint32_t(0), cparams.n_rs_seq);
+}
+
 struct expected_function_call_event {
     std::string item_id;
     std::string call_id;
@@ -1408,6 +1421,7 @@ int main() {
     t.test("target fit accounts for shared host memory", test_target_fit_accounts_shared_host_memory);
     t.test("sidecar fit reservations grow monotonically", test_sidecar_fit_reservations_grow_monotonically);
     t.test("MTP fit context references target context", test_mtp_fit_context_references_target_context);
+    t.test("draft fit context references target context", test_draft_fit_context_references_target_context);
     t.test("remote media URLs rejected when fetch disabled", test_remote_media_urls_rejected_when_fetch_disabled);
     t.test("data: URLs accepted when remote fetch disabled", test_data_urls_still_accepted_when_remote_fetch_disabled);
     t.test("standard reasoning effort fields are normalized", test_standard_reasoning_effort_fields_are_normalized);

@@ -23,11 +23,15 @@
 // speculative policy + RPC ring
 // ---------------------------------------------------------------------------
 
-bool aci_server_configure_speculative(common_params & params, std::string & dspark_status) {
+bool aci_server_configure_speculative(
+        common_params & params, std::string & dspark_status, common_params & fallback_params) {
     dspark_status = "not_configured";
 
     // the embedded-MTP-head auto rule
     aci_configure_mtp_auto(params);
+
+    // the load-failure retry keeps everything but the block drafter
+    fallback_params = params;
 
     if (params.aci_dspark_draft.empty()) {
         return false;

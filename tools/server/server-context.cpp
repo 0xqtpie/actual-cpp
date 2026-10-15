@@ -325,9 +325,12 @@ llama_context_params server_speculative_fit_context_params(
         llama_context *       ctx_tgt) {
     auto cparams = common_context_params_to_llama(params);
     if (spec_mtp) {
-        cparams.ctx_type  = LLAMA_CONTEXT_TYPE_MTP;
-        cparams.ctx_other = ctx_tgt;
+        cparams.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
     }
+    // ACI fork: like common_speculative_init_result, every draft context sees
+    // the target context. MTP heads and block drafters (DFlash, DSpark) cannot
+    // be created without it, so measuring them standalone failed the fit.
+    cparams.ctx_other = ctx_tgt;
     cparams.n_rs_seq = 0;
     return cparams;
 }
@@ -1479,12 +1482,12 @@ private:
             measurement.additions.assign(measurement.target_devices.size(), 0);
 
             llama_context_ptr ctx_tgt_fit;
-            if (spec_mtp) {
+            if (has_spec) {
                 auto cparams_tgt_fit = common_context_params_to_llama(candidate);
                 cparams_tgt_fit.n_rs_seq = common_rs_window_for_ngram(candidate, cparams_tgt_fit.n_rs_seq);
                 ctx_tgt_fit.reset(llama_init_from_model(model_tgt_fit.get(), cparams_tgt_fit));
                 if (ctx_tgt_fit == nullptr) {
-                    SRV_ERR("%s", "[spec] failed to create target context metadata for MTP measurement\n");
+                    SRV_ERR("%s", "[spec] failed to create target context metadata for the speculative measurement\n");
                     return false;
                 }
             }

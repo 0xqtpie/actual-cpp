@@ -589,7 +589,10 @@ int llama_server(common_params & params, int argc, char ** argv) {
         // DSpark/DFlash qualification) and the RPC ring topology, applied
         // before the load (tools/server/aci-engine.cpp)
         std::string aci_dspark_status = "not_configured";
-        const bool aci_dspark_configured = aci_server_configure_speculative(params, aci_dspark_status);
+        // everything but the block drafter, for the load-failure retry
+        common_params aci_fallback_params;
+        const bool aci_dspark_configured =
+            aci_server_configure_speculative(params, aci_dspark_status, aci_fallback_params);
         {
             std::string aci_error;
             if (!aci_server_register_rpc_ring(params, aci_error)) {
@@ -601,9 +604,6 @@ int llama_server(common_params & params, int argc, char ** argv) {
                 return 1;
             }
         }
-
-        // the pre-DSpark parameters for the load-failure retry
-        const common_params aci_fallback_params = params;
 
         if (!ctx_server->load_model(params)) {
             if (!aci_dspark_configured) {

@@ -11,6 +11,7 @@
 #include "server-common.h"
 #include "testing.h"
 
+#include <algorithm>
 #include <atomic>
 #include <filesystem>
 #include <string>
@@ -201,6 +202,31 @@ static void test_aci_plain_dflash_is_enabled_on_any_gpu(testing & t) {
                    std::string("target_quantization_unqualified"), status);
 }
 
+// the DSpark/DFlash load-failure retry must run without the block drafter
+static void test_aci_dspark_fallback_drops_the_block_drafter(testing & t) {
+    temporary_gguf_file target("qwen3", LLAMA_FTYPE_MOSTLY_Q4_K_M, false);
+    temporary_gguf_file dflash("dflash", LLAMA_FTYPE_MOSTLY_BF16, false, 8, 4, true);
+
+    common_params params;
+    params.model.path = target.path.string();
+    params.n_gpu_layers = -1;
+    params.aci_dspark_draft = dflash.path.string();
+    std::string status;
+    common_params fallback;
+    t.assert_true("a qualified DFlash draft is configured",
+                  aci_server_configure_speculative(params, status, fallback));
+    t.assert_equal("the configured load uses DFlash", std::string("enabled_dflash"), status);
+    t.assert_true("the configured load carries the block drafter",
+                  params.speculative.types == std::vector<common_speculative_type> {
+                      COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH });
+    t.assert_true("the fallback carries no block drafter",
+                  std::find(fallback.speculative.types.begin(), fallback.speculative.types.end(),
+                            COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) == fallback.speculative.types.end());
+    t.assert_true("the fallback loads no draft model", !fallback.speculative.has_dft());
+    t.assert_equal("the fallback reports no speculative mode", std::string("none"),
+                   aci_speculative_mode(fallback, true, "load_failed_fallback"));
+}
+
 // the /props speculative_mode rule
 static void test_aci_speculative_mode(testing & t) {
     common_params params;
@@ -379,6 +405,7 @@ int main() {
     t.test("ACI DSpark policy fails closed", test_aci_dspark_policy_is_fail_closed);
     t.test("ACI DSpark metadata is qualified", test_aci_dspark_metadata_is_qualified);
     t.test("ACI enables plain DFlash on any GPU", test_aci_plain_dflash_is_enabled_on_any_gpu);
+    t.test("ACI DSpark fallback drops the block drafter", test_aci_dspark_fallback_drops_the_block_drafter);
     t.test("ACI speculative mode mapping", test_aci_speculative_mode);
     t.test("ACI metrics KV occupancy rule", test_aci_metrics_kv_occupancy_rule);
     t.test("ACI metrics prompt cache lines", test_aci_metrics_prompt_cache_lines);

@@ -18,7 +18,10 @@ struct common_params;
 // the embedded-MTP-head auto rule, then the DSpark/DFlash qualification.
 // Returns true when the block drafter was configured (dspark_status
 // "enabled" / "enabled_dflash"), false otherwise (dspark_status explains why).
-bool aci_server_configure_speculative(common_params & params, std::string & dspark_status);
+// fallback_params receives the parameters without the block drafter, for the
+// retry when the load with it fails.
+bool aci_server_configure_speculative(
+        common_params & params, std::string & dspark_status, common_params & fallback_params);
 
 // Register the RPC ring topology when --rpc-topology ring is requested
 // (hub peers are registered at --rpc parse time).
