@@ -3,11 +3,11 @@
 toks is Actual Computer's tokenizer: given a model's Hugging Face `tokenizer.json`, it returns exactly the ids
 Hugging Face tokenizers returns, from a C library with hand-written NEON and AVX2 kernels.
 
-- Upstream: https://github.com/actual-computer/toks (private)
-- Version: 0.3.1, commit `361883a3945e1bb6fb159d7f1a4468fc08bc3ac0`
+- Upstream: https://github.com/actual-computer/toks
+- Version: 0.3.2, commit `55a5230b08a75916a2b36f92c320f057376833ea` (tag `v0.3.2`)
 - Copied: `include/`, `src/`, `LICENSE` and `THIRD_PARTY_NOTICES.md` (Unicode License v3 for the `src/gen` tables),
   unmodified. The upstream tree's tests, tools and docs are not vendored.
-- License: Business Source License 1.1 (`LICENSE`), licensor Actual Computer Inc.
+- License: Apache License 2.0 (`LICENSE`), Actual Computer Inc.
 - Build: `CMakeLists.txt` here (not upstream's Makefile) compiles the same sources with the same semantic and Linux
   hardening flags (minus the warning set) into an object library that `src/CMakeLists.txt` adds to libllama. Enabled
   for gcc or clang on arm64 and x86-64 under Linux, macOS and Windows; anywhere else (MSVC, other ISAs) the build skips
