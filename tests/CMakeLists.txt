@@ -230,8 +230,6 @@ if (TARGET toks)
     set_property(TEST test-tokenizer-toks-coverage PROPERTY LABELS main)
 endif()
 
-llama_build(test-aci-chat-required-tools.cpp)
-
 if (NOT WIN32)
     llama_test_cmd(
         ${CMAKE_CURRENT_SOURCE_DIR}/test-tokenizers-repo.sh
@@ -389,17 +387,28 @@ llama_build_and_test(
     peg-parser/tests.h
 )
 
-# Model test executables require an explicitly supplied model at invocation.
-llama_build(test-aci-batcher-chat.cpp)
-llama_build(test-aci-laya.cpp)
-target_include_directories(test-aci-laya PRIVATE ${PROJECT_SOURCE_DIR}/tools/laya)
-target_link_libraries(test-aci-laya PRIVATE server-context)
-target_include_directories(test-aci-batcher-chat PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
-target_link_libraries(test-aci-batcher-chat PRIVATE server-context)
+# ACI fork: unit tests for the aci-server engine modules; synthetic
+# GGUFs and pure JSON, no model download
+llama_build_and_test(test-aci-policy.cpp)
+target_include_directories(test-aci-policy PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+target_link_libraries(test-aci-policy PRIVATE server-context)
 
-llama_build(test-aci-batcher-dspark.cpp)
-target_include_directories(test-aci-batcher-dspark PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
-target_link_libraries(test-aci-batcher-dspark PRIVATE server-context)
+llama_build_and_test(test-aci-responses.cpp)
+target_include_directories(test-aci-responses PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+target_link_libraries(test-aci-responses PRIVATE server-context)
+
+# ACI fork: model-backed aci-server HTTP tests; the aci-server binary path and
+# the model files are passed explicitly (see the usage line in each file).
+# They spawn the server with fork/exec, so they build on POSIX hosts only.
+if (NOT WIN32)
+    llama_build(test-aci-server-dspark.cpp)
+    target_include_directories(test-aci-server-dspark PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+    target_link_libraries(test-aci-server-dspark PRIVATE server-context cpp-httplib)
+
+    llama_build(test-aci-server-laya.cpp)
+    target_include_directories(test-aci-server-laya PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+    target_link_libraries(test-aci-server-laya PRIVATE server-context cpp-httplib)
+endif()
 
 llama_build(test-thread-safety.cpp)
 

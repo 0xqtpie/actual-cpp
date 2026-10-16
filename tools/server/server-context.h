@@ -1,11 +1,13 @@
 #pragma once
 
+#include "aci-responses.h"
 #include "server-http.h"
 #include "server-queue.h"
 #include "server-task.h"
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <nlohmann/json_fwd.hpp>
@@ -277,13 +279,25 @@ struct server_routes {
     // to be used in router mode
     json get_model_info() const;
 
+    // ACI fork: engine extensions wired by server.cpp (tools/server/aci-engine.cpp).
+    // aci_props is merged into GET /props as the "aci" object and aci_metrics
+    // appends llamacpp: lines to GET /metrics; both are set once, after the
+    // model loads and before is_ready flips, so handlers never race them.
+    std::function<json()> aci_props;
+    std::function<std::string()> aci_metrics;
+
+    // ACI fork: bounded /v1/responses store backing previous_response_id
+    // (tools/server/aci-responses.h); null when storing is disabled
+    std::shared_ptr<aci_responses_store> aci_responses;
+
 private:
     std::unique_ptr<server_res_generator> handle_completions_impl(
             const server_http_req & req,
             server_task_type type,
             const json & data,
             const std::vector<raw_buffer> & files,
-            task_response_type res_type);
+            task_response_type res_type,
+            const std::function<void(const json &)> & on_final = nullptr);
     std::unique_ptr<server_res_generator> handle_slots_save(const server_http_req & req, int id_slot);
     std::unique_ptr<server_res_generator> handle_slots_restore(const server_http_req & req, int id_slot);
     std::unique_ptr<server_res_generator> handle_slots_erase(const server_http_req &, int id_slot);

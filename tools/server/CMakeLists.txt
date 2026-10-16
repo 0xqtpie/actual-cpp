@@ -5,11 +5,16 @@ include_directories(${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_BINARY_DIR})
 set(TARGET server-context)
 
 add_library(${TARGET} STATIC
-    aci-batcher.cpp
+    aci-engine.cpp
+    aci-engine.h
     aci-laya.cpp
+    aci-laya.h
+    aci-policy.cpp
+    aci-policy.h
+    aci-responses.cpp
+    aci-responses.h
     ../laya/laya.cpp
     ../laya/laya-decision.cpp
-    aci-batcher.h
     server-chat.cpp
     server-chat.h
     server-task.cpp
@@ -40,15 +45,15 @@ target_include_directories(${TARGET} PRIVATE ${CMAKE_SOURCE_DIR}/include)
 target_include_directories(${TARGET} PRIVATE ${CMAKE_SOURCE_DIR})
 target_link_libraries(${TARGET} PUBLIC llama-common mtmd ${CMAKE_THREAD_LIBS_INIT})
 
-if (ACI_SERVER_CONTEXT_ONLY)
-    return()
-endif()
-
 # llama-server-impl: server logic, reusable by app
 
 set(TARGET llama-server-impl)
 
 add_library(${TARGET}
+    aci-http.cpp
+    aci-http.h
+    aci-parent.cpp
+    aci-parent.h
     server.cpp
     server-http.cpp
     server-http.h
@@ -58,7 +63,7 @@ add_library(${TARGET}
 set_target_properties(${TARGET} PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
 
 target_include_directories(${TARGET} PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
-target_include_directories(${TARGET} PRIVATE ../mtmd ${CMAKE_SOURCE_DIR})
+target_include_directories(${TARGET} PRIVATE ../mtmd ../laya ${CMAKE_SOURCE_DIR})
 target_link_libraries(${TARGET} PUBLIC server-context llama-ui cpp-httplib ${CMAKE_THREAD_LIBS_INIT})
 
 if(LLAMA_TOOLS_INSTALL)
@@ -75,13 +80,24 @@ install(TARGETS ${TARGET} RUNTIME)
 target_link_libraries(${TARGET} PRIVATE llama-server-impl)
 target_compile_features(${TARGET} PRIVATE cxx_std_17)
 
-# aci-batcher-teardown-stress: UAF drain stress harness (off by default).
-# Enable with -DACI_BUILD_BATCHER_STRESS=ON to build a small program that
-# races aci_batcher_free against N in-flight aci_batcher_chat threads.
-if(ACI_BUILD_BATCHER_STRESS)
-    set(TARGET aci-batcher-teardown-stress)
-    add_executable(${TARGET} aci-batcher-teardown-stress.cpp)
-    target_link_libraries(${TARGET} PRIVATE server-context llama-common)
-    target_compile_features(${TARGET} PRIVATE cxx_std_17)
-    install(TARGETS ${TARGET} RUNTIME)
+# ACI fork: portable Linux engine bundles (set by the Actual client's SDK
+# build). The bundle is built on a newer distro than the
+# oldest one the Actual client supports (Ubuntu 22.04, glibc 2.35), so the
+# executable carries its own libstdc++/libgcc and the glibc compatibility
+# shim (aci-glibc-compat.c). Static builds only: a shared-library build would
+# need the shim and a private libstdc++ in every library.
+option(ACI_PORTABLE_LINUX "aci-server: run on an older glibc than the build host (static Linux builds)" OFF)
+if (ACI_PORTABLE_LINUX)
+    if (NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        message(FATAL_ERROR "ACI_PORTABLE_LINUX applies to Linux builds only")
+    endif()
+    if (BUILD_SHARED_LIBS)
+        message(FATAL_ERROR "ACI_PORTABLE_LINUX requires BUILD_SHARED_LIBS=OFF")
+    endif()
+    target_sources(aci-server PRIVATE aci-glibc-compat.c)
+    set_source_files_properties(aci-glibc-compat.c PROPERTIES COMPILE_OPTIONS "-std=gnu17;-U_GNU_SOURCE")
+    target_link_options(aci-server PRIVATE -static-libstdc++ -static-libgcc)
+    if (CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|aarch64|arm64)$")
+        target_link_options(aci-server PRIVATE "LINKER:--wrap=fmod" "LINKER:--wrap=fmodf")
+    endif()
 endif()

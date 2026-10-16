@@ -54,7 +54,6 @@ endif()
 set(TARGET llama-common)
 
 add_library(${TARGET}
-    aci-chat.cpp
     arg.cpp
     arg.h
     base64.hpp

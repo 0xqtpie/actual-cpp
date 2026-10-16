@@ -119,7 +119,6 @@ option(LLAMA_BUILD_SERVER    "llama: build server example"                      
 option(LLAMA_BUILD_APP       "llama: build the unified binary"                                                   ${LLAMA_STANDALONE})
 option(LLAMA_BUILD_UI        "llama: build the embedded Web UI for server"                                       ON)
 option(LLAMA_USE_PREBUILT_UI "llama: use prebuilt UI from HF Bucket when available (requires LLAMA_BUILD_UI=ON)" ON)
-option(ACI_BUILD_EMBEDDED_SERVER_CONTEXT "aci: build server-context for embedded continuous batching"             OFF)
 option(ACI_TOKS "aci: encode verified BPE vocab families with the vendored toks tokenizer (vendor/toks)"         ON)
 
 option(LLAMA_TOOLS_INSTALL "llama: install tools" ${LLAMA_TOOLS_INSTALL_DEFAULT})
@@ -231,14 +230,6 @@ endif()
 
 if (LLAMA_BUILD_COMMON AND LLAMA_BUILD_TOOLS)
     add_subdirectory(tools)
-endif()
-
-if (LLAMA_BUILD_COMMON AND ACI_BUILD_EMBEDDED_SERVER_CONTEXT AND NOT LLAMA_BUILD_TOOLS)
-    find_package(Threads REQUIRED)
-    llama_add_compile_flags()
-    set(ACI_SERVER_CONTEXT_ONLY ON CACHE BOOL "aci: only build the embeddable server-context target" FORCE)
-    add_subdirectory(tools/mtmd)
-    add_subdirectory(tools/server)
 endif()
 
 if (LLAMA_BUILD_APP)

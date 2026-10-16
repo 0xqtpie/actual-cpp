@@ -5,6 +5,12 @@
 #include "server-stream.h"
 #include "server-tools.h"
 
+#include "aci-engine.h"
+#include "aci-parent.h"
+#include "aci-http.h"
+#include "aci-laya.h"
+#include "aci-policy.h"
+
 #include "arg.h"
 #include "build-info.h"
 #include "common.h"
@@ -107,6 +113,10 @@ int llama_server(int argc, char ** argv) {
         return 1;
     }
 
+    // ACI fork: a managed engine exits with its manager (--parent-pid) in every
+    // mode below, so a crashed manager never leaves it holding model memory
+    aci_watch_parent(params.aci_parent_pid);
+
     // =========================================================================
     // RPC Serve Mode - Run as lightweight RPC worker instead of HTTP server
     // =========================================================================
@@ -167,8 +177,21 @@ int llama_server(int argc, char ** argv) {
         const char * cache_dir = nullptr;
         std::string cache_dir_str;
         if (params.rpc_serve_cache) {
-            cache_dir_str = fs_get_cache_directory() + "rpc/";
-            fs_create_directory_with_parents(cache_dir_str);
+            // ACI fork: --rpc-serve-cache-dir overrides the default cache
+            // directory and implies the cache is on. Keep the trailing slash:
+            // fs_create_directory_with_parents creates the path prefixes, and
+            // the final component is only covered with a trailing separator
+            // (the default fs_get_cache_directory() + "rpc/" relies on it too)
+            cache_dir_str = !params.rpc_serve_cache_dir.empty()
+                ? params.rpc_serve_cache_dir
+                : fs_get_cache_directory() + "rpc/";
+            if (!cache_dir_str.empty() && cache_dir_str.back() != '/') {
+                cache_dir_str += '/';
+            }
+            if (!fs_create_directory_with_parents(cache_dir_str)) {
+                LOG_ERR("failed to create RPC cache directory: %s\n", cache_dir_str.c_str());
+                return 1;
+            }
             cache_dir = cache_dir_str.c_str();
             LOG_INF("RPC cache directory: %s\n", cache_dir);
         }
@@ -246,13 +269,30 @@ int llama_server(common_params & params, int argc, char ** argv) {
     // note: this is guaranteed to out-live ctx_http and tools
     server_mcp mcp_mgr;
 
-    // struct that contains llama context and inference
-    server_context ctx_server;
+    // ACI fork: ctx_server may be recreated by the DSpark load-failure
+    // fallback, so it lives behind a unique_ptr and server_routes is
+    // constructed only after a successful load
+    auto ctx_server = std::make_unique<server_context>();
 
     server_http_context ctx_http;
     if (!ctx_http.init(params)) {
         SRV_ERR("%s", "failed to initialize HTTP server\n");
         return 1;
+    }
+
+    // ACI fork: laya decision models never load a llama context; they serve
+    // from a dedicated route table (tools/server/aci-engine.cpp)
+    if (!is_router_server && aci_laya_model_file(params.model.path.c_str())) {
+        return aci_server_run_laya(params, ctx_http);
+    }
+
+    // ACI fork: bounded /v1/responses store backing previous_response_id;
+    // shared by the /v1/responses route wiring and the compact endpoint
+    std::shared_ptr<aci_responses_store> responses_store;
+    if (params.aci_responses_store_mib > 0) {
+        aci_responses_store_limits responses_limits;
+        responses_limits.max_bytes = static_cast<size_t>(params.aci_responses_store_mib) * 1024 * 1024;
+        responses_store = std::make_shared<aci_responses_store>(responses_limits);
     }
 
     //
@@ -261,11 +301,23 @@ int llama_server(common_params & params, int argc, char ** argv) {
 
     // register API routes
     server_child child; // only used in non-router mode
-    server_routes routes(params, ctx_server);
+    std::optional<server_routes> routes;
+
+    // ACI fork: in single-model mode `routes` is constructed only after the
+    // model loads, so the registered handlers dispatch through the optional
+    // lazily (they are never called before is_ready flips)
+    auto lazy = [&routes](auto member) {
+        return [&routes, member](const server_http_req & req) {
+            return ((*routes).*member)(req);
+        };
+    };
+
     server_tools tools;
 
     std::optional<server_models_routes> models_routes{};
     if (is_router_server) {
+        routes.emplace(params, *ctx_server);
+
         // setup server instances manager
         try {
             models_routes.emplace(params, argc, argv);
@@ -276,33 +328,33 @@ int llama_server(common_params & params, int argc, char ** argv) {
 
         // proxy handlers
         // note: routes.get_health stays the same
-        routes.get_metrics                 = models_routes->proxy_get;
-        routes.post_props                  = models_routes->proxy_post;
-        routes.post_completions            = models_routes->proxy_post;
-        routes.post_completions_oai        = models_routes->proxy_post;
-        routes.post_chat_completions       = models_routes->proxy_post;
-        routes.post_control                = models_routes->proxy_post;
-        routes.post_responses_oai          = models_routes->proxy_post;
-        routes.post_transcriptions_oai     = models_routes->proxy_post;
-        routes.post_anthropic_messages     = models_routes->proxy_post;
-        routes.post_anthropic_count_tokens = models_routes->proxy_post;
-        routes.post_infill                 = models_routes->proxy_post;
-        routes.post_embeddings             = models_routes->proxy_post;
-        routes.post_embeddings_oai         = models_routes->proxy_post;
-        routes.post_rerank                 = models_routes->proxy_post;
-        routes.post_tokenize               = models_routes->proxy_post;
-        routes.post_detokenize             = models_routes->proxy_post;
-        routes.post_apply_template         = models_routes->proxy_post;
-        routes.post_chat_completions_tok   = models_routes->proxy_post;
-        routes.post_responses_tok_oai      = models_routes->proxy_post;
-        routes.get_lora_adapters           = models_routes->proxy_get;
-        routes.post_lora_adapters          = models_routes->proxy_post;
-        routes.get_slots                   = models_routes->proxy_get;
-        routes.post_slots                  = models_routes->proxy_post;
+        routes->get_metrics                 = models_routes->proxy_get;
+        routes->post_props                  = models_routes->proxy_post;
+        routes->post_completions            = models_routes->proxy_post;
+        routes->post_completions_oai        = models_routes->proxy_post;
+        routes->post_chat_completions       = models_routes->proxy_post;
+        routes->post_control                = models_routes->proxy_post;
+        routes->post_responses_oai          = models_routes->proxy_post;
+        routes->post_transcriptions_oai     = models_routes->proxy_post;
+        routes->post_anthropic_messages     = models_routes->proxy_post;
+        routes->post_anthropic_count_tokens = models_routes->proxy_post;
+        routes->post_infill                 = models_routes->proxy_post;
+        routes->post_embeddings             = models_routes->proxy_post;
+        routes->post_embeddings_oai         = models_routes->proxy_post;
+        routes->post_rerank                 = models_routes->proxy_post;
+        routes->post_tokenize               = models_routes->proxy_post;
+        routes->post_detokenize             = models_routes->proxy_post;
+        routes->post_apply_template         = models_routes->proxy_post;
+        routes->post_chat_completions_tok   = models_routes->proxy_post;
+        routes->post_responses_tok_oai      = models_routes->proxy_post;
+        routes->get_lora_adapters           = models_routes->proxy_get;
+        routes->post_lora_adapters          = models_routes->proxy_post;
+        routes->get_slots                   = models_routes->proxy_get;
+        routes->post_slots                  = models_routes->proxy_post;
 
         // custom routes for router
-        routes.get_props                   = models_routes->get_router_props;
-        routes.get_models                  = models_routes->get_router_models;
+        routes->get_props                   = models_routes->get_router_props;
+        routes->get_models                  = models_routes->get_router_models;
 
         ctx_http.post("/models",               ex_wrapper(models_routes->post_router_models));
         ctx_http.post("/models/load",          ex_wrapper(models_routes->post_router_models_load));
@@ -311,47 +363,50 @@ int llama_server(common_params & params, int argc, char ** argv) {
         ctx_http.del ("/models",               ex_wrapper(models_routes->del_router_models));
     }
 
-    ctx_http.get ("/health",                   ex_wrapper(routes.get_health)); // public endpoint (no API key check)
-    ctx_http.get ("/v1/health",                ex_wrapper(routes.get_health)); // public endpoint (no API key check)
-    ctx_http.get ("/metrics",                  ex_wrapper(routes.get_metrics));
-    ctx_http.get ("/props",                    ex_wrapper(routes.get_props));
-    ctx_http.post("/props",                    ex_wrapper(routes.post_props));
-    ctx_http.get ("/models",                   ex_wrapper(routes.get_models)); // public endpoint (no API key check)
-    ctx_http.get ("/v1/models",                ex_wrapper(routes.get_models)); // public endpoint (no API key check)
-    ctx_http.post("/completion",               ex_wrapper(routes.post_completions)); // legacy
-    ctx_http.post("/completions",              ex_wrapper(routes.post_completions));
-    ctx_http.post("/v1/completions",           ex_wrapper(routes.post_completions_oai));
-    ctx_http.post("/chat/completions",         ex_wrapper(routes.post_chat_completions));
-    ctx_http.post("/v1/chat/completions",      ex_wrapper(routes.post_chat_completions));
-    ctx_http.post("/v1/chat/completions/control", ex_wrapper(routes.post_control));
-    ctx_http.post("/v1/responses",             ex_wrapper(routes.post_responses_oai));
-    ctx_http.post("/responses",                ex_wrapper(routes.post_responses_oai));
-    ctx_http.post("/v1/audio/transcriptions",  ex_wrapper(routes.post_transcriptions_oai));
-    ctx_http.post("/audio/transcriptions",     ex_wrapper(routes.post_transcriptions_oai));
-    ctx_http.post("/v1/messages",              ex_wrapper(routes.post_anthropic_messages)); // anthropic messages API
-    ctx_http.post("/infill",                   ex_wrapper(routes.post_infill));
-    ctx_http.post("/embedding",                ex_wrapper(routes.post_embeddings)); // legacy
-    ctx_http.post("/embeddings",               ex_wrapper(routes.post_embeddings));
-    ctx_http.post("/v1/embeddings",            ex_wrapper(routes.post_embeddings_oai));
-    ctx_http.post("/rerank",                   ex_wrapper(routes.post_rerank));
-    ctx_http.post("/reranking",                ex_wrapper(routes.post_rerank));
-    ctx_http.post("/v1/rerank",                ex_wrapper(routes.post_rerank));
-    ctx_http.post("/v1/reranking",             ex_wrapper(routes.post_rerank));
-    ctx_http.post("/tokenize",                 ex_wrapper(routes.post_tokenize));
-    ctx_http.post("/detokenize",               ex_wrapper(routes.post_detokenize));
-    ctx_http.post("/apply-template",           ex_wrapper(routes.post_apply_template));
+    ctx_http.get ("/health",                   ex_wrapper(lazy(&server_routes::get_health))); // public endpoint (no API key check)
+    ctx_http.get ("/v1/health",                ex_wrapper(lazy(&server_routes::get_health))); // public endpoint (no API key check)
+    ctx_http.get ("/metrics",                  ex_wrapper(lazy(&server_routes::get_metrics)));
+    ctx_http.get ("/props",                    ex_wrapper(lazy(&server_routes::get_props)));
+    ctx_http.post("/props",                    ex_wrapper(lazy(&server_routes::post_props)));
+    ctx_http.get ("/models",                   ex_wrapper(lazy(&server_routes::get_models))); // public endpoint (no API key check)
+    ctx_http.get ("/v1/models",                ex_wrapper(lazy(&server_routes::get_models))); // public endpoint (no API key check)
+    ctx_http.post("/completion",               ex_wrapper(lazy(&server_routes::post_completions))); // legacy
+    ctx_http.post("/completions",              ex_wrapper(lazy(&server_routes::post_completions)));
+    ctx_http.post("/v1/completions",           ex_wrapper(lazy(&server_routes::post_completions_oai)));
+    ctx_http.post("/chat/completions",         ex_wrapper(lazy(&server_routes::post_chat_completions)));
+    ctx_http.post("/v1/chat/completions",      ex_wrapper(lazy(&server_routes::post_chat_completions)));
+    ctx_http.post("/v1/chat/completions/control", ex_wrapper(lazy(&server_routes::post_control)));
+    ctx_http.post("/v1/responses",             ex_wrapper(lazy(&server_routes::post_responses_oai)));
+    ctx_http.post("/responses",                ex_wrapper(lazy(&server_routes::post_responses_oai)));
+    // ACI fork: Codex-style compaction endpoint (tools/server/aci-responses.cpp)
+    ctx_http.post("/v1/responses/compact",     ex_wrapper(aci_server_compact_handler(responses_store)));
+    ctx_http.post("/responses/compact",        ex_wrapper(aci_server_compact_handler(responses_store)));
+    ctx_http.post("/v1/audio/transcriptions",  ex_wrapper(lazy(&server_routes::post_transcriptions_oai)));
+    ctx_http.post("/audio/transcriptions",     ex_wrapper(lazy(&server_routes::post_transcriptions_oai)));
+    ctx_http.post("/v1/messages",              ex_wrapper(lazy(&server_routes::post_anthropic_messages))); // anthropic messages API
+    ctx_http.post("/infill",                   ex_wrapper(lazy(&server_routes::post_infill)));
+    ctx_http.post("/embedding",                ex_wrapper(lazy(&server_routes::post_embeddings))); // legacy
+    ctx_http.post("/embeddings",               ex_wrapper(lazy(&server_routes::post_embeddings)));
+    ctx_http.post("/v1/embeddings",            ex_wrapper(lazy(&server_routes::post_embeddings_oai)));
+    ctx_http.post("/rerank",                   ex_wrapper(lazy(&server_routes::post_rerank)));
+    ctx_http.post("/reranking",                ex_wrapper(lazy(&server_routes::post_rerank)));
+    ctx_http.post("/v1/rerank",                ex_wrapper(lazy(&server_routes::post_rerank)));
+    ctx_http.post("/v1/reranking",            ex_wrapper(lazy(&server_routes::post_rerank)));
+    ctx_http.post("/tokenize",                 ex_wrapper(lazy(&server_routes::post_tokenize)));
+    ctx_http.post("/detokenize",               ex_wrapper(lazy(&server_routes::post_detokenize)));
+    ctx_http.post("/apply-template",           ex_wrapper(lazy(&server_routes::post_apply_template)));
     // token counting
-    ctx_http.post("/chat/completions/input_tokens",    ex_wrapper(routes.post_chat_completions_tok));
-    ctx_http.post("/v1/chat/completions/input_tokens", ex_wrapper(routes.post_chat_completions_tok));
-    ctx_http.post("/responses/input_tokens",           ex_wrapper(routes.post_responses_tok_oai));
-    ctx_http.post("/v1/responses/input_tokens",        ex_wrapper(routes.post_responses_tok_oai));
-    ctx_http.post("/v1/messages/count_tokens",         ex_wrapper(routes.post_anthropic_count_tokens)); // anthropic token counting
+    ctx_http.post("/chat/completions/input_tokens",    ex_wrapper(lazy(&server_routes::post_chat_completions_tok)));
+    ctx_http.post("/v1/chat/completions/input_tokens", ex_wrapper(lazy(&server_routes::post_chat_completions_tok)));
+    ctx_http.post("/responses/input_tokens",           ex_wrapper(lazy(&server_routes::post_responses_tok_oai)));
+    ctx_http.post("/v1/responses/input_tokens",        ex_wrapper(lazy(&server_routes::post_responses_tok_oai)));
+    ctx_http.post("/v1/messages/count_tokens",         ex_wrapper(lazy(&server_routes::post_anthropic_count_tokens))); // anthropic token counting
     // LoRA adapters hotswap
-    ctx_http.get ("/lora-adapters",            ex_wrapper(routes.get_lora_adapters));
-    ctx_http.post("/lora-adapters",            ex_wrapper(routes.post_lora_adapters));
+    ctx_http.get ("/lora-adapters",            ex_wrapper(lazy(&server_routes::get_lora_adapters)));
+    ctx_http.post("/lora-adapters",            ex_wrapper(lazy(&server_routes::post_lora_adapters)));
     // Save & load slots
-    ctx_http.get ("/slots",                    ex_wrapper(routes.get_slots));
-    ctx_http.post("/slots/:id_slot",           ex_wrapper(routes.post_slots));
+    ctx_http.get ("/slots",                    ex_wrapper(lazy(&server_routes::get_slots)));
+    ctx_http.post("/slots/:id_slot",           ex_wrapper(lazy(&server_routes::post_slots)));
 
     // resumable streaming: a child binds the local session factories, the router binds
     // proxies that resolve the owning child, see server-stream.h
@@ -508,7 +563,7 @@ int llama_server(common_params & params, int argc, char ** argv) {
             // stop the session GC first, it finalizes live sessions and wakes pending readers
             server_stream_session_manager_stop();
             ctx_http.stop();
-            ctx_server.terminate();
+            ctx_server->terminate();
             mcp_mgr.shutdown();
             llama_backend_free();
         };
@@ -521,22 +576,83 @@ int llama_server(common_params & params, int argc, char ** argv) {
         }
 
         // setup communication child --> router if necessary
-        if (child.is_child()) {
-            ctx_server.set_state_callback([&](server_state state, json payload) {
-                child.notify_to_router(server_state_to_str(state), payload);
-            });
-        }
-
-        if (!ctx_server.load_model(params)) {
-            clean_up();
-            if (ctx_http.thread.joinable()) {
-                ctx_http.thread.join();
+        auto set_child_callback = [&]() {
+            if (child.is_child()) {
+                ctx_server->set_state_callback([&](server_state state, json payload) {
+                    child.notify_to_router(server_state_to_str(state), payload);
+                });
             }
-            SRV_ERR("%s", "exiting due to model loading error\n");
-            return 1;
+        };
+        set_child_callback();
+
+        // ACI fork: engine-side speculative policy (embedded MTP-head auto,
+        // DSpark/DFlash qualification) and the RPC ring topology, applied
+        // before the load (tools/server/aci-engine.cpp)
+        std::string aci_dspark_status = "not_configured";
+        // everything but the block drafter, for the load-failure retry
+        common_params aci_fallback_params;
+        const bool aci_dspark_configured =
+            aci_server_configure_speculative(params, aci_dspark_status, aci_fallback_params);
+        {
+            std::string aci_error;
+            if (!aci_server_register_rpc_ring(params, aci_error)) {
+                clean_up();
+                if (ctx_http.thread.joinable()) {
+                    ctx_http.thread.join();
+                }
+                SRV_ERR("%s\n", aci_error.c_str());
+                return 1;
+            }
         }
 
-        routes.update_meta(ctx_server);
+        if (!ctx_server->load_model(params)) {
+            if (!aci_dspark_configured) {
+                clean_up();
+                if (ctx_http.thread.joinable()) {
+                    ctx_http.thread.join();
+                }
+                SRV_ERR("%s", "exiting due to model loading error\n");
+                return 1;
+            }
+
+            SRV_WRN("%s", "DSpark load failed; retrying without DSpark\n");
+            aci_dspark_status = "load_failed_fallback";
+            params = aci_fallback_params;
+            ctx_server = std::make_unique<server_context>();
+            set_child_callback();
+            if (!ctx_server->load_model(params)) {
+                clean_up();
+                if (ctx_http.thread.joinable()) {
+                    ctx_http.thread.join();
+                }
+                SRV_ERR("%s", "exiting due to model loading error after DSpark fallback\n");
+                return 1;
+            }
+        }
+
+        routes.emplace(params, *ctx_server);
+
+        // ACI fork: wire the engine capabilities and stats into the routes
+        // (tools/server/aci-engine.cpp)
+        {
+            llama_context * ll_ctx = ctx_server->get_llama_context();
+            const uint32_t aci_context_length = ll_ctx != nullptr ? llama_n_ctx(ll_ctx) : 0;
+            const auto aci_meta = ctx_server->get_meta();
+            const std::string aci_spec_mode = aci_speculative_mode(params, aci_dspark_configured, aci_dspark_status);
+            routes->aci_props = [&params, aci_meta, aci_context_length, aci_spec_mode, aci_dspark_status]() {
+                return aci_server_props_json(params, aci_meta, aci_context_length,
+                    aci_spec_mode, aci_dspark_status, /* decision_model */ false);
+            };
+            server_context * aci_ctx_server = ctx_server.get();
+            routes->aci_metrics = [aci_ctx_server]() {
+                return aci_server_metrics_lines(
+                    aci_ctx_server->get_prompt_state_stats(),
+                    aci_ctx_server->get_kv_occupancy_stats());
+            };
+            routes->aci_responses = responses_store;
+        }
+
+        routes->update_meta(*ctx_server);
         ctx_http.is_ready.store(true);
 
         SRV_INF("%s", "model loaded\n");
@@ -544,7 +660,7 @@ int llama_server(common_params & params, int argc, char ** argv) {
         shutdown_handler = [&](int) {
             mcp_mgr.shutdown();
             // this will unblock start_loop()
-            ctx_server.terminate();
+            ctx_server->terminate();
         };
     }
 
@@ -591,11 +707,11 @@ int llama_server(common_params & params, int argc, char ** argv) {
         std::thread monitor_thread;
         if (child.is_child()) {
             monitor_thread = child.setup(shutdown_handler);
-            child.notify_to_router(server_state_to_str(SERVER_STATE_READY), routes.get_model_info());
+            child.notify_to_router(server_state_to_str(SERVER_STATE_READY), routes->get_model_info());
         }
 
         // this call blocks the main thread until queue_tasks.terminate() is called
-        ctx_server.start_loop();
+        ctx_server->start_loop();
 
         clean_up();
         if (ctx_http.thread.joinable()) {
@@ -605,7 +721,7 @@ int llama_server(common_params & params, int argc, char ** argv) {
             monitor_thread.join();
         }
 
-        auto * ll_ctx = ctx_server.get_llama_context();
+        auto * ll_ctx = ctx_server->get_llama_context();
         if (ll_ctx != nullptr) {
             common_memory_breakdown_print(ll_ctx);
         }

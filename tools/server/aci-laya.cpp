@@ -14,18 +14,13 @@ bool aci_laya_model_file(const char * path) {
         std::string(gguf_get_val_str(meta.get(), key)) == "laya";
 }
 
-aci_laya::aci_laya(const aci_batcher_params & params)
+aci_laya::aci_laya(const common_params & params, bool use_gpu)
     : model(nullptr, laya_model_free), context(nullptr, laya_free) {
-    if ((params.rpc_servers && params.rpc_servers[0]) ||
-            (params.mmproj_path && params.mmproj_path[0]) ||
-            (params.mtp_draft_path && params.mtp_draft_path[0])) {
-        throw std::invalid_argument("Laya does not support RPC, projectors, or speculative decoding");
-    }
-    model.reset(laya_model_load_from_file(params.model_path, params.n_gpu_layers != 0));
-    context.reset(laya_init(model.get(), std::max(1, params.n_threads)));
+    model.reset(laya_model_load_from_file(params.model.path.c_str(), use_gpu));
+    context.reset(laya_init(model.get(), std::max(1, params.cpuparams.n_threads)));
 }
 
-static std::string laya_request_text(const common_json & body, bool responses) {
+std::string aci_laya_request_text(const common_json & body, bool responses) {
     for (const char * key : {"tools", "stop", "logprobs", "top_logprobs", "logit_bias", "previous_response_id"}) {
         if (body.contains(key) && !body[key].is_null() && body[key] != false && !body[key].empty()) {
             throw std::invalid_argument(std::string("Laya does not support ") + key);
@@ -58,10 +53,11 @@ static std::string laya_request_text(const common_json & body, bool responses) {
     return content[0].at("text").get<std::string>();
 }
 
-common_json aci_laya::chat(const common_json & body, aci_stream_callback callback, void * data,
-                         const std::function<bool()> & should_stop) {
+common_json aci_laya::chat(const common_json & body,
+                           const std::function<bool(const std::string &)> & on_event,
+                           const std::function<bool()> & should_stop) {
     const bool responses = body.value("__aci_response_format", "") == "responses";
-    const auto text = laya_request_text(body, responses);
+    const auto text = aci_laya_request_text(body, responses);
     if (text.size() > 65536) throw std::invalid_argument("Laya input exceeds 64 KiB");
     const auto request = common_json::parse(text);
     laya_validate_request(request);
@@ -79,7 +75,7 @@ common_json aci_laya::chat(const common_json & body, aci_stream_callback callbac
     const auto name = body.value("model", std::string("laya-multilingual"));
     const auto id = std::string(responses ? "resp_" : "chatcmpl-") + random_string();
     const auto created = std::time(nullptr);
-    if (!callback) {
+    if (!on_event) {
         if (responses) {
             common_oaicompat_responses_params params;
             params.id = id; params.model = name; params.created = created; params.usage = usage;
@@ -92,7 +88,7 @@ common_json aci_laya::chat(const common_json & body, aci_stream_callback callbac
     const auto emit = [&](const common_json & event) {
         if (should_stop()) return false;
         const auto payload = event.dump();
-        return callback(ACI_DELTA_JSON_EVENT, payload.c_str(), -1, nullptr, data);
+        return on_event(payload);
     };
     if (responses) {
         common_oaicompat_response_stream_state state;

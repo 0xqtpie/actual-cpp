@@ -1,5 +1,4 @@
 #include "../src/llama-memory.h"
-#include "aci-batcher.h"
 #include "fit.h"
 #include "gguf.h"
 #include "oaicompat.h"
@@ -362,179 +361,8 @@ static void test_speculative_fit_uses_draft_load_params(testing & t) {
     t.assert_equal("draft fitting must reserve target parallel outputs", 4, draft.n_outputs_max);
 }
 
-static void test_aci_batcher_embedded_state_is_disabled(testing & t) {
-    static_assert(sizeof(void *) != 8 || sizeof(aci_batcher_params) == 96,
-                  "aci_batcher_params is a frozen legacy ABI");
-    static_assert(sizeof(aci_batcher_prompt_state_options_v1) == 24,
-                  "prompt-state options v1 must have a fixed C layout");
-    static_assert(sizeof(aci_batcher_prompt_state_stats_v1) == 80,
-                  "prompt-state stats v1 must have a fixed C layout");
-    static_assert(sizeof(aci_batcher_kv_occupancy_stats_v1) == 32,
-                  "KV occupancy stats v1 must have a fixed C layout");
-    static_assert(ACI_BATCHER_KV_OCCUPANCY_UNAVAILABLE == 0,
-                  "zeroed KV occupancy snapshots must be unavailable");
-    static_assert(ACI_BATCHER_KV_OCCUPANCY_AVAILABLE == 1 &&
-                  ACI_BATCHER_KV_OCCUPANCY_UNSUPPORTED == 2,
-                  "KV occupancy availability values must remain fixed");
-    t.assert_equal("null batchers must expose stable empty reasoning capabilities",
-                   std::string(R"({"efforts":[],"defaultEffort":null,"canDisable":false})"),
-                   std::string(aci_batcher_reasoning_capabilities_json(nullptr)));
 
-    aci_batcher_params input{};
-    input.fit_params = true;
-    input.memory_margin_bytes = 1234;
-    const common_params params = aci_batcher_common_params(input);
 
-    t.assert_true("embedded batcher must not cache idle slot state", !params.cache_idle_slots);
-    t.assert_equal("embedded batcher must disable the host prompt cache", 0, params.cache_ram_mib);
-    t.assert_equal("embedded batcher must not retain context checkpoints", 0, params.n_ctx_checkpoints);
-    t.assert_true("embedded parameter fitting must fail closed", params.fit_params_strict);
-    t.assert_equal("embedded fitting must allocate the complete tensor override buffer",
-                   llama_max_tensor_buft_overrides(), params.tensor_buft_overrides.size());
-    t.assert_equal("embedded fitting must reserve the configured independent host margin",
-                   size_t(1234), params.fit_params_host_target);
-    t.assert_true("embedded tensor overrides must start terminated",
-                  params.tensor_buft_overrides.back().pattern == nullptr &&
-                      params.tensor_buft_overrides.back().buft == nullptr);
-
-    const aci_batcher_prompt_state_options_v1 options = aci_batcher_default_prompt_state_options_v1();
-    t.assert_equal("legacy prompt-state options must report their complete size",
-                   uint32_t(sizeof(options)), options.struct_size);
-    t.assert_equal("legacy prompt-state options must use version one",
-                   uint32_t(ACI_BATCHER_PROMPT_STATE_OPTIONS_VERSION_1), options.version);
-    t.assert_equal("legacy batcher delegation must keep the prompt cache off",
-                   uint64_t(0), options.prompt_cache_limit_bytes);
-    t.assert_equal("legacy batcher delegation must keep idle-slot caching off",
-                   uint32_t(0), options.cache_idle_slots);
-    t.assert_equal("legacy batcher delegation must keep checkpoints off",
-                   uint32_t(0), options.max_checkpoints_per_slot);
-}
-
-static void test_aci_batcher_prompt_state_options_are_bounded(testing & t) {
-    aci_batcher_params input{};
-    aci_batcher_prompt_state_options_v1 options = aci_batcher_default_prompt_state_options_v1();
-    options.prompt_cache_limit_bytes = 4097;
-    options.cache_idle_slots = 1;
-
-    std::string error;
-    t.assert_true("a byte-capped prompt cache must be accepted",
-                  aci_batcher_validate_prompt_state_options(&options, error));
-
-    const common_params params = aci_batcher_common_params(input, options);
-    t.assert_equal("embedded cache must preserve the exact byte cap", size_t(4097), params.cache_ram_bytes);
-    t.assert_equal("exact-byte cache options must not use the MiB compatibility field", 0, params.cache_ram_mib);
-    t.assert_true("bounded options must enable idle-slot caching", params.cache_idle_slots);
-    t.assert_equal("embedded checkpoints must remain disabled", 0, params.n_ctx_checkpoints);
-
-    options.max_checkpoints_per_slot = 1;
-    t.assert_true("nonzero embedded checkpoints must be rejected",
-                  !aci_batcher_validate_prompt_state_options(&options, error));
-    t.assert_true("checkpoint rejection must report a reason", !error.empty());
-
-    options.max_checkpoints_per_slot = 0;
-    options.prompt_cache_limit_bytes = 0;
-    t.assert_true("idle-slot caching without a byte cap must be rejected",
-                  !aci_batcher_validate_prompt_state_options(&options, error));
-
-    options.cache_idle_slots = 0;
-    options.prompt_cache_limit_bytes = 1;
-    t.assert_true("a byte cap without idle-slot caching must be rejected",
-                  !aci_batcher_validate_prompt_state_options(&options, error));
-
-    options.prompt_cache_limit_bytes = 0;
-    options.version++;
-    t.assert_true("unknown prompt-state option versions must be rejected",
-                  !aci_batcher_validate_prompt_state_options(&options, error));
-
-    aci_batcher_prompt_state_stats_v1 stats {};
-    stats.struct_size = sizeof(stats) - 1;
-    stats.version = ACI_BATCHER_PROMPT_STATE_STATS_VERSION_1;
-    stats.kv_capacity_bytes = 42;
-    t.assert_true("undersized stats snapshots must be rejected before writing",
-                  !aci_batcher_get_prompt_state_stats_v1(nullptr, &stats));
-    t.assert_equal("rejected stats snapshots must remain untouched", uint64_t(42), stats.kv_capacity_bytes);
-
-    stats.struct_size = sizeof(stats);
-    stats.version++;
-    stats.kv_capacity_bytes = 43;
-    t.assert_true("unknown stats versions must be rejected before writing",
-                  !aci_batcher_get_prompt_state_stats_v1(nullptr, &stats));
-    t.assert_equal("version-rejected stats snapshots must remain untouched", uint64_t(43), stats.kv_capacity_bytes);
-
-    aci_batcher_kv_occupancy_stats_v1 occupancy{};
-    occupancy.struct_size    = sizeof(occupancy) - 1;
-    occupancy.version        = ACI_BATCHER_KV_OCCUPANCY_STATS_VERSION_1;
-    occupancy.occupied_cells = 44;
-    t.assert_true("undersized occupancy snapshots must be rejected before writing",
-                  !aci_batcher_get_kv_occupancy_stats_v1(nullptr, &occupancy));
-    t.assert_equal("rejected occupancy snapshots must remain untouched", uint64_t(44), occupancy.occupied_cells);
-
-    occupancy.struct_size = sizeof(occupancy);
-    occupancy.version++;
-    occupancy.capacity_cells = 45;
-    t.assert_true("unknown occupancy versions must be rejected before writing",
-                  !aci_batcher_get_kv_occupancy_stats_v1(nullptr, &occupancy));
-    t.assert_equal("version-rejected occupancy snapshots must remain untouched", uint64_t(45),
-                   occupancy.capacity_cells);
-}
-
-static void test_kv_occupancy_abi_contract(testing & t) {
-    t.assert_true("null occupancy output must be rejected", !aci_batcher_get_kv_occupancy_stats_v1(nullptr, nullptr));
-
-    aci_batcher_kv_occupancy_stats_v1 occupancy{
-        uint32_t(sizeof(occupancy)), ACI_BATCHER_KV_OCCUPANCY_STATS_VERSION_1, 77, 88, 99, 100,
-    };
-    t.assert_true("null batcher must be rejected before writing",
-                  !aci_batcher_get_kv_occupancy_stats_v1(nullptr, &occupancy));
-    t.assert_equal("null batcher must preserve availability", uint32_t(77), occupancy.availability);
-    t.assert_equal("null batcher must preserve reserved", uint32_t(88), occupancy.reserved);
-    t.assert_equal("null batcher must preserve occupied cells", uint64_t(99), occupancy.occupied_cells);
-    t.assert_equal("null batcher must preserve capacity cells", uint64_t(100), occupancy.capacity_cells);
-
-    aci_batcher_params params                           = aci_batcher_default_params();
-    params.model_path                                   = "unused.gguf";
-    aci_batcher_prompt_state_options_v1 invalid_options = aci_batcher_default_prompt_state_options_v1();
-    invalid_options.version++;
-    aci_batcher * batcher = aci_batcher_init_with_options_v1(&params, &invalid_options);
-    t.assert_true("invalid initialization options must still return a batcher error handle", batcher != nullptr);
-    if (batcher == nullptr) {
-        return;
-    }
-
-    occupancy             = {};
-    occupancy.struct_size = sizeof(occupancy);
-    occupancy.version     = ACI_BATCHER_KV_OCCUPANCY_STATS_VERSION_1;
-    t.assert_true("valid unavailable occupancy requests must succeed",
-                  aci_batcher_get_kv_occupancy_stats_v1(batcher, &occupancy));
-    t.assert_equal("uninitialized batchers must report unavailable occupancy",
-                   uint32_t(ACI_BATCHER_KV_OCCUPANCY_UNAVAILABLE), occupancy.availability);
-    t.assert_equal("unavailable occupancy must not expose occupied cells", uint64_t(0), occupancy.occupied_cells);
-    t.assert_equal("unavailable occupancy must not expose capacity cells", uint64_t(0), occupancy.capacity_cells);
-    t.assert_equal("the ABI reserved field must be cleared", uint32_t(0), occupancy.reserved);
-    aci_batcher_free(batcher);
-
-    occupancy             = {};
-    occupancy.struct_size = sizeof(occupancy);
-    occupancy.version     = ACI_BATCHER_KV_OCCUPANCY_STATS_VERSION_1;
-    const server_kv_occupancy_stats unsupported{ SERVER_KV_OCCUPANCY_UNSUPPORTED, 0, 0 };
-    t.assert_true("valid unsupported occupancy snapshots must succeed",
-                  aci_batcher_write_kv_occupancy_stats_v1(unsupported, &occupancy));
-    t.assert_equal("unsupported occupancy must remain explicit in the ABI",
-                   uint32_t(ACI_BATCHER_KV_OCCUPANCY_UNSUPPORTED), occupancy.availability);
-    t.assert_equal("unsupported ABI snapshots must not expose occupied cells", uint64_t(0), occupancy.occupied_cells);
-    t.assert_equal("unsupported ABI snapshots must not expose capacity cells", uint64_t(0), occupancy.capacity_cells);
-
-    occupancy             = {};
-    occupancy.struct_size = sizeof(occupancy);
-    occupancy.version     = ACI_BATCHER_KV_OCCUPANCY_STATS_VERSION_1;
-    const server_kv_occupancy_stats malformed{ SERVER_KV_OCCUPANCY_AVAILABLE, 9, 8 };
-    t.assert_true("malformed internal snapshots must be normalized",
-                  aci_batcher_write_kv_occupancy_stats_v1(malformed, &occupancy));
-    t.assert_equal("malformed internal snapshots must fail closed", uint32_t(ACI_BATCHER_KV_OCCUPANCY_UNSUPPORTED),
-                   occupancy.availability);
-    t.assert_equal("malformed ABI snapshots must not expose occupied cells", uint64_t(0), occupancy.occupied_cells);
-    t.assert_equal("malformed ABI snapshots must not expose capacity cells", uint64_t(0), occupancy.capacity_cells);
-}
 
 static void test_kv_occupancy_context_aggregation(testing & t) {
     const llama_memory_kv_occupancy target = llama_memory_kv_occupancy::supported_cells(2, 8);
@@ -625,222 +453,9 @@ static void test_kv_occupancy_store_publishes_coherent_pairs(testing & t) {
                   coherent.load(std::memory_order_acquire));
 }
 
-struct temporary_gguf_file {
-    std::filesystem::path path;
 
-    temporary_gguf_file(
-            const std::string & architecture,
-            enum llama_ftype ftype,
-            bool dspark_tensors,
-            uint32_t block_size = 0,
-            uint32_t embedding_length = 4,
-            bool fc_tensor_only = false) {
-        static std::atomic<uint64_t> sequence { 0 };
-        path = std::filesystem::temp_directory_path() /
-            ("aci-dspark-test-" + std::to_string(sequence.fetch_add(1)) + ".gguf");
 
-        gguf_context * gguf = gguf_init_empty();
-        gguf_set_val_str(gguf, "general.architecture", architecture.c_str());
-        gguf_set_val_u32(gguf, "general.file_type", static_cast<uint32_t>(ftype));
-        const char * tokens[] = { "a", "b", "c", "d", "e", "f", "g", "h" };
-        gguf_set_arr_str(gguf, "tokenizer.ggml.tokens", tokens, 8);
-        if (architecture == "qwen3") {
-            gguf_set_val_u32(gguf, "qwen3.embedding_length", embedding_length);
-            gguf_set_val_u32(gguf, "qwen3.block_count", 4);
-        } else if (architecture == "dflash") {
-            const int32_t target_layers[] = { 1, 3 };
-            gguf_set_val_u32(gguf, "dflash.embedding_length", embedding_length);
-            gguf_set_arr_data(gguf, "dflash.target_layers", GGUF_TYPE_INT32, target_layers, 2);
-        }
-        if (block_size > 0) {
-            gguf_set_val_u32(gguf, "dflash.block_size", block_size);
-        }
 
-        ggml_context * tensor_ctx = nullptr;
-        if (fc_tensor_only) {
-            ggml_init_params init_params {};
-            init_params.mem_size = 8192;
-            tensor_ctx = ggml_init(init_params);
-            ggml_tensor * fc = ggml_new_tensor_2d(
-                tensor_ctx, GGML_TYPE_F32, embedding_length * 2, embedding_length);
-            ggml_set_name(fc, "fc.weight");
-            gguf_add_tensor(gguf, fc);
-        } else if (dspark_tensors) {
-            ggml_init_params init_params {};
-            init_params.mem_size = 8192;
-            tensor_ctx = ggml_init(init_params);
-            ggml_tensor * markov_w1 = ggml_new_tensor_2d(tensor_ctx, GGML_TYPE_F32, 2, 8);
-            ggml_tensor * markov_w2 = ggml_new_tensor_2d(tensor_ctx, GGML_TYPE_F32, 2, 8);
-            ggml_tensor * conf_proj = ggml_new_tensor_2d(
-                tensor_ctx, GGML_TYPE_F32, embedding_length + 2, 1);
-            ggml_tensor * fc = ggml_new_tensor_2d(
-                tensor_ctx, GGML_TYPE_F32, embedding_length * 2, embedding_length);
-            ggml_set_name(markov_w1, "markov_w1.weight");
-            ggml_set_name(markov_w2, "markov_w2.weight");
-            ggml_set_name(conf_proj, "conf_proj.weight");
-            ggml_set_name(fc, "fc.weight");
-            gguf_add_tensor(gguf, markov_w1);
-            gguf_add_tensor(gguf, markov_w2);
-            gguf_add_tensor(gguf, conf_proj);
-            gguf_add_tensor(gguf, fc);
-        }
-
-        gguf_write_to_file(gguf, path.string().c_str(), false);
-        if (tensor_ctx != nullptr) {
-            ggml_free(tensor_ctx);
-        }
-        gguf_free(gguf);
-    }
-
-    ~temporary_gguf_file() {
-        std::error_code error;
-        std::filesystem::remove(path, error);
-    }
-};
-
-static void test_aci_batcher_dspark_options_are_versioned(testing & t) {
-    static_assert(sizeof(void *) != 8 || sizeof(aci_batcher_speculative_options_v1) == 16,
-                  "speculative options v1 must have a fixed C layout");
-
-    aci_batcher_speculative_options_v1 options = aci_batcher_default_speculative_options_v1();
-    std::string error;
-    t.assert_equal("speculative options report their complete size",
-                   uint32_t(sizeof(options)), options.struct_size);
-    t.assert_equal("speculative options use version one",
-                   uint32_t(ACI_BATCHER_SPECULATIVE_OPTIONS_VERSION_1), options.version);
-    t.assert_true("default speculative options are accepted",
-                  aci_batcher_validate_speculative_options(&options, error));
-
-    options.struct_size--;
-    t.assert_true("undersized speculative options are rejected",
-                  !aci_batcher_validate_speculative_options(&options, error));
-    options = aci_batcher_default_speculative_options_v1();
-    options.version++;
-    t.assert_true("unknown speculative option versions are rejected",
-                  !aci_batcher_validate_speculative_options(&options, error));
-}
-
-static void test_aci_batcher_dspark_policy_is_fail_closed(testing & t) {
-    temporary_gguf_file target("qwen3", LLAMA_FTYPE_MOSTLY_BF16, false);
-    temporary_gguf_file draft("dflash", LLAMA_FTYPE_MOSTLY_BF16, true, 7);
-
-    common_params params;
-    params.model.path = target.path.string();
-    params.n_gpu_layers = -1;
-
-    aci_batcher_speculative_options_v1 options = aci_batcher_default_speculative_options_v1();
-    std::string status;
-
-    const std::string draft_path = draft.path.string();
-    options.dspark_draft_path = draft_path.c_str();
-    t.assert_true("qualified CUDA target and DSpark draft enable DSpark",
-                  aci_batcher_configure_dspark(params, options, true, status));
-    t.assert_equal("qualified DSpark status is enabled", std::string("enabled"), status);
-    t.assert_equal("DSpark uses the trained seven-token block", 7, params.speculative.draft.n_max);
-    t.assert_true("DSpark replaces the speculative type",
-                  params.speculative.types == std::vector<common_speculative_type> {
-                      COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK });
-
-    params = common_params {};
-    params.model.path = target.path.string();
-    params.n_gpu_layers = -1;
-    t.assert_true("DSpark does not enable without local CUDA",
-                  !aci_batcher_configure_dspark(params, options, false, status));
-    t.assert_equal("missing CUDA reports a stable reason", std::string("local_cuda_unavailable"), status);
-
-    params.rpc_servers = "192.0.2.1:50052";
-    t.assert_true("DSpark does not enable for distributed execution",
-                  !aci_batcher_configure_dspark(params, options, true, status));
-    t.assert_equal("distributed execution reports a stable reason",
-                   std::string("distributed_execution_unsupported"), status);
-}
-
-static void test_aci_batcher_dspark_metadata_is_qualified(testing & t) {
-    temporary_gguf_file target("qwen3", LLAMA_FTYPE_MOSTLY_BF16, false);
-    temporary_gguf_file quantized_target("qwen3", LLAMA_FTYPE_MOSTLY_Q4_K_M, false);
-    temporary_gguf_file draft("dflash", LLAMA_FTYPE_MOSTLY_BF16, true, 7);
-    temporary_gguf_file wrong_size_draft("dflash", LLAMA_FTYPE_MOSTLY_BF16, true, 7, 2);
-    temporary_gguf_file plain_dflash("dflash", LLAMA_FTYPE_MOSTLY_BF16, false, 7);
-
-    const std::string draft_path = draft.path.string();
-    const std::string plain_dflash_path = plain_dflash.path.string();
-    aci_batcher_speculative_options_v1 options = aci_batcher_default_speculative_options_v1();
-    options.dspark_draft_path = draft_path.c_str();
-
-    common_params params;
-    params.model.path = quantized_target.path.string();
-    params.n_gpu_layers = -1;
-    std::string status;
-    t.assert_true("unqualified target quantization keeps DSpark disabled",
-                  !aci_batcher_configure_dspark(params, options, true, status));
-    t.assert_equal("unqualified quantization reports a stable reason",
-                   std::string("target_quantization_unqualified"), status);
-
-    params = common_params {};
-    params.model.path = target.path.string();
-    params.n_gpu_layers = -1;
-    options.dspark_draft_path = plain_dflash_path.c_str();
-    t.assert_true("plain DFlash metadata without its fc projection stays disabled",
-                  !aci_batcher_configure_dspark(params, options, true, status));
-    t.assert_equal("an incomplete DFlash draft reports a stable reason",
-                   std::string("target_draft_incompatible"), status);
-
-    const std::string wrong_size_draft_path = wrong_size_draft.path.string();
-    options.dspark_draft_path = wrong_size_draft_path.c_str();
-    t.assert_true("a DSpark draft trained for a different target stays disabled",
-                  !aci_batcher_configure_dspark(params, options, true, status));
-    t.assert_equal("target and draft mismatch reports a stable reason",
-                   std::string("target_draft_incompatible"), status);
-}
-
-static void test_aci_batcher_plain_dflash_is_enabled_on_any_gpu(testing & t) {
-    temporary_gguf_file quantized_target("qwen3", LLAMA_FTYPE_MOSTLY_Q4_K_M, false);
-    temporary_gguf_file dflash("dflash", LLAMA_FTYPE_MOSTLY_BF16, false, 8, 4, true);
-    temporary_gguf_file wrong_width("dflash", LLAMA_FTYPE_MOSTLY_BF16, false, 8, 2, true);
-    temporary_gguf_file dspark("dflash", LLAMA_FTYPE_MOSTLY_BF16, true, 7);
-
-    aci_batcher_speculative_options_v1 options = aci_batcher_default_speculative_options_v1();
-    const std::string dflash_path = dflash.path.string();
-    options.dspark_draft_path = dflash_path.c_str();
-
-    common_params params;
-    params.model.path = quantized_target.path.string();
-    params.n_gpu_layers = -1;
-    std::string status;
-    t.assert_true("a DFlash draft enables on a quantized target without CUDA",
-                  aci_batcher_configure_dspark(params, options, false, status));
-    t.assert_equal("DFlash reports its own status", std::string("enabled_dflash"), status);
-    t.assert_equal("DFlash drafts one less than its block", 7, params.speculative.draft.n_max);
-    t.assert_true("DFlash replaces the speculative type",
-                  params.speculative.types == std::vector<common_speculative_type> {
-                      COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH });
-
-    params = common_params {};
-    params.model.path = quantized_target.path.string();
-    params.n_gpu_layers = 0;
-    t.assert_true("DFlash needs GPU offload",
-                  !aci_batcher_configure_dspark(params, options, true, status));
-    t.assert_equal("CPU-only DFlash reports a stable reason", std::string("gpu_offload_disabled"), status);
-
-    const std::string wrong_path = wrong_width.path.string();
-    options.dspark_draft_path = wrong_path.c_str();
-    params = common_params {};
-    params.model.path = quantized_target.path.string();
-    params.n_gpu_layers = -1;
-    t.assert_true("a DFlash draft for another target width stays disabled",
-                  !aci_batcher_configure_dspark(params, options, false, status));
-    t.assert_equal("width mismatch reports a stable reason", std::string("target_draft_incompatible"), status);
-
-    const std::string dspark_path = dspark.path.string();
-    options.dspark_draft_path = dspark_path.c_str();
-    params = common_params {};
-    params.model.path = quantized_target.path.string();
-    params.n_gpu_layers = -1;
-    t.assert_true("a DSpark draft keeps the DSpark target rules",
-                  !aci_batcher_configure_dspark(params, options, true, status));
-    t.assert_equal("DSpark still rejects quantized targets",
-                   std::string("target_quantization_unqualified"), status);
-}
 
 static void test_prompt_cache_limit_resolution_is_exact(testing & t) {
     common_params params;
@@ -1217,6 +832,19 @@ static void test_mtp_fit_context_references_target_context(testing & t) {
     t.assert_true("MTP fitting must expose target tensors and memory through ctx_other",
                   cparams.ctx_other == ctx_tgt);
     t.assert_equal("MTP fitting must not allocate recurrent speculative sequences", uint32_t(0), cparams.n_rs_seq);
+}
+
+static void test_draft_fit_context_references_target_context(testing & t) {
+    common_params params;
+    int target_marker = 0;
+    auto * ctx_tgt = reinterpret_cast<llama_context *>(&target_marker);
+
+    const llama_context_params cparams = server_speculative_fit_context_params(params, false, ctx_tgt);
+
+    t.assert_true("a draft model keeps the default context type", cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP);
+    t.assert_true("a block drafter (DFlash, DSpark) is measured against the target context",
+                  cparams.ctx_other == ctx_tgt);
+    t.assert_equal("draft fitting must not allocate recurrent speculative sequences", uint32_t(0), cparams.n_rs_seq);
 }
 
 struct expected_function_call_event {
@@ -1779,15 +1407,8 @@ int main() {
     t.test("prompt cache discards failed draft restore", test_prompt_cache_draft_restore_failure_discards_state);
     t.test("prompt clear releases checkpoints", test_prompt_clear_releases_checkpoint_state);
     t.test("speculative fit uses draft load params", test_speculative_fit_uses_draft_load_params);
-    t.test("ACI batcher disables host prompt state", test_aci_batcher_embedded_state_is_disabled);
-    t.test("ACI batcher prompt-state options stay bounded", test_aci_batcher_prompt_state_options_are_bounded);
-    t.test("ACI batcher KV occupancy ABI stays versioned", test_kv_occupancy_abi_contract);
     t.test("KV occupancy aggregates target and draft contexts", test_kv_occupancy_context_aggregation);
     t.test("KV occupancy publication keeps pairs coherent", test_kv_occupancy_store_publishes_coherent_pairs);
-    t.test("ACI batcher DSpark options stay versioned", test_aci_batcher_dspark_options_are_versioned);
-    t.test("ACI batcher DSpark policy fails closed", test_aci_batcher_dspark_policy_is_fail_closed);
-    t.test("ACI batcher DSpark metadata is qualified", test_aci_batcher_dspark_metadata_is_qualified);
-    t.test("ACI batcher enables plain DFlash on any GPU", test_aci_batcher_plain_dflash_is_enabled_on_any_gpu);
     t.test("prompt cache resolves exact fit limits", test_prompt_cache_limit_resolution_is_exact);
     t.test("prompt cache fit reserve follows host memory domain", test_prompt_cache_fit_reservation_uses_host_memory_domain);
     t.test("sidecar fit reservations follow target device order", test_sidecar_fit_reservations_follow_target_device_order);
@@ -1800,6 +1421,7 @@ int main() {
     t.test("target fit accounts for shared host memory", test_target_fit_accounts_shared_host_memory);
     t.test("sidecar fit reservations grow monotonically", test_sidecar_fit_reservations_grow_monotonically);
     t.test("MTP fit context references target context", test_mtp_fit_context_references_target_context);
+    t.test("draft fit context references target context", test_draft_fit_context_references_target_context);
     t.test("remote media URLs rejected when fetch disabled", test_remote_media_urls_rejected_when_fetch_disabled);
     t.test("data: URLs accepted when remote fetch disabled", test_data_urls_still_accepted_when_remote_fetch_disabled);
     t.test("standard reasoning effort fields are normalized", test_standard_reasoning_effort_fields_are_normalized);
