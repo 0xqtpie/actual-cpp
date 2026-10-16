@@ -149,6 +149,35 @@ const toks_family k_families[] = {
         R"json({"type":"ByteLevel","add_prefix_space":true,"trim_offsets":false,"use_regex":true})json",
         R"json({"type":"ByteLevel","add_prefix_space":true,"trim_offsets":true,"use_regex":true})json",
     },
+    // nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16@533d66230b6e75518bf32d2d7a7b95a24c3dd517 tokenizer.json, sha256 d0432ad8b1c2984a2e2dca82e1933e3fd5628df6e95c51fba4c3ee9950dce299
+    {
+        "pixtral", true, true,
+        R"json("type":"BPE","dropout":null,"unk_token":null,"continuing_subword_prefix":null,"end_of_word_suffix":null,"fuse_unk":false,"byte_fallback":false,"ignore_merges":true)json",
+        R"json(null)json",
+        R"json({"type":"Sequence","pretokenizers":[{"type":"Split","pattern":{"Regex":"[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"},"behavior":"Isolated","invert":false},{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":false}]})json",
+        R"json({"type":"ByteLevel","add_prefix_space":true,"trim_offsets":false,"use_regex":true})json",
+        R"json({"type":"ByteLevel","add_prefix_space":true,"trim_offsets":true,"use_regex":true})json",
+    },
+    // meta-models/Muse-Glimmer-30B@97c77dff50b2797bcc558fa2d909761dbc575c59 tokenizer.json, sha256 c9dbee66967b58f31a7c27f723c3760da3526ccd0427578e8905b0abb0031c4d
+    {
+        "llama4", false, true,
+        R"json("type":"BPE","dropout":null,"unk_token":null,"continuing_subword_prefix":null,"end_of_word_suffix":null,"fuse_unk":false,"byte_fallback":false,"ignore_merges":true)json",
+        R"json(null)json",
+        R"json({"type":"Sequence","pretokenizers":[{"type":"Split","pattern":{"Regex":"[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"},"behavior":"Isolated","invert":false},{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":false}]})json",
+        R"json({"type":"TemplateProcessing","single":[{"SpecialToken":{"id":"<|begin_of_text|>","type_id":0}},{"Sequence":{"id":"A","type_id":0}}],"pair":[{"SpecialToken":{"id":"<|begin_of_text|>","type_id":0}},{"Sequence":{"id":"A","type_id":0}},{"SpecialToken":{"id":"<|begin_of_text|>","type_id":1}},{"Sequence":{"id":"B","type_id":1}}],"special_tokens":{"<|begin_of_text|>":{"id":"<|begin_of_text|>","ids":[200000],"tokens":["<|begin_of_text|>"]}}})json",
+        R"json({"type":"ByteLevel","add_prefix_space":true,"trim_offsets":true,"use_regex":true})json",
+    },
+    // deepseek-ai/DeepSeek-V4-Flash-0731@7872f01b1d1fe23eabc4c98b48bffcef5a386062 tokenizer.json, sha256 8f9f37ca37fdc4f5fd36d5cf4d3b0e8392edb4e894fd10cc0d70b4957c8633cf
+    // model.vocab lists only 3 of the 1283 added tokens (BOS, EOS, pad at ids 0-2), so the rebuilt vocab lists all of
+    // them to stay dense. No merge produces an added token and none clashes with another vocab string, so ids match.
+    {
+        "joyai-llm", true, true,
+        R"json("type":"BPE","dropout":null,"unk_token":null,"continuing_subword_prefix":null,"end_of_word_suffix":null,"fuse_unk":false,"byte_fallback":false)json",
+        R"json({"type":"Sequence","normalizers":[]})json",
+        R"json({"type":"Sequence","pretokenizers":[{"type":"Split","pattern":{"Regex":"\\p{N}{1,3}"},"behavior":"Isolated","invert":false},{"type":"Split","pattern":{"Regex":"[一-龥぀-ゟ゠-ヿ]+"},"behavior":"Isolated","invert":false},{"type":"Split","pattern":{"Regex":"[!\"#$%&'()*+,\\-./:;<=>?@\\[\\\\\\]^_`{|}~][A-Za-z]+|[^\r\n\\p{L}\\p{P}\\p{S}]?[\\p{L}\\p{M}]+| ?[\\p{P}\\p{S}]+[\r\n]*|\\s*[\r\n]+|\\s+(?!\\S)|\\s+"},"behavior":"Isolated","invert":false},{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":false}]})json",
+        R"json({"type":"ByteLevel","add_prefix_space":true,"trim_offsets":false,"use_regex":true})json",
+        R"json({"type":"ByteLevel","add_prefix_space":true,"trim_offsets":true,"use_regex":true})json",
+    },
 };
 
 constexpr uint32_t k_added_attrs = LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_USER_DEFINED | LLAMA_TOKEN_ATTR_UNKNOWN;
@@ -176,6 +205,10 @@ const toks_verified k_verified[] = {
     { "refact",         0x11258902f71b3cc6ull, "models/ggml-vocab-refact.gguf (smallcloudai/Refact-1_6B)" },
     { "mpt",            0xde0dd17d38919797ull, "models/ggml-vocab-mpt.gguf (mosaicml/mpt-7b)" },
     { "command-r",      0x9f251d1c4c8c4c6eull, "models/ggml-vocab-command-r.gguf (CohereForAI/c4ai-command-r-v01)" },
+    { "pixtral",        0x92775da7e7b8345cull, "models/ggml-vocab-nemotron-3.5-super-vl.gguf (nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16@533d6623; also Nemotron-3-Nano-Omni-30B-A3B@87c1afb6)" },
+    { "pixtral",        0xa0974f198975fe58ull, "models/ggml-vocab-nemotron-3.5-lightning.gguf (nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16@33268dc8)" },
+    { "llama4",         0x28f9ad8eea56335bull, "models/ggml-vocab-muse-glimmer.gguf (meta-models/Muse-Glimmer-30B@97c77dff)" },
+    { "joyai-llm",      0xdb321c044d7117bbull, "models/ggml-vocab-deepseek-v4-flash.gguf (deepseek-ai/DeepSeek-V4-Flash-0731@7872f01b)" },
 };
 
 uint64_t fnv1a(uint64_t h, const void * data, size_t n) {

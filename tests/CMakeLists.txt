@@ -221,11 +221,46 @@ if (TARGET toks)
     llama_test_toks_new(mpt           ggml-vocab-mpt.gguf             59dc382612866d1fc6c11ea531318d327598f3412d9c8f8600607cdf3030898f native-fails)
     llama_test_toks_new(command-r     ggml-vocab-command-r.gguf       a2f8cfea952ef7c391a6d92a1c309d0bd32e36384d9b9230569a7425732f27d9 native-fails)
 
+    # the vocabs added by the families-2 challenge (tests/toks-challenge-families-2/README.md)
+    set(TOKS_CHALLENGE_NEW2      ${CMAKE_CURRENT_SOURCE_DIR}/toks-challenge-families-2)
+    set(TOKS_CHALLENGE_NEW2_ROOT 9162df95dfd7a9864e471ce6a9203deccde21868568cab2c23671fed2709b18d)
+
+    function(llama_test_toks_new2 family vocab vocab_sha256)
+        set(TEST_NAME test-tokenizer-toks-${family})
+        set(EXPECT toks)
+        set(CHUNK "")
+        if (ARGC GREATER 3)
+            if (ARGV3 STREQUAL "native-fails")
+                set(EXPECT native-fails)
+                set(TEST_NAME ${TEST_NAME}-native-fails)
+            else()
+                set(CHUNK ${ARGV3})
+                set(TEST_NAME ${TEST_NAME}-chunked)
+            endif()
+        endif()
+        add_test(NAME ${TEST_NAME} COMMAND ${CMAKE_COMMAND}
+            -DDIR=${TOKS_CHALLENGE_NEW2} -DROOT=${TOKS_CHALLENGE_NEW2_ROOT}
+            -DGGUF=${PROJECT_SOURCE_DIR}/models/${vocab} -DGGUF_SHA256=${vocab_sha256}
+            -DFAMILY=${family} -DEXPECT=${EXPECT} -DBIN=$<TARGET_FILE:test-tokenizer-toks>
+            -P ${TOKS_CHALLENGE_NEW2}/check.cmake)
+        set_property(TEST ${TEST_NAME} PROPERTY LABELS main)
+        if (CHUNK)
+            set_property(TEST ${TEST_NAME} PROPERTY ENVIRONMENT ACI_TOKS_CHUNK_BYTES=${CHUNK})
+        endif()
+    endfunction()
+
+    foreach (mode "" 1024 native-fails)
+        llama_test_toks_new2(nemotron-super-vl  ggml-vocab-nemotron-3.5-super-vl.gguf  bfd46c2a175e7d997350fce01e9071fb9a3836f3c9568c978e23dc4b3a8d806d ${mode})
+        llama_test_toks_new2(nemotron-lightning ggml-vocab-nemotron-3.5-lightning.gguf ac28da3756f5efb793bbedbdf3570cf65ef2bab33a6d64712553be99fdf8ce58 ${mode})
+        llama_test_toks_new2(muse-glimmer       ggml-vocab-muse-glimmer.gguf           e46ff7608ef5cdc374bd1d6a3bcda28cc45371f8996e2e89997c2d48a5194f4c ${mode})
+        llama_test_toks_new2(deepseek-v4        ggml-vocab-deepseek-v4-flash.gguf      dfe6c64c96fa64003876567f281960420d02447c6d8059560eb97e21ef283a3a ${mode})
+    endforeach()
+
     # every pre-tokenizer in src/llama-toks.cpp's k_verified must be judged by one of the challenge tests above, so a
     # family cannot be switched on without CI coverage
     add_test(NAME test-tokenizer-toks-coverage COMMAND ${CMAKE_COMMAND}
         -DSRC=${PROJECT_SOURCE_DIR}/src/llama-toks.cpp
-        "-DCOVERED=qwen35;gemma4;gpt-2;falcon;llama-bpe;deepseek-llm;deepseek-coder;starcoder;refact;mpt;command-r"
+        "-DCOVERED=qwen35;gemma4;gpt-2;falcon;llama-bpe;deepseek-llm;deepseek-coder;starcoder;refact;mpt;command-r;pixtral;llama4;joyai-llm"
         -P ${CMAKE_CURRENT_SOURCE_DIR}/toks-coverage.cmake)
     set_property(TEST test-tokenizer-toks-coverage PROPERTY LABELS main)
 endif()
