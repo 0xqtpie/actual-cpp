@@ -1624,6 +1624,59 @@ struct ggml_backend_cuda_context {
     // last ggml_cuda_mmq_get_J_max result per (type, fallback), keyed by ne11 (cc is fixed per device)
     int mmq_jmax_memo_ne11[2 * GGML_TYPE_COUNT] = {};
     int mmq_jmax_memo[2 * GGML_TYPE_COUNT] = {};
+
+    // Shared f16 activation conversion (ggml-cuda.cu cublas path): within one
+    // graph evaluation, mul_mats whose f32 src1 is the same tensor share one
+    // f32->f16 conversion (e.g. gate/up projections, fused qkv + gate + SSM
+    // projections on the same normed activations). The conversion is a pure
+    // elementwise function of bytes that are written exactly once before any
+    // consumer executes, so every consumer that would have converted for
+    // itself reads byte-identical results (bitwise-exact).
+    //
+    // The f16 copy lives in a dedicated cudaMalloc allocation owned by this
+    // context, never in the ggml_cuda pool: the VMM pool is a LIFO stack, so a
+    // chunk kept alive across ops breaks later pool frees (same reasoning as
+    // mmq_shared_quant above). The dedicated buffer also keeps the address
+    // stable across CUDA graph capture/replay; growth during capture is
+    // forbidden (cudaMalloc is illegal there) and the candidate falls back to
+    // the per-op pool conversion. A buffer replaced by growth is retired (kept
+    // allocated until the context dies) so captured graphs stay valid.
+    struct shared_f16_convert_cache {
+        const ggml_tensor * src1       = nullptr;
+        const void       * src1_data   = nullptr;
+        uint64_t           generation = 0;
+        int64_t            ne10       = 0;  // row length in elements
+        int64_t            ne11       = 0;  // number of rows
+        void             * buffer      = nullptr;  // dedicated device buffer (cudaMalloc)
+        size_t            buffer_size = 0;         // capacity in elements (half)
+        std::vector<std::pair<void *, size_t>> retired;
+
+        // Same stale-bytes hazard and O(1) host-side test as
+        // mmq_shared_quant_cache::invalidates.
+        bool invalidates(const ggml_tensor * dst) const {
+            if (src1 == nullptr || dst == nullptr) {
+                return false;
+            }
+            const uintptr_t c_begin = (uintptr_t) src1->data;
+            const uintptr_t d_begin  = (uintptr_t) dst->data;
+            return d_begin < c_begin + (uintptr_t) ggml_nbytes(src1) &&
+                   c_begin < d_begin + (uintptr_t) ggml_nbytes(dst);
+        }
+        void invalidate() {
+            src1      = nullptr;
+            src1_data = nullptr;
+            ne10      = 0;
+            ne11      = 0;
+        }
+    } shared_f16_convert;
+    // bumped at every graph evaluation walk (ggml-cuda.cu); entries created in
+    // an older walk are never matched, so recycled tensor addresses cannot alias
+    uint64_t shared_f16_convert_generation = 0;
+    // true while ggml_cuda_mul_mat_id dispatches per-expert slices through
+    // ggml_cuda_mul_mat: those src1 tensors are stack frames, not graph nodes,
+    // so they must not publish (a later fallback's stack frame could land at
+    // the same address with different pool-backed data)
+    bool mul_mat_id_fallback_active = false;
     // true between cudaStreamBeginCapture and cudaStreamEndCapture of this
     // backend's own CUDA graph capture (ggml-cuda.cu); device memory managed
     // outside the stream (cudaMalloc) must not be allocated or grown then
