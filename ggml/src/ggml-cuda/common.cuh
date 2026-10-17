@@ -1672,6 +1672,9 @@ struct ggml_backend_cuda_context {
     // bumped at every graph evaluation walk (ggml-cuda.cu); entries created in
     // an older walk are never matched, so recycled tensor addresses cannot alias
     uint64_t shared_f16_convert_generation = 0;
+    // src1 tensors read by two or more MUL_MATs in the current graph evaluation (filled per
+    // evaluation for prefill-sized graphs); only these are worth a cached conversion
+    std::vector<const ggml_tensor *> shared_f16_multi_src1;
     // true while ggml_cuda_mul_mat_id dispatches per-expert slices through
     // ggml_cuda_mul_mat: those src1 tensors are stack frames, not graph nodes,
     // so they must not publish (a later fallback's stack frame could land at
