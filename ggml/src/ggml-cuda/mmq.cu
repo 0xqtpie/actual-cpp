@@ -446,6 +446,17 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
             break;
     }
 
+#ifndef GGML_CUDA_FORCE_MMQ
+    // Blackwell sm_120 K-quant prefill: from 2048 rows the dequantize-to-f16 + cuBLAS path keeps f16 activations
+    // (Qwen3.8-27B Q4_K_M, 2048-token chunks: mean KL vs fp32 0.00029 against 0.00187 for q8_1 activations) and is
+    // about 3% faster. Q8_0 stays on MMQ, where f16 cuBLAS is slower. GGML_CUDA_FORCE_MMQ builds keep MMQ.
+    if (mmq_supported && GGML_CUDA_CC_IS_NVIDIA(cc) && cc == GGML_CUDA_CC_BLACKWELL &&
+        n_experts == 0 && ne11 >= 2048 &&
+        (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K)) {
+        return false;
+    }
+#endif // GGML_CUDA_FORCE_MMQ
+
     if (!mmq_supported) {
         return false;
     }
