@@ -377,6 +377,51 @@ void ggml_cuda_op_swiglu(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_op_unary_gated<op_silu>(ctx, dst);
 }
 
+static __global__ void swiglu_f32_to_f16_kernel(const float * x, const float * g, half * dst, const int64_t k, const int64_t n, const int64_t o0, const int64_t o1) {
+    ggml_cuda_pdl_lc();
+    const int64_t i = int64_t(blockDim.x)*blockIdx.x + threadIdx.x;
+
+    if (i >= k) {
+        return;
+    }
+
+    const int64_t j0 = (i / n) * o0 + (i % n);
+    const int64_t j1 = o0 == o1 ? j0 : (i / n) * o1 + (i % n);
+
+    ggml_cuda_pdl_sync();
+    // same f32 value unary_gated_op_kernel<op_silu, float> stores, rounded like the f32->f16 convert kernel
+    const float v = op_silu(x[j0]) * g[j1];
+    dst[i] = __float2half_rn(v);
+}
+
+void ggml_cuda_op_swiglu_f16_out(ggml_backend_cuda_context & ctx, const ggml_tensor * glu, half * dst) {
+    const ggml_tensor * src0 = glu->src[0];
+    const ggml_tensor * src1 = glu->src[1];
+    GGML_ASSERT(src0->type == GGML_TYPE_F32 && glu->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous_1(src0) && src0->nb[0] == sizeof(float));
+    GGML_ASSERT(ggml_is_contiguous(glu));
+    const int64_t nc = src1 ? src0->ne[0] : src0->ne[0] / 2;
+    GGML_ASSERT(glu->ne[0] == nc);
+
+    const float * src0_p = (const float *) src0->data;
+    const float * src1_p = src1 ? (const float *) src1->data : (const float *) src0->data;
+    const int64_t src0_o = src0->nb[1] / sizeof(float);
+    const int64_t src1_o = src1 ? src1->nb[1] / sizeof(float) : src0_o;
+    if (src1) {
+        GGML_ASSERT(src1->type == GGML_TYPE_F32 && ggml_is_contiguous_1(src1) && src1->nb[0] == sizeof(float));
+        GGML_ASSERT(src1->ne[0] == nc);
+    } else {
+        const int32_t swapped = ((const int32_t *) glu->op_params)[1];
+        src0_p += swapped ? nc : 0;
+        src1_p += swapped ? 0 : nc;
+    }
+
+    const int64_t k = ggml_nelements(glu);
+    const int64_t num_blocks = (k + CUDA_GLU_BLOCK_SIZE - 1) / CUDA_GLU_BLOCK_SIZE;
+    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params((dim3)num_blocks, CUDA_GLU_BLOCK_SIZE, 0, ctx.stream());
+    ggml_cuda_kernel_launch(swiglu_f32_to_f16_kernel, launch_params, src0_p, src1_p, dst, k, nc, src0_o, src1_o);
+}
+
 void ggml_cuda_op_geglu_erf(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_op_unary_gated<op_gelu_erf>(ctx, dst);
 }

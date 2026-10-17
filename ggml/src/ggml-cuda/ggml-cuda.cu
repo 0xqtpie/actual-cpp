@@ -1429,7 +1429,8 @@ struct batched_mul_mat_traits<GGML_TYPE_F16> {
 };
 
 template<ggml_type compute_type>
-static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
+        const half * src1_f16 = nullptr) {
     using traits = batched_mul_mat_traits<compute_type>;
     using cuda_t = typename traits::cuda_type;
 
@@ -1492,7 +1493,17 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
         src0_ptr = src0_alloc.get();
     }
 
-    if (src1->type == compute_type) {
+    if constexpr (compute_type == GGML_TYPE_F16) {
+        if (src1_f16 != nullptr) {
+            GGML_ASSERT(src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1));
+            src1_ptr = src1_f16;
+        }
+    } else {
+        GGML_ASSERT(src1_f16 == nullptr);
+    }
+    if (src1_ptr != nullptr) {
+        // src1 already provided in f16 by a fused producer
+    } else if (src1->type == compute_type) {
         src1_ptr = (const cuda_t *) src1->data;
     } else {
         // Shared f16 activation conversion: when several mul_mats in one graph
@@ -3950,6 +3961,48 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 ggml_cuda_should_use_mmq(weight->type, cc, node->ne[1], 0) &&
                 ggml_cuda_check_fusion_memory_ranges(cgraph, i, 2, out_nodes, 1)) {
             ggml_cuda_mul_mat_q_swiglu(*cuda_ctx, weight, node, mm);
+            return 1;
+        }
+    }
+
+    // swiglu -> f16 cuBLAS ffn_down on sm_120: write the GLU output in f16 straight into the
+    // cuBLAS src1 buffer instead of f32 + a separate f32->f16 conversion. Mirrors the
+    // ggml_cuda_mul_mat / ggml_cuda_mul_mat_cublas routing so it only fires where master
+    // would run ggml_cuda_mul_mat_cublas_impl<GGML_TYPE_F16> on a contiguous src1.
+    if (node->op == GGML_OP_GLU && ggml_get_glu_op(node) == GGML_GLU_OP_SWIGLU &&
+            node->type == GGML_TYPE_F32 && ggml_is_contiguous(node) &&
+            node->ne[2] == 1 && node->ne[3] == 1 &&
+            ggml_cuda_info().devices[cuda_ctx->device].cc == GGML_CUDA_CC_BLACKWELL &&
+            getenv("GGML_CUDA_CUBLAS_COMPUTE_TYPE") == nullptr &&
+            ggml_can_fuse_subgraph(cgraph, i, {GGML_OP_GLU, GGML_OP_MUL_MAT}, {i + 1})) {
+        ggml_tensor * mm = cgraph->nodes[i + 1];
+        const ggml_tensor * weight = mm->src[0];
+        const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+        const int warp_size = ggml_cuda_info().devices[cuda_ctx->device].warp_size;
+        const int64_t ne11 = node->ne[1];
+        const int out_nodes[] = {i + 1};
+        auto on_device = [&](const ggml_tensor * tensor) {
+            if (!tensor->buffer) {
+                return false;
+            }
+            const auto buft = ggml_backend_buffer_get_type(tensor->buffer);
+            return ggml_backend_buft_is_cuda(buft) &&
+                ((const ggml_backend_cuda_buffer_type_context *) buft->context)->device == cuda_ctx->device;
+        };
+        if (mm->src[1] == node && !mm->src[2] && mm->type == GGML_TYPE_F32 && ggml_is_contiguous(mm) &&
+                (weight->type == GGML_TYPE_Q4_K || weight->type == GGML_TYPE_Q5_K || weight->type == GGML_TYPE_Q6_K) &&
+                !weight->view_src && ne11 >= 2048 && weight->ne[2] == 1 && weight->ne[3] == 1 &&
+                fast_fp16_hardware_available(cc) && mm->op_params[0] != GGML_PREC_F32 &&
+                ggml_get_op_params_i32(mm, 1) != GGML_HINT_SRC0_IS_HADAMARD &&
+                on_device(weight) && on_device(mm) &&
+                !ggml_cuda_should_use_mmvf(weight->type, cc, weight->ne, weight->nb, ne11) &&
+                !ggml_cuda_should_use_mmf(weight->type, cc, warp_size, weight->ne, weight->nb, ne11, /*mul_mat_id =*/ false) &&
+                !ggml_cuda_should_use_mmvq(weight->type, cc, ne11) &&
+                !ggml_cuda_should_use_mmq(weight->type, cc, ne11, /*n_experts =*/ 0) &&
+                ggml_cuda_check_fusion_memory_ranges(cgraph, i, 2, out_nodes, 1)) {
+            ggml_cuda_pool_alloc<half> src1_f16(cuda_ctx->pool(), ggml_nelements(node));
+            ggml_cuda_op_swiglu_f16_out(*cuda_ctx, node, src1_f16.get());
+            ggml_cuda_mul_mat_cublas_impl<GGML_TYPE_F16>(*cuda_ctx, weight, node, mm, src1_f16.get());
             return 1;
         }
     }
