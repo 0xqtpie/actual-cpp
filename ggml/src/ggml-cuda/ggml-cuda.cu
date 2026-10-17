@@ -1604,6 +1604,20 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
     bool prefer_f32_output = false;
     if (compute_type == GGML_TYPE_F16) {
         prefer_f32_output = cc == GGML_CUDA_CC_VOLTA || GGML_CUDA_CC_IS_RDNA4(cc) || GGML_CUDA_CC_IS_CDNA(cc);
+        // Dequantize-to-f16 + cuBLAS for quantized weights on sm_120, ne11 >= 2048
+        // (the population ggml_cuda_should_use_mmq routes here): write
+        // C directly in f32 via CUBLAS_COMPUTE_32F and skip the f16->f32 output
+        // conversion kernel. The census GEMMs (Qwen3.8-27B Q4_K_M, pp8192/ub2048)
+        // sustain ~411 TFLOPS, i.e. ~88% of the 467 TFLOPS f16-with-f32-accumulate
+        // peak, so the nvjet kernels already accumulate in f32 at these K (5120+);
+        // f16 accumulation over such K would also destroy accuracy, and the f16
+        // path measures 19x lower KL than the q8_1 path. Requesting the f32
+        // epilogue therefore keeps the mma rate and only trades a doubled C store
+        // for the removed conversion kernel (net less output traffic: 4 B/elem
+        // written once instead of 2 B written + 6 B moved by the conversion).
+        if (ggml_is_quantized(src0->type) && cc == GGML_CUDA_CC_BLACKWELL && ne11 >= 2048) {
+            prefer_f32_output = true;
+        }
     } else if (compute_type == GGML_TYPE_BF16) {
         prefer_f32_output = !GGML_CUDA_CC_IS_RDNA3(cc) && !GGML_CUDA_CC_IS_CDNA(cc);
     }
