@@ -256,11 +256,29 @@ if (TARGET toks)
         llama_test_toks_new2(deepseek-v4        ggml-vocab-deepseek-v4-flash.gguf      dfe6c64c96fa64003876567f281960420d02447c6d8059560eb97e21ef283a3a ${mode})
     endforeach()
 
+    # Laya (modern-bert): its native tokenizer disagrees with hf, so its canary uses golden ids (tests/toks-challenge-laya)
+    set(TOKS_CHALLENGE_LAYA ${CMAKE_CURRENT_SOURCE_DIR}/toks-challenge-laya)
+    foreach (expect toks chunked native-fails golden-rejects)
+        set(LAYA_EXPECT ${expect})
+        if (expect STREQUAL "chunked")
+            set(LAYA_EXPECT toks)
+        endif()
+        add_test(NAME test-tokenizer-toks-laya-${expect} COMMAND ${CMAKE_COMMAND}
+            -DDIR=${TOKS_CHALLENGE_LAYA} -DROOT=c48b8b85585620bbfd7aa8ef583da3bffc834503f793da8f7e4f45427b619909
+            -DGGUF=${PROJECT_SOURCE_DIR}/models/ggml-vocab-laya-multilingual.gguf -DGGUF_SHA256=4ee171ade2cc590dfb6c8a65beec5f7c0a425a730568ac08a01e8300bdc22fab
+            -DFAMILY=laya -DEXPECT=${LAYA_EXPECT} -DBIN=$<TARGET_FILE:test-tokenizer-toks>
+            -P ${TOKS_CHALLENGE_LAYA}/check.cmake)
+        set_property(TEST test-tokenizer-toks-laya-${expect} PROPERTY LABELS main)
+        if (expect STREQUAL "chunked")
+            set_property(TEST test-tokenizer-toks-laya-${expect} PROPERTY ENVIRONMENT ACI_TOKS_CHUNK_BYTES=1024)
+        endif()
+    endforeach()
+
     # every pre-tokenizer in src/llama-toks.cpp's k_verified must be judged by one of the challenge tests above, so a
     # family cannot be switched on without CI coverage
     add_test(NAME test-tokenizer-toks-coverage COMMAND ${CMAKE_COMMAND}
         -DSRC=${PROJECT_SOURCE_DIR}/src/llama-toks.cpp
-        "-DCOVERED=qwen35;gemma4;gpt-2;falcon;llama-bpe;deepseek-llm;deepseek-coder;starcoder;refact;mpt;command-r;pixtral;llama4;joyai-llm"
+        "-DCOVERED=qwen35;gemma4;gpt-2;falcon;llama-bpe;deepseek-llm;deepseek-coder;starcoder;refact;mpt;command-r;pixtral;llama4;joyai-llm;modern-bert"
         -P ${CMAKE_CURRENT_SOURCE_DIR}/toks-coverage.cmake)
     set_property(TEST test-tokenizer-toks-coverage PROPERTY LABELS main)
 endif()

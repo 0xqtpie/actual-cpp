@@ -9,6 +9,8 @@
 !toks-challenge-families/**
 !toks-challenge-families-2/
 !toks-challenge-families-2/**
+!toks-challenge-laya/
+!toks-challenge-laya/**
 *.o
 ggml-common.h
 **/*.swp

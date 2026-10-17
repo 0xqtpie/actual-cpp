@@ -34,4 +34,10 @@ bool llama_toks_encode(const llama_toks & t, const std::string & text, bool pars
 // false where native and hf tokenize special-token text differently (with parse_special == false): the canary skips it
 bool llama_toks_canary_special_text(const llama_toks & t);
 
+// true when this vocab's canary uses hf golden ids instead of the native tokenizer (native is known wrong for it)
+bool llama_toks_has_golden(const llama_toks & t);
+
+// the hf ids for one canary probe; false if the vocab has none for this text and mode
+bool llama_toks_golden_probe(const llama_toks & t, const std::string & text, bool parse_special, std::vector<llama_token> & out);
+
 std::string llama_toks_describe(const llama_toks & t);

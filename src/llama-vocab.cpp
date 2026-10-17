@@ -3053,6 +3053,9 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
             else {
                 _set_token_attr("[MASK]", LLAMA_TOKEN_ATTR_LSTRIP, true);
             }
+        } else if (tokenizer_pre == "modern-bert" && token_to_id.count("<mask>") != 0) {
+            // mmBERT vocabs (Laya): hf's <mask> AddedToken has lstrip, consuming the whitespace before it
+            _set_token_attr("<mask>", LLAMA_TOKEN_ATTR_LSTRIP, true);
         }
     }
 
@@ -3090,7 +3093,27 @@ void llama_vocab::impl::init_toks_impl(const gguf_context * ctx, const LLM_KV & 
         return;
     }
 
-    // canary: the rebuilt tokenizer must reproduce the native one on the probes and on the added tokens
+    // canary: the rebuilt tokenizer must reproduce the native one on the probes and on the added tokens, or, for a vocab
+    // whose native tokenizer is known wrong, hf's golden ids on the probes
+    if (llama_toks_has_golden(*candidate)) {
+        for (size_t i = 0; i < std::size(k_toks_probes); ++i) {
+            for (const bool parse_special : { true, false }) {
+                std::vector<llama_token> want;
+                std::vector<llama_token> got;
+                if (!llama_toks_golden_probe(*candidate, k_toks_probes[i], parse_special, want) ||
+                    !llama_toks_encode(*candidate, k_toks_probes[i], parse_special, got) || got != want) {
+                    LLAMA_LOG_WARN("%s: toks disagrees with the golden hf ids on probe %zu (parse_special = %d); tokenizer backend = native\n",
+                            __func__, i, parse_special);
+                    return;
+                }
+            }
+        }
+        toks = std::move(candidate);
+        LLAMA_LOG_INFO("%s: tokenizer backend = %s (golden canary), ready in %.1f ms\n", __func__,
+                llama_toks_describe(*toks).c_str(), (ggml_time_us() - t_start_us) / 1000.0);
+        return;
+    }
+
     std::vector<std::string> probes(std::begin(k_toks_probes), std::end(k_toks_probes));
     {
         std::string specials;

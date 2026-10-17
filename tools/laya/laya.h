@@ -87,6 +87,8 @@ const laya_hparams & laya_model_hparams(const laya_model * model);
 // greedy byte-level BPE with the GGUF vocab/merges. Matches
 // `tokenizer(text, add_special_tokens=False)["input_ids"]` from the reference.
 
+// When libllama serves this vocab with toks (src/llama-toks.cpp verifies Laya's) and agrees with this port on fixed
+// probes at load, laya_tokenize goes through it; otherwise it uses this port. ACI_TOKS=0 keeps the port.
 // tokenize with add_special_tokens=False (no <bos>/<eos>)
 std::vector<int32_t> laya_tokenize(const laya_model * model, const std::string & text);
 

@@ -6,6 +6,7 @@
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
 #include "gguf.h"
+#include "llama.h"
 
 #include <algorithm>
 #include <array>
@@ -14,6 +15,7 @@
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <map>
@@ -104,6 +106,11 @@ struct laya_model {
     int32_t unk_id  = 3;
     int32_t pad_id  = 0;
 
+    // the same vocab through libllama, whose llama_tokenize serves it with toks (hf-exact); nullptr keeps the native
+    // tokenizer below. Set only after the load-time canary agrees with the native tokenizer.
+    llama_model       * toks_model = nullptr;
+    const llama_vocab * toks_vocab = nullptr;
+
     ggml_tensor * tok_embd   = nullptr;
     ggml_tensor * tok_norm   = nullptr;
     ggml_tensor * output_norm = nullptr;
@@ -128,6 +135,8 @@ struct laya_context {
 
     int n_threads = 1;
 };
+
+static void laya_enable_toks(laya_model * model, const char * fname);
 
 static void laya_log(const char * fmt, ...) {
     va_list args;
@@ -485,12 +494,17 @@ laya_model * laya_model_load_from_file(const char * fname, bool use_gpu) {
         }
     }
 
+    laya_enable_toks(model.get(), fname);
+
     return model.release();
 }
 
 void laya_model_free(laya_model * model) {
     if (!model) {
         return;
+    }
+    if (model->toks_model) {
+        llama_model_free(model->toks_model);
     }
     delete model;
 }
@@ -648,7 +662,7 @@ static std::pair<int32_t, size_t> laya_match_added(const laya_model * model, con
     return { -1, 0 };
 }
 
-std::vector<int32_t> laya_tokenize(const laya_model * model, const std::string & text) {
+static std::vector<int32_t> laya_tokenize_native(const laya_model * model, const std::string & text) {
     std::vector<int32_t> out;
     if (text.empty()) {
         return out;
@@ -692,6 +706,73 @@ std::vector<int32_t> laya_tokenize(const laya_model * model, const std::string &
 
     laya_tokenize_segment(model, text, out);
     return out;
+}
+
+static bool laya_tokenize_toks(const llama_vocab * vocab, const std::string & text, std::vector<int32_t> & out) {
+    out.resize(text.size() + 16);
+    int32_t n = llama_tokenize(vocab, text.data(), (int32_t) text.size(), out.data(), (int32_t) out.size(), false, true);
+    if (n < 0) {
+        out.resize(-n);
+        n = llama_tokenize(vocab, text.data(), (int32_t) text.size(), out.data(), (int32_t) out.size(), false, true);
+    }
+    if (n < 0) {
+        return false;
+    }
+    out.resize(n);
+    return true;
+}
+
+std::vector<int32_t> laya_tokenize(const laya_model * model, const std::string & text) {
+    std::vector<int32_t> out;
+    if (model->toks_vocab && !text.empty() && laya_tokenize_toks(model->toks_vocab, text, out)) {
+        return out;
+    }
+    return laya_tokenize_native(model, text);
+}
+
+// texts on which the toks path must reproduce the native (reference-qualified) tokenizer before it is used
+static const char * k_laya_toks_probes[] = {
+    "Hello world",
+    "  leading and   inner   spaces  ",
+    "\n\n\n\t\tindented\n    block\r\n",
+    "<p>HTML <b>tags</b></p> <mask> question: Which option fits best?",
+    "Bonjour le monde ! مرحبا بالعالم 你好，世界 こんにちは 🙂👍🏽",
+    "3.14159 1,000,000 0x1F 2026-10-07T12:00:00Z user@example.com https://example.com/a?b=c&d=e",
+    "{\"state\": {\"inventory\": [\"sword\", \"shield\"], \"hp\": 42}, \"questions\": []}",
+};
+
+// Serve laya_tokenize through libllama's toks path when the vocab is verified there and agrees with the native
+// tokenizer; any failure leaves the native tokenizer in place. ACI_TOKS=0 skips it.
+static void laya_enable_toks(laya_model * model, const char * fname) {
+    const char * env = getenv("ACI_TOKS");
+    if (env && strcmp(env, "0") == 0) {
+        return;
+    }
+    llama_model_params mp = llama_model_default_params();
+    mp.vocab_only = true;
+    llama_model * vm = llama_model_load_from_file(fname, mp);
+    if (!vm) {
+        laya_log("toks: could not load the vocab through libllama; tokenizer = native\n");
+        return;
+    }
+    const llama_vocab * vocab = llama_model_get_vocab(vm);
+    const std::string mask = laya_vocab_mask_token(model);
+    for (const char * probe : k_laya_toks_probes) {
+        std::string text = probe;
+        const size_t at = text.find("<mask>");
+        if (at != std::string::npos && !mask.empty()) {
+            text.replace(at, 6, mask);
+        }
+        std::vector<int32_t> got;
+        if (!laya_tokenize_toks(vocab, text, got) || got != laya_tokenize_native(model, text)) {
+            laya_log("toks: libllama tokenization disagrees on a probe; tokenizer = native\n");
+            llama_model_free(vm);
+            return;
+        }
+    }
+    model->toks_model = vm;
+    model->toks_vocab = vocab;
+    laya_log("tokenizer = libllama (toks when verified for this vocab)\n");
 }
 
 laya_context * laya_init(const laya_model * model, int n_threads) {

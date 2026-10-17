@@ -6,6 +6,8 @@
 //                 corruption of one expected id must be caught
 //   native-fails  ACI_TOKS=0: the native tokenizer must load and must miss at least one text, proving the challenge
 //                 can tell the two apart
+//   golden-rejects ACI_TOKS_CORRUPT_GOLDEN=1: for a vocab with golden canary probes, one wrong golden id must keep the
+//                 vocab on the native tokenizer
 //
 // The ctest wrapper (check.cmake) verifies the challenge's pinned root and checksums before this runs.
 
@@ -112,22 +114,24 @@ static size_t count_misses(const std::vector<std::vector<llama_token>> & got, co
 
 int main(int argc, char ** argv) {
     if (argc != 5) {
-        fprintf(stderr, "usage: %s <challenge dir> <family> <vocab gguf> <toks|native-fails>\n", argv[0]);
+        fprintf(stderr, "usage: %s <challenge dir> <family> <vocab gguf> <toks|native-fails|golden-rejects>\n", argv[0]);
         return 2;
     }
     const std::string dir = argv[1];
     const std::string fam = argv[2];
     const std::string gguf = argv[3];
     const std::string expect = argv[4];
-    if (expect != "toks" && expect != "native-fails") {
+    if (expect != "toks" && expect != "native-fails" && expect != "golden-rejects") {
         fprintf(stderr, "unknown expectation '%s'\n", expect.c_str());
         return 2;
     }
-    if (expect == "native-fails") {
+    if (expect == "native-fails" || expect == "golden-rejects") {
+        const char * key = expect == "native-fails" ? "ACI_TOKS" : "ACI_TOKS_CORRUPT_GOLDEN";
+        const char * val = expect == "native-fails" ? "0" : "1";
 #ifdef _WIN32
-        _putenv_s("ACI_TOKS", "0");
+        _putenv_s(key, val);
 #else
-        setenv("ACI_TOKS", "0", 1);
+        setenv(key, val, 1);
 #endif
     }
 
@@ -210,6 +214,10 @@ int main(int argc, char ** argv) {
     }
 
     const bool on_native = g_backend.rfind("native", 0) == 0;
+    if (expect == "golden-rejects") {
+        printf("%s: corrupted golden canary %s\n", fam.c_str(), on_native ? "kept the native backend" : "DID NOT reject toks");
+        return on_native ? 0 : 1;
+    }
     printf("%s: native backend %s, %zu misses (the challenge must reject it)\n", fam.c_str(),
             on_native ? "loaded" : "NOT loaded", total_misses);
     return on_native && total_misses > 0 ? 0 : 1;
