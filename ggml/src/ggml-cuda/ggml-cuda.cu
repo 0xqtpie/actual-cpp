@@ -703,7 +703,8 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     std::unique_lock<std::mutex> lock(ggml_cuda_lock);
     ggml_cuda_lock_cv.wait(lock, []{ return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0; });
 
-    // Free the shared MMQ activation-quantization dedicated buffer(s) (mmq.cu).
+    // Free the shared MMQ activation-quantization dedicated buffer(s) (mmq.cu)
+    // and the shared f16 activation-conversion buffer (cublas path).
     // These are plain cudaMalloc allocations, never pool chunks, so freeing them
     // here cannot violate the VMM pool's LIFO order.
     if (mmq_shared_quant.buffer != nullptr) {
@@ -714,6 +715,15 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
         CUDA_CHECK(cudaFree(b.first));
     }
     mmq_shared_quant.retired.clear();
+
+    if (shared_f16_convert.buffer != nullptr) {
+        CUDA_CHECK(cudaFree(shared_f16_convert.buffer));
+        shared_f16_convert.buffer = nullptr;
+    }
+    for (auto & b : shared_f16_convert.retired) {
+        CUDA_CHECK(cudaFree(b.first));
+    }
+    shared_f16_convert.retired.clear();
 
     if (copy_event != nullptr) {
         CUDA_CHECK(cudaEventDestroy(copy_event));
@@ -1485,26 +1495,100 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
     if (src1->type == compute_type) {
         src1_ptr = (const cuda_t *) src1->data;
     } else {
-        src1_alloc.alloc(ggml_nelements(src1));
+        // Shared f16 activation conversion: when several mul_mats in one graph
+        // evaluation read the same f32 tensor as src1 (gate/up, fused qkv +
+        // gate, ...), convert it once into a dedicated buffer and let every
+        // consumer read the same bytes. The conversion is a pure elementwise
+        // function of input bytes written once before any consumer runs, so
+        // this is bitwise identical to per-op conversion. F16 compute path
+        // only; see common.cuh shared_f16_convert_cache for the CUDA-graph
+        // and pool-lifetime constraints.
+        bool shared_f16_hit = false;
+        bool shared_f16_publish = false;
+        if constexpr (compute_type == GGML_TYPE_F16) {
+            // only verified on NVIDIA: no CI lane exercises HIP or MUSA on a device
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+            constexpr bool shared_f16_enabled = false;
+#else
+            constexpr bool shared_f16_enabled = true;
+#endif
+            auto & sc = ctx.shared_f16_convert;
+            const int64_t nelems = ggml_nelements(src1);
+            const bool shared_candidate = shared_f16_enabled &&
+                src1->type == GGML_TYPE_F32 &&
+                !ctx.mul_mat_id_fallback_active &&
+                ctx.curr_stream_no == 0 && ne12 == 1 && ne13 == 1 &&
+                ggml_is_contiguously_allocated(src1) &&
+                src1->nb[1] == src1_ts*ne10 && src1->nb[2] == src1_ts*ne10*ne11 &&
+                src1->nb[3] == src1_ts*ne10*ne11*ne12*ne13 && ne11 >= 128 &&
+                ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_BLACKWELL &&
+                std::find(ctx.shared_f16_multi_src1.begin(), ctx.shared_f16_multi_src1.end(), src1) !=
+                    ctx.shared_f16_multi_src1.end();
 
-        if (ggml_is_contiguously_allocated(src1)) {
-            const auto convert_func = traits::convert(src1->type);
-            GGML_ASSERT(convert_func != nullptr);
-            convert_func(src1->data, src1_alloc.get(), ggml_nelements(src1), main_stream);
-            const size_t src1_bs = ggml_blck_size(src1->type);
-            s11 *= src1_bs;
-            s12 *= src1_bs;
-            s13 *= src1_bs;
-        } else {
-            const auto convert_func = traits::convert_nc(src1->type);
-            GGML_ASSERT(convert_func != nullptr);
-            convert_func(src1->data, src1_alloc.get(), ne10, ne11, ne12, ne13, s11, s12, s13, main_stream);
-            s11 = ne10;
-            s12 = ne11*s11;
-            s13 = ne12*s12;
-            is_src1_cont_2 = true;
+            if (shared_candidate &&
+                    sc.src1 == src1 && sc.src1_data == src1->data &&
+                    sc.generation == ctx.shared_f16_convert_generation &&
+                    sc.ne10 == ne10 && sc.ne11 == ne11 &&
+                    sc.buffer && sc.buffer_size >= (size_t) nelems) {
+                shared_f16_hit = true;
+            } else if (shared_candidate) {
+                if (sc.buffer_size < (size_t) nelems) {
+                    if (!ctx.cuda_graph_capture_active) {
+                        // grow at least 2x so the retired buffers together stay
+                        // smaller than the live one
+                        const size_t new_size = std::max((size_t) nelems, 2*sc.buffer_size);
+                        void * new_buffer = nullptr;
+                        CUDA_CHECK(cudaMalloc(&new_buffer, new_size*sizeof(half)));
+                        if (sc.buffer != nullptr) {
+                            sc.retired.push_back({sc.buffer, sc.buffer_size});
+                        }
+                        sc.buffer      = new_buffer;
+                        sc.buffer_size = new_size;
+                        shared_f16_publish = true;
+                    }
+                    // else: would need growth during capture: use the per-op
+                    // pool conversion this time (identical results, one extra
+                    // launch for later consumers)
+                } else {
+                    shared_f16_publish = true;
+                }
+            }
+            if (shared_f16_hit) {
+                src1_ptr = (const cuda_t *) sc.buffer;
+            } else if (shared_f16_publish) {
+                const auto convert_func = traits::convert(src1->type);
+                GGML_ASSERT(convert_func != nullptr);
+                convert_func(src1->data, (half *) sc.buffer, nelems, main_stream);
+                src1_ptr = (const cuda_t *) sc.buffer;
+                sc.src1       = src1;
+                sc.src1_data  = src1->data;
+                sc.generation = ctx.shared_f16_convert_generation;
+                sc.ne10       = ne10;
+                sc.ne11       = ne11;
+            }
         }
-        src1_ptr = src1_alloc.get();
+        if (!shared_f16_hit && !shared_f16_publish) {
+            src1_alloc.alloc(ggml_nelements(src1));
+
+            if (ggml_is_contiguously_allocated(src1)) {
+                const auto convert_func = traits::convert(src1->type);
+                GGML_ASSERT(convert_func != nullptr);
+                convert_func(src1->data, src1_alloc.get(), ggml_nelements(src1), main_stream);
+                const size_t src1_bs = ggml_blck_size(src1->type);
+                s11 *= src1_bs;
+                s12 *= src1_bs;
+                s13 *= src1_bs;
+            } else {
+                const auto convert_func = traits::convert_nc(src1->type);
+                GGML_ASSERT(convert_func != nullptr);
+                convert_func(src1->data, src1_alloc.get(), ne10, ne11, ne12, ne13, s11, s12, s13, main_stream);
+                s11 = ne10;
+                s12 = ne11*s11;
+                s13 = ne12*s12;
+                is_src1_cont_2 = true;
+            }
+            src1_ptr = src1_alloc.get();
+        }
     }
 
     ggml_cuda_pool_alloc<cuda_t> dst_temp(ctx.pool());
@@ -1523,6 +1607,15 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
     bool prefer_f32_output = false;
     if (compute_type == GGML_TYPE_F16) {
         prefer_f32_output = cc == GGML_CUDA_CC_VOLTA || GGML_CUDA_CC_IS_RDNA4(cc) || GGML_CUDA_CC_IS_CDNA(cc);
+        // Dequantize-to-f16 + cuBLAS for quantized weights on sm_120, ne11 >= 2048 (the population
+        // ggml_cuda_should_use_mmq routes here): use CUBLAS_COMPUTE_32F with f32 alpha/beta and write C
+        // in f32. The f16 default (CUBLAS_COMPUTE_16F, half alpha/beta, f16 C) rounds the accumulation
+        // and the output to f16; f32 compute and output remove both roundings and the f16->f32
+        // conversion kernel (Qwen3.8-27B Q4_K_M, 2048-token chunks: mean KL vs fp32 0.000289 -> 0.000003)
+        // and measure 3-4% faster on the RTX PRO 6000.
+        if (ggml_is_quantized(src0->type) && cc == GGML_CUDA_CC_BLACKWELL && ne11 >= 2048) {
+            prefer_f32_output = true;
+        }
     } else if (compute_type == GGML_TYPE_BF16) {
         prefer_f32_output = !GGML_CUDA_CC_IS_RDNA3(cc) && !GGML_CUDA_CC_IS_CDNA(cc);
     }
@@ -2016,6 +2109,9 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
 
     char * src1_data_cur = (char *) src1_sorted.ptr;
     char *  dst_data_cur = (char *)  dst_sorted.ptr;
+    // per-expert src1 slices are stack tensors, not graph nodes: exclude them
+    // from the shared f16 conversion cache (see common.cuh)
+    ctx.mul_mat_id_fallback_active = true;
     for (int64_t i02 = 0; i02 < ne02; ++i02) {
         if (tokens_per_expert[i02] == 0) {
             continue;
@@ -2062,6 +2158,7 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         src1_data_cur += src1_slice.nb[2];
         dst_data_cur  +=  dst_slice.nb[2];
     }
+    ctx.mul_mat_id_fallback_active = false;
 
     get_rows_cuda(dst_sorted.ptr, type_dst_sorted, ids_from_sorted, dst->data, dst->type,
         ne0, ne0*ts_dst_sorted, ne_get_rows*ne0*ts_dst_sorted, ne_get_rows*ne0*ts_dst_sorted,
@@ -4671,9 +4768,10 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             [[maybe_unused]] int prev_i = 0;
 
             // New graph evaluation: retire the shared MMQ activation-quantization entry
-            // (mmq.cu) so quantizations from a previous evaluation are never reused.
-            // The dedicated buffer itself is kept allocated (its address may be baked
-            // into a captured CUDA graph); only the cache key is invalidated. Pure
+            // (mmq.cu) and the shared f16 activation-conversion entry (cublas path)
+            // so results from a previous evaluation are never reused. The dedicated
+            // buffers themselves are kept allocated (their addresses may be baked
+            // into a captured CUDA graph); only the cache keys are invalidated. Pure
             // CPU bookkeeping: safe under capture.
             {
                 auto & sq = cuda_ctx->mmq_shared_quant;
@@ -4683,6 +4781,36 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 sq.ne11 = 0;
                 sq.ne10_padded = 0;
                 cuda_ctx->mmq_shared_quant_generation++;
+
+                auto & sf = cuda_ctx->shared_f16_convert;
+                sf.src1 = nullptr;
+                sf.src1_data = nullptr;
+                sf.ne10 = 0;
+                sf.ne11 = 0;
+                cuda_ctx->shared_f16_convert_generation++;
+
+                // Record which src1 tensors feed two or more MUL_MATs (gate/up, q/k/v, ...);
+                // single-consumer inputs such as the ffn_down activation are converted per op
+                // and never occupy the cache. Only prefill-sized graphs are scanned: the first
+                // MUL_MAT's row count decides, so decode graphs skip the walk.
+                auto & multi = cuda_ctx->shared_f16_multi_src1;
+                multi.clear();
+                int first_mm = -1;
+                for (int j = 0; j < cgraph->n_nodes; ++j) {
+                    if (cgraph->nodes[j]->op == GGML_OP_MUL_MAT) {
+                        first_mm = j;
+                        break;
+                    }
+                }
+                if (first_mm >= 0 && cgraph->nodes[first_mm]->src[1]->ne[1] >= 128) {
+                    std::unordered_map<const ggml_tensor *, int> uses;
+                    for (int j = first_mm; j < cgraph->n_nodes; ++j) {
+                        const ggml_tensor * n = cgraph->nodes[j];
+                        if (n->op == GGML_OP_MUL_MAT && ++uses[n->src[1]] == 2) {
+                            multi.push_back(n->src[1]);
+                        }
+                    }
+                }
             }
 
             if (stream_ctx.concurrent_events.size() > 0) {
@@ -4789,16 +4917,20 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     continue;
                 }
 
-                // Shared MMQ activation-quantization (mmq.cu): if this node's
-                // destination overlaps the byte range of the cached input
-                // tensor, the cached q8_1 bytes would be stale for any later
-                // mul_mat hit -> drop the entry BEFORE dispatching this node.
+                // Shared MMQ activation-quantization (mmq.cu) and shared f16
+                // activation conversion (cublas path): if this node's
+                // destination overlaps the byte range of a cached input
+                // tensor, the cached bytes would be stale for any later
+                // consumer -> drop the entry BEFORE dispatching this node.
                 // Covers in-place ops, CPY/SET into a VIEW of the input, and
                 // any writer whose dst range overlaps [src1->data, +nbytes).
                 // Views/no-ops and non-compute nodes never write, so the check
                 // sits after those filters. O(1) per node, host-only.
                 if (cuda_ctx->mmq_shared_quant.invalidates(node)) {
                     cuda_ctx->mmq_shared_quant.invalidate();
+                }
+                if (cuda_ctx->shared_f16_convert.invalidates(node)) {
+                    cuda_ctx->shared_f16_convert.invalidate();
                 }
 
                 int nodes_to_skip = ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
@@ -4828,7 +4960,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                         }
                         if (cuda_ctx->mmq_shared_quant.invalidates(cgraph->nodes[j])) {
                             cuda_ctx->mmq_shared_quant.invalidate();
-                            break;
+                        }
+                        if (cuda_ctx->shared_f16_convert.invalidates(cgraph->nodes[j])) {
+                            cuda_ctx->shared_f16_convert.invalidate();
                         }
                     }
                     i += nodes_to_skip;
