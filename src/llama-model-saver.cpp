@@ -460,7 +460,11 @@ void llama_model_saver::add_tensors_from_model() {
 
     for (const struct llama_layer & layer : model->layers) {
         for (size_t i = 0; i < sizeof(layer)/sizeof(struct ggml_tensor *); ++i) {
-            add_tensor(reinterpret_cast<const struct ggml_tensor * const *>(&layer)[i]);
+            const struct ggml_tensor * t = reinterpret_cast<const struct ggml_tensor * const *>(&layer)[i];
+            // built at load time from ssm_beta and ssm_alpha, which are saved
+            if (t != layer.ssm_beta_alpha_cat) {
+                add_tensor(t);
+            }
         }
     }
 }

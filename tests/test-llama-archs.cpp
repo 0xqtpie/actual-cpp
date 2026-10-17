@@ -71,7 +71,7 @@ static void set_tensor_data(struct ggml_tensor * tensor, void * userdata) {
 }
 
 static void usage(char ** argv) {
-    printf("Usage: %s [-a/--arch arch] [-s/--seed seed] [-v/--verbose] [--extract-test] [--backend-sampling-test]\n", argv[0]);
+    printf("Usage: %s [-a/--arch arch] [-s/--seed seed] [-v/--verbose] [--extract-test] [--backend-sampling-test] [--ssm-ab-test]\n", argv[0]);
 }
 
 static std::vector<llama_token> get_tokens(const uint32_t n_tokens, const uint32_t n_vocab, const size_t seed){
@@ -405,6 +405,114 @@ static std::vector<float> get_logits(
     }
     llama_batch_free(batch);
     return ret;
+}
+
+// Qwen3.5-family models must produce bitwise identical beta/gate activations and logits whether ssm_beta
+// and ssm_alpha run as one row-stacked projection (default) or as two (LLAMA_SSM_AB_SEPARATE=1), at decode
+// and prefill widths. The activations are compared directly because the synthetic weights are too small
+// for the logits alone to expose a wrong alpha or beta.
+static void set_ssm_ab_separate(bool separate) {
+#ifdef _WIN32
+    _putenv_s("LLAMA_SSM_AB_SEPARATE", separate ? "1" : "");
+#else
+    if (separate) {
+        setenv("LLAMA_SSM_AB_SEPARATE", "1", 1);
+    } else {
+        unsetenv("LLAMA_SSM_AB_SEPARATE");
+    }
+#endif
+}
+
+struct ssm_ab_capture {
+    std::vector<std::pair<std::string, std::vector<uint8_t>>> tensors;
+};
+
+static bool ssm_ab_eval_cb(struct ggml_tensor * t, bool ask, void * user_data) {
+    const char * name = ggml_get_name(t);
+    const bool want = strncmp(name, "beta_sigmoid-", 13) == 0 || strncmp(name, "gate-", 5) == 0;
+    if (ask) {
+        return want;
+    }
+    if (want) {
+        auto * cap = (ssm_ab_capture *) user_data;
+        std::vector<uint8_t> data(ggml_nbytes(t));
+        ggml_backend_tensor_get(t, data.data(), 0, data.size());
+        cap->tensors.emplace_back(name, std::move(data));
+    }
+    return true;
+}
+
+static int test_ssm_beta_alpha_cat(const size_t seed) {
+    static int n_cat_logs = 0;
+    llama_log_set([](ggml_log_level /*level*/, const char * text, void * /*user_data*/) {
+        if (strstr(text, "run ssm_beta and ssm_alpha as one projection")) {
+            n_cat_logs++;
+        }
+    }, nullptr);
+
+    int n_fail = 0;
+    for (const llm_arch arch : { LLM_ARCH_QWEN35, LLM_ARCH_QWEN35MOE }) {
+        gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, arch == LLM_ARCH_QWEN35MOE);
+        std::vector<std::pair<std::string, std::vector<ggml_backend_dev_t>>> configs = { { "CPU", {} } };
+        for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
+            ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+            if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU &&
+                    strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "CUDA") == 0) {
+                configs.push_back({ ggml_backend_dev_name(dev), { dev } });
+            }
+        }
+        for (const auto & [label, devs] : configs) {
+            for (const uint32_t n_tokens : { 1u, 5u, 128u }) {
+                const std::vector<llama_token> tokens = get_tokens(n_tokens, 128, seed);
+                std::vector<float> logits[2];
+                ssm_ab_capture cap[2];
+                int cat_logs[2];
+                for (int separate = 0; separate < 2; separate++) {
+                    if (separate) {
+                        set_ssm_ab_separate(true);
+                    } else {
+                        set_ssm_ab_separate(false);
+                    }
+                    const int before = n_cat_logs;
+                    llama_model_params model_params = llama_model_default_params();
+                    model_params.progress_callback = silent_model_load_progress;
+                    std::vector<ggml_backend_dev_t> devs_copy = devs;
+                    devs_copy.push_back(nullptr);
+                    model_params.devices = devs_copy.data();
+                    size_t tmp = seed;
+                    llama_model_ptr model(llama_model_init_from_user(gguf_ctx.get(), set_tensor_data, &tmp, model_params));
+                    if (!model) {
+                        throw std::runtime_error("failed to create llama model");
+                    }
+                    llama_context_params ctx_params = llama_context_default_params();
+                    ctx_params.n_ctx = 0;
+                    ctx_params.n_threads = 4;
+                    ctx_params.n_threads_batch = 4;
+                    ctx_params.n_ubatch = 64;
+                    ctx_params.cb_eval = ssm_ab_eval_cb;
+                    ctx_params.cb_eval_user_data = &cap[separate];
+                    llama_context_ptr lctx(llama_init_from_model(model.get(), ctx_params));
+                    if (!lctx) {
+                        throw std::runtime_error("failed to create llama context");
+                    }
+                    cat_logs[separate] = n_cat_logs - before;
+                    cap[separate].tensors.clear();
+                    logits[separate] = get_logits(model.get(), lctx.get(), tokens);
+                }
+                set_ssm_ab_separate(false);
+                const bool used_cat = cat_logs[0] > 0 && cat_logs[1] == 0;
+                const bool bitwise = logits[0].size() == logits[1].size() &&
+                    memcmp(logits[0].data(), logits[1].data(), logits[0].size()*sizeof(float)) == 0;
+                const bool acts = !cap[0].tensors.empty() && cap[0].tensors == cap[1].tensors;
+                printf("%-10s %-6s n_tokens=%3u concat_used=%s activations=%zu bitwise_activations=%s bitwise_logits=%s\n",
+                    llm_arch_name(arch), label.c_str(), n_tokens, used_cat ? "yes" : "NO", cap[0].tensors.size(),
+                    acts ? "yes" : "NO", bitwise ? "yes" : "NO");
+                n_fail += !(used_cat && bitwise && acts);
+            }
+        }
+    }
+    printf("ssm_beta_alpha_cat: %s\n", n_fail == 0 ? "OK" : "FAIL");
+    return n_fail == 0 ? 0 : 1;
 }
 
 static bool moe_mandatory(const llm_arch arch) {
@@ -1001,6 +1109,7 @@ int main(int argc, char ** argv) {
     std::string out;
     bool extract_test = false;
     bool backend_sampling_test = false;
+    bool ssm_ab_test = false;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-a") == 0 || strcmp(argv[i], "--arch") == 0) {
@@ -1036,6 +1145,10 @@ int main(int argc, char ** argv) {
             backend_sampling_test = true;
             continue;
         }
+        if (strcmp(argv[i], "--ssm-ab-test") == 0) {
+            ssm_ab_test = true;
+            continue;
+        }
         if (strcmp(argv[i], "-o") == 0 || strcmp(argv[i], "--out") == 0) {
             if (i + 1 < argc) {
                 out = argv[++i];
@@ -1056,6 +1169,9 @@ int main(int argc, char ** argv) {
         }
         if (backend_sampling_test) {
             return test_backend_sampling_multi_output(seed, log_level);
+        }
+        if (ssm_ab_test) {
+            return test_ssm_beta_alpha_cat(seed);
         }
         return test_backends(arch, seed, log_level);
     } catch (const std::exception & err) {

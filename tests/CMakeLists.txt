@@ -350,6 +350,8 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
         ARGS --extract-test -s 1068021971)
     llama_test(test-llama-archs NAME test-backend-sampling-multi-output
         ARGS --backend-sampling-test -s 1068021971)
+    llama_test(test-llama-archs NAME test-ssm-beta-alpha-cat-model
+        ARGS --ssm-ab-test -s 1068021971)
 
     if (GGML_METAL)
         llama_test(test-llama-archs NAME test-qwen4exp-mtp-metal
@@ -398,6 +400,7 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
 endif()
 
 llama_build_and_test(test-chat-peg-parser.cpp peg-parser/simple-tokenize.cpp)
+llama_build_and_test(test-ssm-beta-alpha-cat.cpp)
 llama_build_and_test(test-jinja.cpp)
 llama_test(test-jinja NAME test-jinja-py ARGS -py LABEL python)
 llama_build_and_test(test-chat-auto-parser.cpp WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})

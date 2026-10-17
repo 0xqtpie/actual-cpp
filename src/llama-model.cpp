@@ -1547,6 +1547,18 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     ml.init_mappings(true, use_mlock ? &pimpl->mlock_mmaps : nullptr);
     pimpl->mappings.reserve(ml.mappings.size());
 
+    // buffer type each ssm_beta weight was placed in; the contexts move into pimpl below
+    std::map<const ggml_tensor *, ggml_backend_buffer_type_t> ssm_beta_buft;
+    for (auto & [buft, ctx_ptr] : ml.ctx_map) {
+        for (auto * cur = ggml_get_first_tensor(ctx_ptr.get()); cur != NULL; cur = ggml_get_next_tensor(ctx_ptr.get(), cur)) {
+            for (const auto & layer : layers) {
+                if (layer.ssm_beta == cur) {
+                    ssm_beta_buft.emplace(cur, buft);
+                }
+            }
+        }
+    }
+
     // create the backend buffers
     std::vector<std::pair<ggml_context *, llama_buf_map>> ctx_buf_maps;
     ctx_buf_maps.reserve(ml.ctx_map.size());
@@ -1679,7 +1691,106 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
     }
 
+    concat_ssm_beta_alpha(ssm_beta_buft);
+
     return true;
+}
+
+// Stack the ssm_beta rows and the ssm_alpha rows of each layer into one weight so the graph runs a
+// single MUL_MAT for both projections. Quantized blocks never span rows, so every row of the copy is
+// byte-identical to its source row and each output element is the same per-row dot product.
+// LLAMA_SSM_AB_SEPARATE=1 keeps the two separate projections (the reference path).
+void llama_model_base::concat_ssm_beta_alpha(const std::map<const ggml_tensor *, ggml_backend_buffer_type_t> & ssm_beta_buft) {
+    const char * env = getenv("LLAMA_SSM_AB_SEPARATE");
+    if (arch != LLM_ARCH_QWEN35 && arch != LLM_ARCH_QWEN35MOE) {
+        return;
+    }
+    if ((env && atoi(env) != 0) || params.split_mode == LLAMA_SPLIT_MODE_ROW || params.split_mode == LLAMA_SPLIT_MODE_TENSOR) {
+        return;
+    }
+
+    std::map<ggml_backend_buffer_type_t, std::vector<int>> layers_by_buft;
+    for (int il = 0; il < (int) layers.size(); ++il) {
+        const auto & l = layers[il];
+        const ggml_tensor * b = l.ssm_beta;
+        const ggml_tensor * a = l.ssm_alpha;
+        if (!b || !a) {
+            continue;
+        }
+        if (b->type != a->type || b->ne[0] != a->ne[0] || b->ne[2] != 1 || b->ne[3] != 1 || a->ne[2] != 1 || a->ne[3] != 1 ||
+                !ggml_is_contiguous(b) || !ggml_is_contiguous(a) || b->extra || a->extra || !b->buffer || !a->buffer ||
+                ggml_backend_buffer_get_usage(b->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+            continue;
+        }
+        const auto it = ssm_beta_buft.find(b);
+        if (it == ssm_beta_buft.end()) {
+            continue;
+        }
+        ggml_backend_buffer_type_t buft = it->second;
+        // only backends whose matmul per-row results were verified independent of the row count
+        // (tests/test-ssm-beta-alpha-cat.cpp): plain CPU buffers (repack/AMX layouts differ) and CUDA
+        ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+        const bool is_cpu  = buft == ggml_backend_cpu_buffer_type();
+        const bool is_cuda = dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU &&
+            strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "CUDA") == 0 &&
+            buft == ggml_backend_dev_buffer_type(dev);
+        if (!is_cpu && !is_cuda) {
+            continue;
+        }
+        if (ggml_backend_buffer_get_type(a->buffer) != ggml_backend_buffer_get_type(b->buffer)) {
+            continue;
+        }
+        layers_by_buft[buft].push_back(il);
+    }
+
+    size_t n_bytes = 0;
+    int    n_fused = 0;
+    std::vector<uint8_t> tmp;
+    for (const auto & [buft, ils] : layers_by_buft) {
+        ggml_init_params ip = {
+            /*.mem_size   =*/ ils.size() * ggml_tensor_overhead(),
+            /*.mem_buffer =*/ NULL,
+            /*.no_alloc   =*/ true,
+        };
+        ggml_context_ptr ctx_ptr { ggml_init(ip) };
+        if (!ctx_ptr) {
+            throw std::runtime_error("failed to create ggml context for ssm_beta_alpha_cat");
+        }
+        for (int il : ils) {
+            auto & l = layers[il];
+            ggml_tensor * t = ggml_new_tensor_2d(ctx_ptr.get(), l.ssm_beta->type, l.ssm_beta->ne[0], l.ssm_beta->ne[1] + l.ssm_alpha->ne[1]);
+            ggml_format_name(t, "blk.%d.ssm_beta_alpha_cat.weight", il);
+            l.ssm_beta_alpha_cat = t;
+        }
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx_ptr.get(), buft);
+        if (!buf) {
+            LLAMA_LOG_WARN("%s: cannot allocate %s buffer, keeping separate ssm_beta/ssm_alpha\n", __func__, ggml_backend_buft_name(buft));
+            for (int il : ils) {
+                layers[il].ssm_beta_alpha_cat = nullptr;
+            }
+            continue;
+        }
+        ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        for (int il : ils) {
+            auto & l = layers[il];
+            const size_t nb_b = ggml_nbytes(l.ssm_beta);
+            const size_t nb_a = ggml_nbytes(l.ssm_alpha);
+            tmp.resize(std::max(nb_b, nb_a));
+            ggml_backend_tensor_get(l.ssm_beta, tmp.data(), 0, nb_b);
+            ggml_backend_tensor_set(l.ssm_beta_alpha_cat, tmp.data(), 0, nb_b);
+            ggml_backend_tensor_get(l.ssm_alpha, tmp.data(), 0, nb_a);
+            ggml_backend_tensor_set(l.ssm_beta_alpha_cat, tmp.data(), nb_b, nb_a);
+            n_bytes += nb_b + nb_a;
+            n_fused++;
+        }
+        std::vector<ggml_backend_buffer_ptr> bufs;
+        bufs.emplace_back(buf);
+        pimpl->ctxs_bufs.emplace_back(std::move(ctx_ptr), std::move(bufs));
+    }
+    if (n_fused > 0) {
+        LLAMA_LOG_INFO("%s: %d layers run ssm_beta and ssm_alpha as one projection (%.2f MiB copy)\n",
+            __func__, n_fused, n_bytes / 1024.0 / 1024.0);
+    }
 }
 
 ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {

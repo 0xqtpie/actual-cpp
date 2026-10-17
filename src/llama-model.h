@@ -558,6 +558,9 @@ struct llama_layer {
     struct llama_layer_shortconv shortconv;
 
     struct llama_layer_nextn nextn;
+
+    // qwen3.5: rows of ssm_beta followed by rows of ssm_alpha, built at load time
+    struct ggml_tensor * ssm_beta_alpha_cat = nullptr;
 };
 
 struct llama_device {
@@ -776,6 +779,8 @@ struct llama_model_base : public llama_model {
     void load_hparams(llama_model_loader & ml) override;
     void load_vocab  (llama_model_loader & ml) override;
     bool load_tensors(llama_model_loader & ml) override;
+
+    void concat_ssm_beta_alpha(const std::map<const ggml_tensor *, ggml_backend_buffer_type_t> & ssm_beta_buft);
 
     // model must define these
     void load_arch_hparams(llama_model_loader & ml) override = 0;

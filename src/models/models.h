@@ -69,6 +69,10 @@ struct llm_build_delta_net_base : public llm_graph_context {
                 ggml_tensor * s,
                         int   il);
 
+    // ssm_beta and ssm_alpha projections of cur as [n_v_heads, n_tokens] contiguous tensors, computed by one
+    // MUL_MAT over layer.ssm_beta_alpha_cat when it exists and no LoRA adapter touches either weight
+    std::pair<ggml_tensor *, ggml_tensor *> build_beta_alpha(const llama_layer & layer, ggml_tensor * cur, int il);
+
     // read conv state from cache, concat with qkv_mixed, write back (single slot or per-token)
     // qkv_mixed: (qkv_dim, n_seq_tokens, n_seqs); returns conv_input: (kernel_size + n_seq_tokens - 1, channels, n_seqs)
     ggml_tensor * build_conv_state(

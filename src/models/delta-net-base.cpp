@@ -1,5 +1,6 @@
 #include "models.h"
 
+#include "llama-adapter.h"
 #include "llama-impl.h"
 #include "llama-memory-recurrent.h"
 
@@ -12,6 +13,52 @@ static ggml_tensor * get_slice_2d(ggml_context * ctx0, ggml_tensor * t, int64_t 
 }
 
 llm_build_delta_net_base::llm_build_delta_net_base(const llm_graph_params & params) : llm_graph_context(params) {}
+
+std::pair<ggml_tensor *, ggml_tensor *> llm_build_delta_net_base::build_beta_alpha(
+        const llama_layer & layer, ggml_tensor * cur, int il) {
+    // Single-token steps only. Wider batches would split beta/alpha out of the fused result with a CONT, which changes
+    // which CUDA fusions fire downstream (bitwise differences at 5 tokens), and from 9 tokens up the MMQ stream-k
+    // partition and the cuBLAS algorithm choice depend on the row count.
+    bool use_cat = layer.ssm_beta_alpha_cat != nullptr && cur->ne[1] == 1;
+    for (const auto & lora : *loras) {
+        if (lora.first->get_weight(layer.ssm_beta) || lora.first->get_weight(layer.ssm_alpha)) {
+            use_cat = false;
+        }
+    }
+
+    if (!use_cat) {
+        ggml_tensor * beta  = build_lora_mm(layer.ssm_beta,  cur, layer.ssm_beta_s);
+        ggml_tensor * alpha = build_lora_mm(layer.ssm_alpha, cur, layer.ssm_alpha_s);
+        return { beta, alpha };
+    }
+
+    const int64_t n_v      = layer.ssm_beta->ne[1];
+    const int64_t n_tokens = cur->ne[1];
+    GGML_ASSERT(layer.ssm_alpha->ne[1] == n_v && layer.ssm_beta_alpha_cat->ne[1] == 2*n_v);
+    GGML_ASSERT(ggml_nelements(cur) == cur->ne[0]*n_tokens);
+
+    // [2*n_v, n_tokens]: rows 0..n_v-1 are beta, rows n_v..2*n_v-1 are alpha
+    ggml_tensor * ba = ggml_mul_mat(ctx0, layer.ssm_beta_alpha_cat, cur);
+    cb(ba, "beta_alpha", il);
+
+    if (n_tokens > 1) {
+        // [n_v, n_tokens, 2] so that beta and alpha are each contiguous
+        ba = ggml_cont(ctx0, ggml_permute(ctx0, ggml_reshape_3d(ctx0, ba, n_v, 2, n_tokens), 0, 2, 1, 3));
+        cb(ba, "beta_alpha_split", il);
+    }
+
+    const size_t nb_ba = ggml_element_size(ba)*n_v*n_tokens;
+    ggml_tensor * beta  = ggml_view_2d(ctx0, ba, n_v, n_tokens, ggml_element_size(ba)*n_v, 0);
+    ggml_tensor * alpha = ggml_view_2d(ctx0, ba, n_v, n_tokens, ggml_element_size(ba)*n_v,
+                                       n_tokens > 1 ? nb_ba : ggml_element_size(ba)*n_v);
+    if (layer.ssm_beta_s) {
+        beta = ggml_mul(ctx0, beta, layer.ssm_beta_s);
+    }
+    if (layer.ssm_alpha_s) {
+        alpha = ggml_mul(ctx0, alpha, layer.ssm_alpha_s);
+    }
+    return { beta, alpha };
+}
 
 std::pair<ggml_tensor *, ggml_tensor *> llm_build_delta_net_base::build_delta_net_chunking(
         ggml_tensor * q,
