@@ -85,6 +85,9 @@ void ggml_cuda_op_geglu(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
 void ggml_cuda_op_swiglu(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
+// swiglu of a contiguous f32 GLU node written as f16 (round-to-nearest) into dst
+void ggml_cuda_op_swiglu_f16_out(ggml_backend_cuda_context & ctx, const ggml_tensor * glu, half * dst);
+
 void ggml_cuda_op_swiglu_oai(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
 void ggml_cuda_op_geglu_erf(ggml_backend_cuda_context & ctx, ggml_tensor * dst);

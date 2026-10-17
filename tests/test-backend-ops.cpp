@@ -10990,6 +10990,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_q8_swiglu_mmq(48, 512, 5120, 0));
     test_cases.emplace_back(new test_q8_swiglu_mmq(128, 128, 5120, 0));
     test_cases.emplace_back(new test_q8_swiglu_mmq(128, 128, 256, 0, GGML_TYPE_Q4_0));
+    // sm_120 K-quant ne11 >= 2048: swiglu written in f16 into the cuBLAS src1 (mode 3 has two consumers, 2047 stays on MMQ)
+    for (ggml_type type_w : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
+        for (int mode : {0, 1, 2, 3, 4}) {
+            test_cases.emplace_back(new test_q8_swiglu_mmq(128, 2048, 256, mode, type_w));
+        }
+        test_cases.emplace_back(new test_q8_swiglu_mmq(128, 2047, 256, 0, type_w));
+    }
     for (int tokens : {127, 128, 129, 200, 513}) {
         test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 128, tokens, 1));
     }
