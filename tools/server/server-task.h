@@ -10,6 +10,10 @@
 #include <unordered_set>
 #include <list>
 #include <map>
+#include <future>
+#include <memory>
+#include <utility>
+#include <vector>
 
 // TODO: prevent including the whole server-common.h as we only use server_tokens
 #include "server-common.h"
@@ -623,9 +627,33 @@ struct server_prompt {
     }
 };
 
+// Host storage for one cached sequence state. Storage is pageable; it may be filled in the background from a pinned
+// staging copy (server_prompt_cache::fill_async), in which case data() waits for the fill and rethrows its error.
+class server_prompt_buffer {
+public:
+    uint8_t * data() const {
+        if (pending.valid()) {
+            pending.get();
+        }
+        return buf.get();
+    }
+    size_t size() const { return sz; }
+    bool empty() const { return sz == 0; }
+
+    // uninitialized storage; the state save overwrites every byte
+    bool alloc(size_t size);
+
+private:
+    friend struct server_prompt_cache;
+
+    std::shared_ptr<uint8_t[]> buf;
+    size_t sz = 0;
+    std::shared_future<void> pending;
+};
+
 struct server_prompt_data {
-    std::vector<uint8_t> main;
-    std::vector<uint8_t> drft;
+    server_prompt_buffer main;
+    server_prompt_buffer drft;
 
     size_t size() const {
         if (drft.size() > std::numeric_limits<size_t>::max() - main.size()) {
@@ -674,8 +702,23 @@ struct server_prompt_cache_alloc_io {
     void (*on_reserved)(void * user_data, size_t reserved_bytes, size_t limit_bytes) = nullptr;
 };
 
+// Reused page-locked staging buffer for state saves: the device state DMAs into it at link speed, then
+// server_prompt_cache::fill_async copies it into the cache entry's pageable storage on a CPU thread, so first-touch
+// page faults do not run on the request path.
+struct server_state_staging;
+
+uint8_t * server_state_staging_data(const server_state_staging & stg);
+
+struct server_staging_pool;
+struct server_copy_worker;
+
 struct server_prompt_cache {
     server_prompt_cache(size_t limit_size_bytes, size_t limit_tokens);
+    ~server_prompt_cache();
+
+    // number of staging buffers and the size cap of each, for a cache byte limit (0 = no limit, no staging)
+    static constexpr size_t n_staging = 2;
+    static size_t staging_cap(size_t limit_bytes);
 
     std::list<server_prompt_cache_state> states;
 
@@ -697,6 +740,9 @@ struct server_prompt_cache {
             size_t state_size_drft,
             const server_prompt_cache_alloc_io * io = nullptr);
 
+    // removes an entry returned by alloc() whose state could not be written
+    void discard(const server_prompt_cache_state * state);
+
     bool load(
             server_prompt & prompt,
             const server_tokens & tokens_new,
@@ -706,6 +752,17 @@ struct server_prompt_cache {
             const server_prompt_cache_io * io = nullptr);
 
     void update();
+
+    // null when the caller must save into the entry directly: no byte limit, size over the cap, or no pinned memory
+    std::shared_ptr<server_state_staging> staging_acquire(ggml_backend_buffer_type_t buft, size_t size);
+
+    // copies main then drft (contiguous in the staging buffer) into the entry storage from alloc() in the background
+    bool fill_async(server_prompt_data & data, std::shared_ptr<server_state_staging> stg);
+
+    // waits for pending copies and frees the staging buffers
+    void drain();
+
+    size_t staging_size() const;
 
 private:
     size_t current_size = 0;
@@ -720,6 +777,9 @@ private:
 
     state_iterator erase_state(state_iterator it, bool count_eviction);
     void publish_size(size_t bytes);
+
+    std::unique_ptr<server_staging_pool> staging;
+    std::unique_ptr<server_copy_worker>  worker;
 };
 
 // used exclusively by router mode

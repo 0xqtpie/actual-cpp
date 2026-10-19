@@ -39,6 +39,8 @@ struct llama_memory_buffer {
 
 using llama_memory_buffers = std::map<ggml_backend_buffer_type_t, llama_memory_buffer>;
 
+class llama_state_async_backend_cache;
+
 struct llama_context {
     // init scheduler and compute buffers, reserve worst-case graphs
     llama_context(
@@ -155,6 +157,13 @@ struct llama_context {
     size_t state_set_data(const uint8_t * src, size_t size);
 
     size_t state_seq_get_size(llama_seq_id seq_id, llama_state_seq_flags flags);
+
+    // host buffer type usable as the destination of state_seq_get_data / source
+    // of state_seq_set_data for faster device <-> host transfers; null when no
+    // device with a pinned host buffer type backs the context
+    ggml_backend_buffer_type_t state_host_buffer_type() const;
+
+    llama_state_async_backend_cache * state_async_cache_get();
 
     size_t state_seq_get_data(llama_seq_id seq_id,       uint8_t * dst, size_t size, llama_state_seq_flags flags);
     size_t state_seq_set_data(llama_seq_id seq_id, const uint8_t * src, size_t size, llama_state_seq_flags flags);
@@ -350,6 +359,12 @@ private:
 
     ggml_backend_t backend_cpu = nullptr;
     std::vector<ggml_backend_ptr> backends;
+
+    // resolved once: the device props query behind it can hit the driver (cudaMemGetInfo)
+    mutable bool                       state_host_buft_resolved = false;
+    mutable ggml_backend_buffer_type_t state_host_buft          = nullptr;
+
+    std::unique_ptr<llama_state_async_backend_cache> state_async_cache;
 
     // training
     ggml_opt_context_t opt_ctx = nullptr;

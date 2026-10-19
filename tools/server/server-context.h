@@ -88,9 +88,11 @@ bool server_fit_reserve_memory(
         std::vector<size_t> &                        target_margins,
         std::string &                                error);
 
+// staging_bytes: pinned staging buffers of the prompt-cache saves, see server_prompt_cache::staging_cap
 bool server_fit_reserve_prompt_cache(
         const std::vector<ggml_backend_dev_t> & target_devices,
         size_t                                  limit_bytes,
+        size_t                                  staging_bytes,
         ggml_backend_dev_t                      shared_host_device,
         bool                                    host_mapping_ambiguous,
         size_t &                                host_reservation,

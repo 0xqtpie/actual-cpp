@@ -119,6 +119,12 @@ LLAMA_API bool llama_set_embeddings_nextn_src(
                  const float * host,
                      int32_t   n_host);
 
+// Host buffer type for the caller's buffer of llama_state_seq_get_data_ext / llama_state_seq_set_data_ext.
+// Pinned host memory (e.g. CUDA) makes the state copies run at full DMA speed; NULL when no device has it
+// (CPU-only, Metal). The serialized bytes are the same with any host memory. Page-locked memory is limited:
+// cap such buffers and reuse them (the server prompt cache keeps up to two and frees them when it is reset).
+LLAMA_API ggml_backend_buffer_type_t llama_state_host_buffer_type(struct llama_context * ctx);
+
 // mirrors:
 // LLAMA_API float * llama_get_embeddings(struct llama_context * ctx);
 LLAMA_API float * llama_get_embeddings_nextn(struct llama_context * ctx);

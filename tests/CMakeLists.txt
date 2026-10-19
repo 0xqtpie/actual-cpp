@@ -399,6 +399,11 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     # synthetic fixtures in-process via the test-llama-archs machinery
     llama_build_and_test(test-rs-rollback-exact.cpp)
     llama_build_and_test(test-rs-window-ngram.cpp)
+
+    # byte-exact state save/load through the batched async io path and the
+    # pinned host-buffer prompt-cache destinations; builds its
+    # own synthetic qwen35, llama and gemma3 fixtures in-process
+    llama_build_and_test(test-state-save-load-exact.cpp)
 endif()
 
 llama_build_and_test(test-chat-peg-parser.cpp peg-parser/simple-tokenize.cpp)

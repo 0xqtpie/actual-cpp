@@ -216,6 +216,7 @@ bool server_fit_reserve_memory(
 bool server_fit_reserve_prompt_cache(
         const std::vector<ggml_backend_dev_t> & target_devices,
         size_t                                  limit_bytes,
+        size_t                                  staging_bytes,
         ggml_backend_dev_t                      shared_host_device,
         bool                                    host_mapping_ambiguous,
         size_t &                                host_reservation,
@@ -223,12 +224,24 @@ bool server_fit_reserve_prompt_cache(
         std::string &                           error) {
     return server_fit_reserve_memory(
         target_devices,
-        {{ nullptr, limit_bytes, true }},
+        {{ nullptr, limit_bytes, true }, { nullptr, staging_bytes, true }},
         shared_host_device,
         host_mapping_ambiguous,
         host_reservation,
         target_margins,
         error);
+}
+
+// pinned staging held by the prompt cache when a device has a pinned host buffer type (see prompt_save)
+static size_t server_fit_prompt_cache_staging(const std::vector<ggml_backend_dev_t> & devices, size_t limit_bytes) {
+    for (ggml_backend_dev_t dev : devices) {
+        ggml_backend_dev_props props;
+        ggml_backend_dev_get_props(dev, &props);
+        if (props.caps.async && props.caps.host_buffer && ggml_backend_dev_host_buffer_type(dev) != nullptr) {
+            return server_prompt_cache::n_staging * server_prompt_cache::staging_cap(limit_bytes);
+        }
+    }
+    return 0;
 }
 
 bool server_fit_update_reservations(
@@ -547,14 +560,35 @@ struct server_slot {
         SRV_TRC(" - saving prompt with length %d, total state size = %.3f MiB (draft: %.3f MiB)\n",
                 (int) prompt.tokens.size(), cur_size / (1024.0 * 1024.0), cur_size_dft / (1024.0 * 1024.0));
 
+        // with a pinned host buffer type, the state DMAs into reused pinned staging and is copied into the entry
+        // in the background; otherwise, or when the state is over the staging cap, it is written into the entry directly
+        auto * host_buft = llama_state_host_buffer_type(ctx_tgt);
+
         auto * cur = prompt_cache.alloc(prompt, cur_size_tgt, cur_size_dft);
         if (cur == nullptr) {
             return false;
         }
 
-        llama_state_seq_get_data_ext(ctx_tgt, cur->data.main.data(), cur_size_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE);
-        if (ctx_dft) {
-            llama_state_seq_get_data_ext(ctx_dft, cur->data.drft.data(), cur_size_dft, id, LLAMA_STATE_SEQ_FLAGS_NONE);
+        auto save_into = [&](uint8_t * dst_tgt, uint8_t * dst_dft) {
+            // the entry is not zero-filled, so a short write must not stay in the cache
+            const bool ok_tgt = llama_state_seq_get_data_ext(ctx_tgt, dst_tgt, cur_size_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE) == cur_size_tgt;
+            const bool ok_dft = !ctx_dft || llama_state_seq_get_data_ext(ctx_dft, dst_dft, cur_size_dft, id, LLAMA_STATE_SEQ_FLAGS_NONE) == cur_size_dft;
+            return ok_tgt && ok_dft;
+        };
+
+        bool ok = false;
+        auto stg = prompt_cache.staging_acquire(host_buft, cur_size);
+        if (stg) {
+            uint8_t * base = server_state_staging_data(*stg);
+            ok = save_into(base, base + cur_size_tgt) && prompt_cache.fill_async(cur->data, stg);
+        } else {
+            ok = save_into(cur->data.main.data(), cur->data.drft.data());
+        }
+
+        if (!ok) {
+            SRV_WRN("%s", "failed to save prompt state, dropping the cache entry\n");
+            prompt_cache.discard(cur);
+            return false;
         }
 
         return true;
@@ -1269,6 +1303,11 @@ private:
         ctx_dft   = nullptr;
         model_dft = nullptr;
 
+        // finish prompt-cache copies and free the pinned staging while the backends still exist
+        if (prompt_cache) {
+            prompt_cache->drain();
+        }
+
         llama_init.reset();
 
         ctx_tgt = nullptr;
@@ -1632,9 +1671,14 @@ private:
                             ggml_backend_dev_name(measurement.shared_host_device));
                 }
 
+                const size_t staging_bytes = server_fit_prompt_cache_staging(measurement.target_devices, cache_limit_bytes);
+                if (staging_bytes > 0) {
+                    SRV_DBG("[prompt-cache] reserving %.2f MiB of pinned staging\n", staging_bytes / (1024.0 * 1024.0));
+                }
                 if (!server_fit_reserve_prompt_cache(
                         measurement.target_devices,
                         cache_limit_bytes,
+                        staging_bytes,
                         measurement.shared_host_device,
                         measurement.host_mapping_ambiguous,
                         measurement.host_addition,

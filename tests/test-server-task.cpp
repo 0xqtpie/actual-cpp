@@ -1,5 +1,7 @@
 #include "../src/llama-memory.h"
+#include "../ggml/src/ggml-backend-impl.h"
 #include "fit.h"
+#include "ggml-cpu.h"
 #include "gguf.h"
 #include "oaicompat.h"
 #include "server-common.h"
@@ -204,8 +206,8 @@ static void test_prompt_cache_accounts_all_retained_allocations(testing & t) {
     const server_prompt_cache_state & retained = cache.states.front();
     const common_prompt_checkpoint & retained_checkpoint = retained.prompt.checkpoints.front();
     const size_t retained_payload =
-        retained.data.main.capacity() +
-        retained.data.drft.capacity() +
+        retained.data.main.size() +
+        retained.data.drft.size() +
         retained.prompt.tokens.capacity() * sizeof(llama_token) +
         retained_checkpoint.data_tgt.capacity() +
         retained_checkpoint.data_dft.capacity() +
@@ -504,7 +506,7 @@ static void test_prompt_cache_fit_reservation_uses_host_memory_domain(testing & 
     size_t shared_host = 7;
     t.assert_true("shared-memory prompt-cache cap must reserve successfully",
                   server_fit_reserve_prompt_cache(
-                      { shared }, 32, shared, false, shared_host, shared_margins, error));
+                      { shared }, 32, 0, shared, false, shared_host, shared_margins, error));
     t.assert_equal("shared-memory prompt-cache cap must be added exactly once to the UMA margin",
                    size_t(132), shared_margins[0]);
     t.assert_equal("shared-memory prompt-cache cap must not be double-charged to independent host",
@@ -514,18 +516,24 @@ static void test_prompt_cache_fit_reservation_uses_host_memory_domain(testing & 
     size_t discrete_host = 7;
     t.assert_true("discrete prompt-cache cap must reserve successfully",
                   server_fit_reserve_prompt_cache(
-                      { discrete }, 32, nullptr, false,
+                      { discrete }, 32, 0, nullptr, false,
                       discrete_host, discrete_margins, error));
     t.assert_equal("discrete prompt-cache cap must not consume accelerator margin",
                    size_t(100), discrete_margins[0]);
     t.assert_equal("discrete prompt-cache cap must be added exactly once to independent host",
                    size_t(39), discrete_host);
+    t.assert_true("discrete prompt-cache staging must reserve successfully",
+                  server_fit_reserve_prompt_cache(
+                      { discrete }, 32, 16, nullptr, false,
+                      discrete_host, discrete_margins, error));
+    t.assert_equal("discrete prompt-cache staging must be added to independent host with the cap",
+                   size_t(87), discrete_host);
 
     const std::vector<size_t> before_ambiguous = shared_margins;
     const size_t before_ambiguous_host = shared_host;
     t.assert_true("ambiguous host topology must reject the prompt-cache reservation",
                   !server_fit_reserve_prompt_cache(
-                      { shared }, 1, nullptr, true,
+                      { shared }, 1, 0, nullptr, true,
                       shared_host, shared_margins, error));
     t.assert_true("ambiguous host rejection must not change target margins",
                   shared_margins == before_ambiguous);
@@ -537,7 +545,7 @@ static void test_prompt_cache_fit_reservation_uses_host_memory_domain(testing & 
     size_t overflow_host = std::numeric_limits<size_t>::max();
     t.assert_true("independent host overflow must reject the prompt-cache reservation",
                   !server_fit_reserve_prompt_cache(
-                      { discrete }, 1, nullptr, false,
+                      { discrete }, 1, 0, nullptr, false,
                       overflow_host, overflow_margins, error));
     t.assert_equal("overflow rejection must preserve the independent host reservation",
                    std::numeric_limits<size_t>::max(), overflow_host);
@@ -1391,10 +1399,206 @@ static void test_standard_reasoning_effort_fields_are_normalized(testing & t) {
                    parse_reasoning_effort_prompt(opt, json{{"messages", messages}}));
 }
 
+constexpr size_t MiB = 1024 * 1024;
+
+// stands in for a pinned host buffer type: counts allocations, fails above max_size, or returns a CPU buffer
+struct fake_pinned_buft {
+    size_t max_size   = std::numeric_limits<size_t>::max();
+    bool   wrong_type = false;
+    int    n_alloc    = 0;
+
+    ggml_backend_buffer_type buft = {};
+
+    fake_pinned_buft() {
+        buft.iface.get_name      = [](ggml_backend_buffer_type_t) { return "fake_pinned"; };
+        buft.iface.alloc_buffer  = alloc;
+        buft.iface.get_alignment = [](ggml_backend_buffer_type_t) { return size_t(64); };
+        buft.iface.is_host       = [](ggml_backend_buffer_type_t) { return true; };
+        buft.context             = this;
+    }
+
+    static ggml_backend_buffer_t alloc(ggml_backend_buffer_type_t buft, size_t size) {
+        auto * self = static_cast<fake_pinned_buft *>(buft->context);
+        self->n_alloc++;
+        if (self->wrong_type) {
+            return ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), size);
+        }
+        void * ptr = size <= self->max_size ? malloc(size) : nullptr;
+        if (ptr == nullptr) {
+            return nullptr;
+        }
+        ggml_backend_buffer_i iface = {};
+        iface.free_buffer = [](ggml_backend_buffer_t b) { free(b->context); };
+        iface.get_base    = [](ggml_backend_buffer_t b) { return b->context; };
+        return ggml_backend_buffer_init(buft, iface, ptr, size);
+    }
+};
+
+static void test_prompt_cache_staged_fill_copies_exact_bytes(testing & t) {
+    // CPU buffer type stands in for the pinned host type: the staging, background copy and wait logic are the same
+    ggml_backend_buffer_type_t buft = ggml_backend_cpu_buffer_type();
+    server_prompt_cache cache(256 * MiB, 0);
+    const size_t n_main = 3 * MiB + 7;
+    const size_t n_drft = 1 * MiB + 3;
+
+    std::vector<server_prompt_data> entries(5);
+    for (size_t e = 0; e < entries.size(); ++e) {
+        auto stg = cache.staging_acquire(buft, n_main + n_drft);
+        t.assert_true("staging acquired", stg != nullptr);
+        if (!stg) {
+            return;
+        }
+        uint8_t * base = server_state_staging_data(*stg);
+        for (size_t i = 0; i < n_main + n_drft; ++i) {
+            base[i] = (uint8_t) ((i * 131 + e * 7) & 0xff);
+        }
+        t.assert_true("entry storage allocated", entries[e].main.alloc(n_main) && entries[e].drft.alloc(n_drft));
+        t.assert_true("background fill submitted", cache.fill_async(entries[e], stg));
+    }
+
+    // every entry must hold exactly the bytes its staging buffer had when submitted, even though the two staging
+    // buffers were reused while earlier copies could still be running
+    for (size_t e = 0; e < entries.size(); ++e) {
+        const uint8_t * m = entries[e].main.data();
+        const uint8_t * d = entries[e].drft.data();
+        bool same = m != nullptr && d != nullptr;
+        for (size_t i = 0; same && i < n_main; ++i) {
+            same = m[i] == (uint8_t) ((i * 131 + e * 7) & 0xff);
+        }
+        for (size_t i = 0; same && i < n_drft; ++i) {
+            same = d[i] == (uint8_t) (((n_main + i) * 131 + e * 7) & 0xff);
+        }
+        t.assert_true("staged entry bytes match", same);
+    }
+}
+
+static void test_prompt_cache_staging_reuses_ready_buffer(testing & t) {
+    ggml_backend_buffer_type_t buft = ggml_backend_cpu_buffer_type();
+    server_prompt_cache cache(256 * MiB, 0);
+    const size_t n_main = 40 * MiB;
+
+    server_prompt_data entry;
+    auto a = cache.staging_acquire(buft, n_main);
+    t.assert_true("staging acquired", a != nullptr);
+    if (!a) {
+        return;
+    }
+    memset(server_state_staging_data(*a), 0x5a, n_main);
+    t.assert_true("entry storage allocated", entry.main.alloc(n_main));
+    t.assert_true("background fill submitted", cache.fill_async(entry, a));
+    t.assert_true("entry filled", entry.main.data() != nullptr && entry.main.data()[n_main - 1] == 0x5a);
+
+    // the grown buffer is free again and fits, so the other (missing) buffer must not be grown
+    auto b = cache.staging_acquire(buft, n_main);
+    t.assert_true("ready staging buffer that fits is reused", b == a);
+    t.assert_equal("only one staging buffer is held", size_t(64 * MiB), cache.staging_size());
+
+    cache.drain();
+    t.assert_equal("drain frees the staging buffers", size_t(0), cache.staging_size());
+}
+
+static void test_prompt_cache_staging_cap(testing & t) {
+    t.assert_equal("no byte limit means no staging", size_t(0), server_prompt_cache::staging_cap(0));
+    t.assert_equal("small limits use the minimum cap", size_t(512 * MiB), server_prompt_cache::staging_cap(1024 * MiB));
+    t.assert_equal("cap is a quarter of the limit", size_t(1024 * MiB), server_prompt_cache::staging_cap(4096 * MiB));
+    t.assert_equal("large limits use the maximum cap", size_t(2048 * MiB), server_prompt_cache::staging_cap(65536 * MiB));
+
+    fake_pinned_buft fake;
+    {
+        server_prompt_cache cache(0, 0);
+        t.assert_true("unbounded cache saves directly", cache.staging_acquire(&fake.buft, 1 * MiB) == nullptr);
+    }
+    {
+        server_prompt_cache cache(1024 * MiB, 0);
+        t.assert_true("state over the cap saves directly", cache.staging_acquire(&fake.buft, 512 * MiB + 1) == nullptr);
+        t.assert_equal("state over the cap allocates nothing", 0, fake.n_alloc);
+
+        auto stg = cache.staging_acquire(&fake.buft, 500 * MiB);
+        t.assert_true("state under the cap is staged", stg != nullptr);
+        t.assert_equal("growth is clamped to the cap", size_t(512 * MiB), cache.staging_size());
+    }
+}
+
+static void test_prompt_cache_staging_keeps_buffer_when_growth_fails(testing & t) {
+    fake_pinned_buft fake;
+    server_prompt_cache cache(1024 * MiB, 0);
+
+    t.assert_true("first staging buffer", cache.staging_acquire(&fake.buft, 20 * MiB) != nullptr);
+    t.assert_true("second staging buffer", cache.staging_acquire(&fake.buft, 40 * MiB) != nullptr);
+    t.assert_equal("both staging buffers are held", size_t(96 * MiB), cache.staging_size());
+
+    fake.max_size = 64 * MiB;
+    t.assert_true("failed growth saves directly", cache.staging_acquire(&fake.buft, 100 * MiB) == nullptr);
+    t.assert_equal("failed growth keeps the old buffers", size_t(96 * MiB), cache.staging_size());
+    t.assert_equal("growth was tried once", 3, fake.n_alloc);
+
+    t.assert_true("larger size after a failure saves directly", cache.staging_acquire(&fake.buft, 150 * MiB) == nullptr);
+    t.assert_equal("larger size after a failure is not tried", 3, fake.n_alloc);
+
+    t.assert_true("kept buffers are still used", cache.staging_acquire(&fake.buft, 20 * MiB) != nullptr);
+    t.assert_true("kept buffers are still used", cache.staging_acquire(&fake.buft, 60 * MiB) != nullptr);
+    t.assert_equal("kept buffers need no allocation", 3, fake.n_alloc);
+}
+
+static void test_prompt_cache_staging_rejects_other_buffer_type(testing & t) {
+    fake_pinned_buft fake;
+    fake.wrong_type = true;
+    server_prompt_cache cache(1024 * MiB, 0);
+
+    t.assert_true("non-pinned fallback buffer saves directly", cache.staging_acquire(&fake.buft, 20 * MiB) == nullptr);
+    t.assert_equal("non-pinned fallback buffer is freed", size_t(0), cache.staging_size());
+    t.assert_true("same size is not tried again", cache.staging_acquire(&fake.buft, 20 * MiB) == nullptr);
+    t.assert_equal("same size is not tried again", 1, fake.n_alloc);
+}
+
+static void test_prompt_cache_erase_while_copy_pending(testing & t) {
+    ggml_backend_buffer_type_t buft = ggml_backend_cpu_buffer_type();
+    const size_t n = 32 * MiB;
+
+    auto fill = [&](server_prompt_cache & cache, server_prompt_cache_state * cur, uint8_t value) {
+        auto stg = cache.staging_acquire(buft, n);
+        if (cur == nullptr || stg == nullptr) {
+            return false;
+        }
+        memset(server_state_staging_data(*stg), value, n);
+        return cache.fill_async(cur->data, stg);
+    };
+
+    server_prompt_cache cache(256 * MiB, 0);
+
+    t.assert_true("first fill submitted", fill(cache, cache.alloc(prompt_with_token(1), n, 0), 0x11));
+    cache.discard(&cache.states.back());
+    t.assert_equal("entry erased while its copy is queued", size_t(0), cache.states.size());
+
+    t.assert_true("second fill submitted", fill(cache, cache.alloc(prompt_with_token(2), n, 0), 0x22));
+    server_prompt longer = prompt_with_token(2);
+    longer.tokens.push_back(3);
+    auto * cur = cache.alloc(longer, n, 0);
+    t.assert_equal("contained entry evicted while its copy is queued", size_t(1), cache.states.size());
+
+    t.assert_true("third fill submitted", fill(cache, cur, 0x33));
+    const uint8_t * data = cur->data.main.data();
+    t.assert_true("later entry holds its own bytes", data != nullptr && data[0] == 0x33 && data[n - 1] == 0x33);
+
+    cache.drain();
+    t.assert_equal("drain frees the staging buffers", size_t(0), cache.staging_size());
+
+    {
+        server_prompt_cache other(256 * MiB, 0);
+        t.assert_true("fill submitted before destruction", fill(other, other.alloc(prompt_with_token(4), n, 0), 0x44));
+    } // the destructor waits for the queued copy
+}
+
 int main() {
     testing t;
 
     t.test("prompt cache evicts before allocation", test_prompt_cache_evicts_before_allocating);
+    t.test("prompt cache staged fill copies exact bytes", test_prompt_cache_staged_fill_copies_exact_bytes);
+    t.test("prompt cache staging reuses a ready buffer that fits", test_prompt_cache_staging_reuses_ready_buffer);
+    t.test("prompt cache staging is capped", test_prompt_cache_staging_cap);
+    t.test("prompt cache staging keeps its buffer when growth fails", test_prompt_cache_staging_keeps_buffer_when_growth_fails);
+    t.test("prompt cache staging rejects a non-pinned buffer type", test_prompt_cache_staging_rejects_other_buffer_type);
+    t.test("prompt cache erases entries while their copy is queued", test_prompt_cache_erase_while_copy_pending);
     t.test("prompt cache reserves within its transient byte cap", test_prompt_cache_reserves_within_limit_before_allocation);
     t.test("prompt cache rejects size overflow", test_prompt_cache_rejects_size_overflow);
     t.test("prompt cache catches impossible vector lengths", test_prompt_cache_catches_vector_length_failure);

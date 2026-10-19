@@ -16,8 +16,76 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <set>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
+
+// Resolves a backend that can issue asynchronous host <-> device tensor copies
+// for tensors living in buffers of buffer type `buft`. Returns nullptr when no
+// such backend exists (CPU buffers, Metal, or any backend without async
+// host-transfer capability), in which case the synchronous tensor get/set path
+// must be used.
+static ggml_backend_t llama_state_async_backend_for_buft(
+        const std::vector<ggml_backend_ptr> & backends,
+        ggml_backend_buffer_type_t buft) {
+    if (buft == nullptr) {
+        return nullptr;
+    }
+
+    ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+    if (dev == nullptr) {
+        return nullptr;
+    }
+
+    // only route through devices that support async transfers and provide a
+    // pinned host buffer type (i.e. the destination of the DMA is a proper
+    // host mapping). Metal, for example, has async but no host buffer type
+    // (unified memory: the sync path is already a plain memcpy), and its
+    // get_tensor_async would wrap arbitrary host memory in a temporary Metal
+    // buffer per call, which is not what we want here.
+    ggml_backend_dev_props props;
+    ggml_backend_dev_get_props(dev, &props);
+    if (!props.caps.async || !props.caps.host_buffer) {
+        return nullptr;
+    }
+
+    // the async get/set entry points assert that the tensor's buffer type is
+    // the device's default buffer type, so only accept that exact pairing
+    if (buft != ggml_backend_dev_buffer_type(dev)) {
+        return nullptr;
+    }
+
+    for (const auto & backend : backends) {
+        if (ggml_backend_get_device(backend.get()) == dev) {
+            return backend.get();
+        }
+    }
+
+    return nullptr;
+}
+
+// Caches llama_state_async_backend_for_buft lookups for the lifetime of the context: device props queries hit the
+// driver (cudaMemGetInfo, ~1 ms), so they must not run on every state save or restore.
+class llama_state_async_backend_cache {
+public:
+    llama_state_async_backend_cache(const std::vector<ggml_backend_ptr> & backends) : backends(backends) {}
+
+    ggml_backend_t resolve(ggml_backend_buffer_type_t buft) {
+        auto it = cache.find(buft);
+        if (it != cache.end()) {
+            return it->second;
+        }
+
+        auto * backend = llama_state_async_backend_for_buft(backends, buft);
+        cache.emplace(buft, backend);
+        return backend;
+    }
+
+private:
+    const std::vector<ggml_backend_ptr> & backends;
+    std::unordered_map<ggml_backend_buffer_type_t, ggml_backend_t> cache;
+};
 
 //
 // llama_context
@@ -2817,11 +2885,36 @@ private:
 
 class llama_io_write_host : public llama_io_write_i {
 public:
+    // async_cache: optional; when set, the per-tensor host copies run as async backend transfers with one sync per
+    // backend. Tensors with no such backend, or a null async_cache, use the sync copy (same bytes, slower).
     llama_io_write_host(
-            uint8_t * p, size_t len) : ptr(p), buf_size(len) {}
+            uint8_t * p, size_t len, llama_state_async_backend_cache * async_cache = nullptr) : ptr(p), buf_size(len), async_cache(async_cache) {}
 
     ~llama_io_write_host() {
-        // TODO: add backend support to batch tensor_get? or some other way to speed this up
+        // batched asynchronous path: queue every device-side tensor read on
+        // its backend's stream, then synchronize each used backend once
+        if (async_cache != nullptr) {
+            std::set<ggml_backend_t> used_backends;
+
+            for (const auto & winfo : winfos) {
+                auto * buf = winfo.tensor->view_src ? winfo.tensor->view_src->buffer : winfo.tensor->buffer;
+                auto * backend = async_cache->resolve(ggml_backend_buffer_get_type(buf));
+                if (backend == nullptr) {
+                    ggml_backend_tensor_get(winfo.tensor, winfo.ptr, winfo.offset, winfo.size);
+                    continue;
+                }
+
+                ggml_backend_tensor_get_async(backend, winfo.tensor, winfo.ptr, winfo.offset, winfo.size);
+                used_backends.insert(backend);
+            }
+
+            for (const auto & backend : used_backends) {
+                ggml_backend_synchronize(backend);
+            }
+
+            return;
+        }
+
         for (const auto & winfo : winfos) {
             ggml_backend_tensor_get(winfo.tensor, winfo.ptr, winfo.offset, winfo.size);
         }
@@ -2859,6 +2952,8 @@ private:
     size_t buf_size = 0;
     size_t size_written = 0;
 
+    llama_state_async_backend_cache * async_cache = nullptr;
+
     struct write_info {
         ggml_tensor * tensor;
         uint8_t * ptr;
@@ -2870,10 +2965,34 @@ private:
 
 class llama_io_read_host : public llama_io_read_i {
 public:
-    llama_io_read_host(const uint8_t * p, size_t len) : ptr(p), buf_size(len) {}
+    // async_cache: see llama_io_write_host, here for the host -> device copies
+    llama_io_read_host(
+            const uint8_t * p, size_t len, llama_state_async_backend_cache * async_cache = nullptr) : ptr(p), buf_size(len), async_cache(async_cache) {}
 
     ~llama_io_read_host() {
         // flush the reads
+        if (async_cache != nullptr) {
+            std::set<ggml_backend_t> used_backends;
+
+            for (const auto & rinfo : rinfos) {
+                auto * buf = rinfo.tensor->view_src ? rinfo.tensor->view_src->buffer : rinfo.tensor->buffer;
+                auto * backend = async_cache->resolve(ggml_backend_buffer_get_type(buf));
+                if (backend == nullptr) {
+                    ggml_backend_tensor_set(rinfo.tensor, rinfo.ptr, rinfo.offset, rinfo.size);
+                    continue;
+                }
+
+                ggml_backend_tensor_set_async(backend, rinfo.tensor, rinfo.ptr, rinfo.offset, rinfo.size);
+                used_backends.insert(backend);
+            }
+
+            for (const auto & backend : used_backends) {
+                ggml_backend_synchronize(backend);
+            }
+
+            return;
+        }
+
         for (const auto & rinfo : rinfos) {
             ggml_backend_tensor_set(rinfo.tensor, rinfo.ptr, rinfo.offset, rinfo.size);
         }
@@ -2910,6 +3029,8 @@ private:
     const uint8_t * ptr;
     size_t buf_size = 0;
     size_t size_read = 0;
+
+    llama_state_async_backend_cache * async_cache = nullptr;
 
     struct read_info {
         ggml_tensor * tensor;
@@ -3202,7 +3323,7 @@ size_t llama_context::state_get_size() {
 }
 
 size_t llama_context::state_get_data(uint8_t * dst, size_t size) {
-    llama_io_write_host io(dst, size);
+    llama_io_write_host io(dst, size, state_async_cache_get());
     try {
         return state_write_data(io);
     } catch (const std::exception & err) {
@@ -3212,7 +3333,7 @@ size_t llama_context::state_get_data(uint8_t * dst, size_t size) {
 }
 
 size_t llama_context::state_set_data(const uint8_t * src, size_t size) {
-    llama_io_read_host io(src, size);
+    llama_io_read_host io(src, size, state_async_cache_get());
     try {
         return state_read_data(io);
     } catch (const std::exception & err) {
@@ -3236,12 +3357,51 @@ size_t llama_context::state_seq_get_size(llama_seq_id seq_id, llama_state_seq_fl
     }
 }
 
+llama_state_async_backend_cache * llama_context::state_async_cache_get() {
+    if (backends.empty()) {
+        return nullptr;
+    }
+    if (!state_async_cache) {
+        state_async_cache = std::make_unique<llama_state_async_backend_cache>(backends);
+    }
+    return state_async_cache.get();
+}
+
+ggml_backend_buffer_type_t llama_context::state_host_buffer_type() const {
+    if (state_host_buft_resolved) {
+        return state_host_buft;
+    }
+    state_host_buft_resolved = true;
+
+    for (const auto & backend : backends) {
+        auto * dev = ggml_backend_get_device(backend.get());
+        if (dev == nullptr) {
+            continue;
+        }
+
+        ggml_backend_dev_props props;
+        ggml_backend_dev_get_props(dev, &props);
+
+        // only a device that supports async host transfers can make use of a
+        // pinned destination; otherwise the plain sync copy is just as fast
+        if (props.caps.async && props.caps.host_buffer) {
+            auto * buft = ggml_backend_dev_host_buffer_type(dev);
+            if (buft != nullptr) {
+                state_host_buft = buft;
+                return buft;
+            }
+        }
+    }
+
+    return nullptr;
+}
+
 size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, size_t size, llama_state_seq_flags flags) {
     std::unique_ptr<llama_io_write_i> io;
     if (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) {
         io = std::make_unique<llama_io_write_device>(dst, size, mem_storage[seq_id]);
     } else {
-        io = std::make_unique<llama_io_write_host>(dst, size);
+        io = std::make_unique<llama_io_write_host>(dst, size, state_async_cache_get());
     }
 
     try {
@@ -3274,7 +3434,7 @@ size_t llama_context::state_seq_set_data(llama_seq_id seq_id, const uint8_t * sr
 
         io = std::make_unique<llama_io_read_device>(src, size, mem_storage[seq_id_read]);
     } else {
-        io = std::make_unique<llama_io_read_host>(src, size);
+        io = std::make_unique<llama_io_read_host>(src, size, state_async_cache_get());
     }
 
     try {
@@ -4338,6 +4498,10 @@ size_t llama_state_seq_set_data(llama_context * ctx, const uint8_t * src, size_t
 
 size_t llama_state_seq_get_size_ext(llama_context * ctx, llama_seq_id seq_id, llama_state_seq_flags flags) {
     return ctx->state_seq_get_size(seq_id, flags);
+}
+
+ggml_backend_buffer_type_t llama_state_host_buffer_type(llama_context * ctx) {
+    return ctx->state_host_buffer_type();
 }
 
 size_t llama_state_seq_get_data_ext(llama_context * ctx, uint8_t * dst, size_t size, llama_seq_id seq_id, llama_state_seq_flags flags) {

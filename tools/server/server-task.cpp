@@ -1,5 +1,16 @@
 #include "server-task.h"
 
+#include "ggml-cpp.h"
+
+#include <algorithm>
+#include <chrono>
+#include <condition_variable>
+#include <cstring>
+#include <deque>
+#include <functional>
+#include <mutex>
+#include <thread>
+
 #include "build-info.h"
 #include "server-chat.h"
 #include "chat.h"
@@ -1434,11 +1445,6 @@ bool server_prompt_cache_account_state(
 
 } // namespace
 
-server_prompt_cache::server_prompt_cache(size_t limit_size_bytes, size_t limit_tokens) :
-        limit_size(limit_size_bytes),
-        limit_tokens(limit_tokens) {
-}
-
 void server_prompt_cache::publish_size(size_t bytes) {
     reported_size.store(bytes, std::memory_order_release);
 }
@@ -1491,6 +1497,236 @@ server_prompt_cache_stats server_prompt_cache::get_stats() const {
         overflow_rejections.load(std::memory_order_relaxed),
         allocation_failures.load(std::memory_order_relaxed),
     };
+}
+
+bool server_prompt_buffer::alloc(size_t size) {
+    pending = {};
+    sz = 0;
+    buf.reset();
+    if (size == 0) {
+        return true;
+    }
+    buf = std::shared_ptr<uint8_t[]>(new (std::nothrow) uint8_t[size]);
+    if (!buf) {
+        return false;
+    }
+    sz = size;
+    return true;
+}
+
+struct server_state_staging {
+    ggml_backend_buffer_ptr buf;
+    std::shared_future<void> busy;
+};
+
+uint8_t * server_state_staging_data(const server_state_staging & stg) {
+    return (uint8_t *) ggml_backend_buffer_get_base(stg.buf.get());
+}
+
+// Two staging buffers so a save can start while the previous one is still being copied out.
+struct server_staging_pool {
+    static constexpr size_t granularity = 16u * 1024 * 1024;
+
+    explicit server_staging_pool(size_t cap) : cap(cap) {}
+
+    const size_t cap;
+
+    // smallest buffer size that failed to allocate; larger sizes are not tried again
+    size_t failed = std::numeric_limits<size_t>::max();
+
+    std::shared_ptr<server_state_staging> slots[server_prompt_cache::n_staging];
+    size_t next = 0;
+
+    std::shared_ptr<server_state_staging> acquire(ggml_backend_buffer_type_t buft, size_t size) {
+        if (buft == nullptr || size == 0 || size > cap) {
+            return nullptr;
+        }
+        auto ready = [](const std::shared_ptr<server_state_staging> & s) {
+            return !s || !s->busy.valid() || s->busy.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+        };
+        auto fits = [&](const std::shared_ptr<server_state_staging> & s) {
+            ggml_backend_buffer_t b = s ? s->buf.get() : nullptr;
+            return b != nullptr && ggml_backend_buffer_get_type(b) == buft && ggml_backend_buffer_get_size(b) >= size;
+        };
+        // prefer a free buffer that is already big enough: growing one pins new memory on the request path
+        const size_t n = server_prompt_cache::n_staging;
+        size_t i = next;
+        bool found = false;
+        for (size_t k = 0; k < n && !found; ++k) {
+            const size_t j = (next + k) % n;
+            found = ready(slots[j]) && fits(slots[j]);
+            i = found ? j : i;
+        }
+        for (size_t k = 0; k < n && !found; ++k) {
+            const size_t j = (next + k) % n;
+            found = ready(slots[j]);
+            i = found ? j : i;
+        }
+        next = (i + 1) % n;
+        auto & s = slots[i];
+        if (s && s->busy.valid()) {
+            s->busy.wait();
+        }
+        if (!fits(s)) {
+            // a growth costs about 2x one direct save, once per size; the cap bounds it
+            const size_t want = std::min(cap, (size + size / 4 + granularity - 1) / granularity * granularity);
+            if (want >= failed) {
+                return nullptr;
+            }
+            ggml_backend_buffer_t b = nullptr;
+            try {
+                b = ggml_backend_buft_alloc_buffer(buft, want);
+            } catch (const std::exception &) {
+                b = nullptr;
+            }
+            // a failed pinned allocation may come back as a plain CPU buffer; staging only pays off when pinned
+            if (b == nullptr || ggml_backend_buffer_get_type(b) != buft) {
+                if (b != nullptr) {
+                    ggml_backend_buffer_free(b);
+                }
+                if (failed == std::numeric_limits<size_t>::max()) {
+                    SRV_WRN("failed to allocate %.1f MiB of pinned staging, larger prompt states are saved directly\n",
+                            want / (1024.0 * 1024.0));
+                }
+                failed = want;
+                return nullptr;
+            }
+            if (!s) {
+                s = std::make_shared<server_state_staging>();
+            }
+            // the old buffer is freed only now, after the new one exists
+            s->buf.reset(b);
+        }
+        s->busy = {};
+        return s;
+    }
+
+    void release() {
+        for (auto & s : slots) {
+            if (s && s->busy.valid()) {
+                s->busy.wait();
+            }
+            s.reset();
+        }
+    }
+
+    size_t size() const {
+        size_t res = 0;
+        for (const auto & s : slots) {
+            if (s && s->buf) {
+                res += ggml_backend_buffer_get_size(s->buf.get());
+            }
+        }
+        return res;
+    }
+};
+
+// CPU thread for staging -> entry copies. It runs all queued copies before it stops.
+struct server_copy_worker {
+    std::mutex mtx;
+    std::condition_variable cv;
+    std::deque<std::function<void()>> tasks;
+    bool stop = false;
+    std::thread thread; // last: starts after the members above exist
+
+    server_copy_worker() : thread([this] { run(); }) {}
+
+    ~server_copy_worker() {
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            stop = true;
+        }
+        cv.notify_one();
+        thread.join();
+    }
+
+    void run() {
+        for (;;) {
+            std::function<void()> task;
+            {
+                std::unique_lock<std::mutex> lock(mtx);
+                cv.wait(lock, [&] { return stop || !tasks.empty(); });
+                if (tasks.empty()) {
+                    return;
+                }
+                task = std::move(tasks.front());
+                tasks.pop_front();
+            }
+            task();
+        }
+    }
+
+    void submit(std::function<void()> task) {
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            tasks.push_back(std::move(task));
+        }
+        cv.notify_one();
+    }
+};
+
+server_prompt_cache::server_prompt_cache(size_t limit_size_bytes, size_t limit_tokens) :
+        limit_size(limit_size_bytes),
+        limit_tokens(limit_tokens),
+        staging(std::make_unique<server_staging_pool>(staging_cap(limit_size_bytes))) {
+}
+
+server_prompt_cache::~server_prompt_cache() {
+    drain();
+}
+
+size_t server_prompt_cache::staging_cap(size_t limit_bytes) {
+    if (limit_bytes == 0) {
+        return 0;
+    }
+    constexpr size_t MiB = 1024u * 1024;
+    return std::clamp<size_t>(limit_bytes / 4, 512 * MiB, 2048 * MiB);
+}
+
+std::shared_ptr<server_state_staging> server_prompt_cache::staging_acquire(ggml_backend_buffer_type_t buft, size_t size) {
+    return staging->acquire(buft, size);
+}
+
+void server_prompt_cache::drain() {
+    worker.reset();
+    staging->release();
+}
+
+size_t server_prompt_cache::staging_size() const {
+    return staging->size();
+}
+
+bool server_prompt_cache::fill_async(server_prompt_data & data, std::shared_ptr<server_state_staging> stg) {
+    const size_t n_main = data.main.size();
+    const size_t n_drft = data.drft.size();
+    if (!stg || n_main + n_drft > ggml_backend_buffer_get_size(stg->buf.get())) {
+        return false;
+    }
+    auto done = std::make_shared<std::promise<void>>();
+    std::shared_future<void> fut = done->get_future().share();
+    auto copy = [main = data.main.buf, drft = data.drft.buf, n_main, n_drft, stg, done] {
+        const uint8_t * src = server_state_staging_data(*stg);
+        if (n_main > 0) {
+            memcpy(main.get(), src, n_main);
+        }
+        if (n_drft > 0) {
+            memcpy(drft.get(), src + n_main, n_drft);
+        }
+        done->set_value();
+    };
+    try {
+        if (!worker) {
+            worker = std::make_unique<server_copy_worker>();
+        }
+        worker->submit(copy);
+    } catch (const std::exception & e) {
+        SRV_WRN("background copy failed to start (%s), copying the prompt state here\n", e.what());
+        copy();
+    }
+    data.main.pending = fut;
+    data.drft.pending = fut;
+    stg->busy = fut;
+    return true;
 }
 
 server_prompt_cache_state * server_prompt_cache::alloc(
@@ -1568,16 +1804,17 @@ server_prompt_cache_state * server_prompt_cache::alloc(
         }
 
         server_prompt_cache_state state;
-        state.data.main.resize(state_size_tgt);
-        state.data.drft.resize(state_size_dft);
+        if (!state.data.main.alloc(state_size_tgt) || !state.data.drft.alloc(state_size_dft)) {
+            throw std::length_error("prompt cache state allocation failed");
+        }
         state.prompt.tokens = prompt.tokens.clone();
         state.prompt.checkpoints = prompt.checkpoints;
 
         size_t retained_size = 0;
         if (!server_prompt_cache_account_state(
                     state.prompt,
-                    state.data.main.capacity(),
-                    state.data.drft.capacity(),
+                    state.data.main.size(),
+                    state.data.drft.size(),
                     retained_size)) {
             throw std::length_error("retained prompt cache accounting overflowed");
         }
@@ -1607,6 +1844,15 @@ server_prompt_cache_state * server_prompt_cache::alloc(
     publish_size(current_size);
 
     return &states.back();
+}
+
+void server_prompt_cache::discard(const server_prompt_cache_state * state) {
+    for (auto it = states.begin(); it != states.end(); ++it) {
+        if (&*it == state) {
+            erase_state(it, false);
+            return;
+        }
+    }
 }
 
 bool server_prompt_cache::load(
@@ -1650,11 +1896,11 @@ bool server_prompt_cache::load(
     if (it_best != states.end()) {
         SRV_TRC(" - found better prompt with f_keep = %.3f, f_sim = %.3f\n", f_keep_best, f_sim_best);
 
-        auto set_data = [&](llama_context * ctx, const std::vector<uint8_t> & data) {
+        auto set_data = [&](llama_context * ctx, const uint8_t * data, size_t size) {
             if (io && io->set_data) {
-                return io->set_data(io->user_data, ctx, data.data(), data.size(), id_slot, 0);
+                return io->set_data(io->user_data, ctx, data, size, id_slot, 0);
             }
-            return llama_state_seq_set_data_ext(ctx, data.data(), data.size(), id_slot, 0);
+            return llama_state_seq_set_data_ext(ctx, data, size, id_slot, 0);
         };
 
         auto clear_seq = [&](llama_context * ctx) {
@@ -1677,7 +1923,7 @@ bool server_prompt_cache::load(
         };
 
         const auto & data_tgt = it_best->data.main;
-        if (data_tgt.empty() || set_data(ctx_tgt, data_tgt) != data_tgt.size()) {
+        if (data_tgt.empty() || set_data(ctx_tgt, data_tgt.data(), data_tgt.size()) != data_tgt.size()) {
             SRV_ERR("failed to restore target state with size %zu\n", data_tgt.size());
             discard_failed_state();
             return false;
@@ -1686,7 +1932,7 @@ bool server_prompt_cache::load(
         const auto & data_dft = it_best->data.drft;
         if (!data_dft.empty()) {
             GGML_ASSERT(ctx_dft);
-            if (set_data(ctx_dft, data_dft) != data_dft.size()) {
+            if (set_data(ctx_dft, data_dft.data(), data_dft.size()) != data_dft.size()) {
                 SRV_WRN("failed to restore draft state with size %zu\n", data_dft.size());
                 discard_failed_state();
                 return false;
