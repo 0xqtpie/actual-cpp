@@ -1460,6 +1460,10 @@ server_prompt_cache::state_iterator server_prompt_cache::erase_state(
         current_size -= state_size;
     }
 
+    // a queued copy-out still uses the buffers: let it end so their memory leaves with the accounting
+    if (it->data.main.pending.valid()) {
+        it->data.main.pending.wait();
+    }
     auto next = states.erase(it);
     reported_entries.store(states.size(), std::memory_order_release);
     publish_size(current_size);
@@ -1536,6 +1540,39 @@ struct server_staging_pool {
 
     std::shared_ptr<server_state_staging> slots[server_prompt_cache::n_staging];
     size_t next = 0;
+
+    // bytes acquire() would newly pin for this size: 0 when a free buffer already fits
+    size_t growth(ggml_backend_buffer_type_t buft, size_t size) const {
+        if (buft == nullptr || size == 0 || size > cap) {
+            return 0;
+        }
+        for (const auto & s : slots) {
+            ggml_backend_buffer_t b = s ? s->buf.get() : nullptr;
+            const bool ready = !s || !s->busy.valid() || s->busy.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+            if (ready && b != nullptr && ggml_backend_buffer_get_type(b) == buft && ggml_backend_buffer_get_size(b) >= size) {
+                return 0;
+            }
+        }
+        const size_t want = std::min(cap, (size + size / 4 + granularity - 1) / granularity * granularity);
+        return want >= failed ? 0 : want;
+    }
+
+    // frees the buffers no copy is using
+    void release_ready() {
+        for (auto & s : slots) {
+            if (s && (!s->busy.valid() || s->busy.wait_for(std::chrono::seconds(0)) == std::future_status::ready)) {
+                s.reset();
+            }
+        }
+    }
+
+    size_t held() const {
+        size_t n = 0;
+        for (const auto & s : slots) {
+            n += s && s->buf ? ggml_backend_buffer_get_size(s->buf.get()) : 0;
+        }
+        return n;
+    }
 
     std::shared_ptr<server_state_staging> acquire(ggml_backend_buffer_type_t buft, size_t size) {
         if (buft == nullptr || size == 0 || size > cap) {
@@ -1679,12 +1716,81 @@ size_t server_prompt_cache::staging_cap(size_t limit_bytes) {
     if (limit_bytes == 0) {
         return 0;
     }
+    // staging is held inside the byte limit, see entry_limit()
     constexpr size_t MiB = 1024u * 1024;
-    return std::clamp<size_t>(limit_bytes / 4, 512 * MiB, 2048 * MiB);
+    const size_t cap = std::min<size_t>(limit_bytes / 8, 2048 * MiB);
+    return cap < 128 * MiB ? 0 : cap;
 }
 
-std::shared_ptr<server_state_staging> server_prompt_cache::staging_acquire(ggml_backend_buffer_type_t buft, size_t size) {
+size_t server_prompt_cache::entry_limit() const {
+    const size_t limit = limit_size.load(std::memory_order_acquire);
+    return limit - std::min(staging->held(), limit / 2);
+}
+
+std::shared_ptr<server_state_staging> server_prompt_cache::staging_acquire(
+        ggml_backend_buffer_type_t buft, size_t size, size_t entry_size, const server_prompt * prompt) {
+    // the entry, the staging held and a growth (the new buffer exists before the old one is freed) must fit the limit
+    const size_t limit = limit_size.load(std::memory_order_acquire);
+    if (limit == 0) {
+        return staging->acquire(buft, size);
+    }
+    if (entry_size > limit) {
+        return nullptr;
+    }
+    if (staging->held() + staging->growth(buft, size) + entry_size > limit) {
+        // the staging cannot fit even in an empty cache: save directly, alloc() evicts only what that needs
+        staging->release_ready();
+        return nullptr;
+    }
+    if (prompt != nullptr) {
+        erase_contained(*prompt);
+    }
+    auto need = [&]() { return current_size + staging->held() + staging->growth(buft, size) + entry_size; };
+    while (!states.empty() && need() > limit) {
+        erase_state(states.begin(), true);
+    }
+    if (need() > limit) {
+        // the entry fits only without the staging: give idle buffers back and save directly
+        staging->release_ready();
+        return nullptr;
+    }
     return staging->acquire(buft, size);
+}
+
+void server_prompt_cache::erase_contained(const server_prompt & prompt) {
+    // cached prompts fully contained in the new prompt are obsolete
+    for (auto it = states.begin(); it != states.end();) {
+        const int len = it->prompt.tokens.get_common_prefix(prompt.tokens);
+
+        if (len == (int) it->prompt.tokens.size()) {
+            SRV_TRC(" - removing obsolete cached prompt with length %d\n", len);
+
+            it = erase_state(it, true);
+        } else {
+            ++it;
+        }
+    }
+}
+
+size_t server_prompt_cache::entry_size(const server_prompt & prompt, size_t state_size_tgt, size_t state_size_dft) const {
+    size_t res = 0;
+    if (!server_prompt_cache_account_state(prompt, state_size_tgt, state_size_dft, res)) {
+        return std::numeric_limits<size_t>::max();
+    }
+    return res;
+}
+
+bool server_prompt_cache::would_store(const server_prompt & prompt) const {
+    if (prompt.tokens.has_media()) {
+        return false;
+    }
+    for (const auto & s : states) {
+        const int len = s.prompt.tokens.get_common_prefix(prompt.tokens);
+        if (len == (int) prompt.tokens.size()) {
+            return false;
+        }
+    }
+    return true;
 }
 
 void server_prompt_cache::drain() {
@@ -1759,7 +1865,7 @@ server_prompt_cache_state * server_prompt_cache::alloc(
     }
 
     // skip over-limit entries to avoid disturbing the cache
-    const size_t limit = limit_size.load(std::memory_order_acquire);
+    const size_t limit = limit_size.load(std::memory_order_acquire) > 0 ? entry_limit() : 0;
     if (limit > 0 && state_size_new > limit) {
         oversized_rejections.fetch_add(1, std::memory_order_relaxed);
         SRV_WRN(" - prompt state size %.3f MiB exceeds cache size limit %.3f MiB, skipping\n",
@@ -1767,18 +1873,7 @@ server_prompt_cache_state * server_prompt_cache::alloc(
         return nullptr;
     }
 
-    // remove any cached prompts that are fully contained in the current prompt
-    for (auto it = states.begin(); it != states.end();) {
-        const int len = it->prompt.tokens.get_common_prefix(prompt.tokens);
-
-        if (len == (int) it->prompt.tokens.size()) {
-            SRV_TRC(" - removing obsolete cached prompt with length %d\n", len);
-
-            it = erase_state(it, true);
-        } else {
-            ++it;
-        }
-    }
+    erase_contained(prompt);
 
     if (limit > 0) {
         // make room before allocating the new vectors to avoid breaching the limit
@@ -1831,6 +1926,8 @@ server_prompt_cache_state * server_prompt_cache::alloc(
 
         const size_t reduced_limit = std::max<size_t>(1, current_size / 2);
         limit_size.store(reduced_limit, std::memory_order_release);
+        // under memory pressure: wait for running copies and free all staging (the caller's buffer has no copy yet)
+        staging->release();
 
         SRV_WRN(" - cache size limit reduced to %.3f MiB\n", reduced_limit / (1024.0 * 1024.0));
 
@@ -1948,7 +2045,7 @@ bool server_prompt_cache::load(
 }
 
 void server_prompt_cache::update() {
-    const size_t limit = limit_size.load(std::memory_order_acquire);
+    const size_t limit = limit_size.load(std::memory_order_acquire) > 0 ? entry_limit() : 0;
     if (limit > 0) {
         while (!states.empty() && current_size > limit) {
             SRV_WRN(" - cache size limit reached, removing oldest entry (size = %.3f MiB)\n", states.front().size() / (1024.0 * 1024.0));

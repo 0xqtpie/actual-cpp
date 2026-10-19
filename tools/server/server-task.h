@@ -720,6 +720,12 @@ struct server_prompt_cache {
     static constexpr size_t n_staging = 2;
     static size_t staging_cap(size_t limit_bytes);
 
+    // byte limit for the entries: the staging buffers are held inside limit_size
+    size_t entry_limit() const;
+
+    // false when alloc() would store nothing (media prompt, prompt already cached), so no staging is needed
+    bool would_store(const server_prompt & prompt) const;
+
     std::list<server_prompt_cache_state> states;
 
     // in bytes, 0 = no limit
@@ -754,7 +760,15 @@ struct server_prompt_cache {
     void update();
 
     // null when the caller must save into the entry directly: no byte limit, size over the cap, or no pinned memory
-    std::shared_ptr<server_state_staging> staging_acquire(ggml_backend_buffer_type_t buft, size_t size);
+    // staging for a state of `size` bytes whose cache entry will take entry_size bytes; nullptr = save directly
+    std::shared_ptr<server_state_staging> staging_acquire(
+            ggml_backend_buffer_type_t buft, size_t size, size_t entry_size = 0, const server_prompt * prompt = nullptr);
+
+    // removes cached prompts fully contained in prompt
+    void erase_contained(const server_prompt & prompt);
+
+    // bytes alloc() accounts for this entry (state plus checkpoints), SIZE_MAX on overflow
+    size_t entry_size(const server_prompt & prompt, size_t state_size_tgt, size_t state_size_dft) const;
 
     // copies main then drft (contiguous in the staging buffer) into the entry storage from alloc() in the background
     bool fill_async(server_prompt_data & data, std::shared_ptr<server_state_staging> stg);

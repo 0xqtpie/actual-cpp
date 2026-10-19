@@ -216,7 +216,6 @@ bool server_fit_reserve_memory(
 bool server_fit_reserve_prompt_cache(
         const std::vector<ggml_backend_dev_t> & target_devices,
         size_t                                  limit_bytes,
-        size_t                                  staging_bytes,
         ggml_backend_dev_t                      shared_host_device,
         bool                                    host_mapping_ambiguous,
         size_t &                                host_reservation,
@@ -224,24 +223,12 @@ bool server_fit_reserve_prompt_cache(
         std::string &                           error) {
     return server_fit_reserve_memory(
         target_devices,
-        {{ nullptr, limit_bytes, true }, { nullptr, staging_bytes, true }},
+        {{ nullptr, limit_bytes, true }},
         shared_host_device,
         host_mapping_ambiguous,
         host_reservation,
         target_margins,
         error);
-}
-
-// pinned staging held by the prompt cache when a device has a pinned host buffer type (see prompt_save)
-static size_t server_fit_prompt_cache_staging(const std::vector<ggml_backend_dev_t> & devices, size_t limit_bytes) {
-    for (ggml_backend_dev_t dev : devices) {
-        ggml_backend_dev_props props;
-        ggml_backend_dev_get_props(dev, &props);
-        if (props.caps.async && props.caps.host_buffer && ggml_backend_dev_host_buffer_type(dev) != nullptr) {
-            return server_prompt_cache::n_staging * server_prompt_cache::staging_cap(limit_bytes);
-        }
-    }
-    return 0;
 }
 
 bool server_fit_update_reservations(
@@ -564,6 +551,11 @@ struct server_slot {
         // in the background; otherwise, or when the state is over the staging cap, it is written into the entry directly
         auto * host_buft = llama_state_host_buffer_type(ctx_tgt);
 
+        // staging first: alloc() makes room for the entry inside the byte limit minus the staging held
+        const size_t entry_size = prompt_cache.entry_size(prompt, cur_size_tgt, cur_size_dft);
+        auto stg = prompt_cache.would_store(prompt) && entry_size != std::numeric_limits<size_t>::max()
+            ? prompt_cache.staging_acquire(host_buft, cur_size, entry_size, &prompt) : nullptr;
+
         auto * cur = prompt_cache.alloc(prompt, cur_size_tgt, cur_size_dft);
         if (cur == nullptr) {
             return false;
@@ -577,7 +569,6 @@ struct server_slot {
         };
 
         bool ok = false;
-        auto stg = prompt_cache.staging_acquire(host_buft, cur_size);
         if (stg) {
             uint8_t * base = server_state_staging_data(*stg);
             ok = save_into(base, base + cur_size_tgt) && prompt_cache.fill_async(cur->data, stg);
@@ -1671,14 +1662,9 @@ private:
                             ggml_backend_dev_name(measurement.shared_host_device));
                 }
 
-                const size_t staging_bytes = server_fit_prompt_cache_staging(measurement.target_devices, cache_limit_bytes);
-                if (staging_bytes > 0) {
-                    SRV_DBG("[prompt-cache] reserving %.2f MiB of pinned staging\n", staging_bytes / (1024.0 * 1024.0));
-                }
                 if (!server_fit_reserve_prompt_cache(
                         measurement.target_devices,
                         cache_limit_bytes,
-                        staging_bytes,
                         measurement.shared_host_device,
                         measurement.host_mapping_ambiguous,
                         measurement.host_addition,
