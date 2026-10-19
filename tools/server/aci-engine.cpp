@@ -64,6 +64,11 @@ bool aci_server_register_rpc_ring(const common_params & params, std::string & er
 // /props "aci" object and /metrics extension
 // ---------------------------------------------------------------------------
 
+aci_gpu_layers aci_server_gpu_layers(int32_t n_layer, int32_t n_gpu_layers) {
+    const int32_t total = n_layer + 1;
+    return { n_gpu_layers < 0 ? total : std::min(n_gpu_layers, total), total };
+}
+
 json aci_server_props_json(
         const common_params & params,
         const struct server_context_meta & meta,
@@ -87,8 +92,13 @@ json aci_server_props_json(
         };
     }
 
+    const aci_gpu_layers gpu_layers = aci_server_gpu_layers(meta.model_n_layer, meta.model_n_gpu_layers);
+
     return json {
         { "context_length",         context_length },
+        { "n_ctx_train",            meta.model_n_ctx_train },
+        { "gpu_layers",             gpu_layers.offloaded },
+        { "gpu_layers_total",       gpu_layers.total },
         { "total_slots",            params.n_parallel },
         { "supports_reasoning",     supports_reasoning },
         { "reasoning_capabilities", capabilities },

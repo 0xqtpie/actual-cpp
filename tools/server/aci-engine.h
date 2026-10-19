@@ -27,6 +27,15 @@ bool aci_server_configure_speculative(
 // (hub peers are registered at --rpc parse time).
 bool aci_server_register_rpc_ring(const common_params & params, std::string & error);
 
+// Layers on accelerators after the fit, and how many a full offload places.
+// llama.cpp counts the output layer, so a full offload is n_layer + 1; a
+// negative n_gpu_layers means every layer.
+struct aci_gpu_layers {
+    int32_t offloaded;
+    int32_t total;
+};
+aci_gpu_layers aci_server_gpu_layers(int32_t n_layer, int32_t n_gpu_layers);
+
 // The "aci" object of GET /props. context_length is llama_n_ctx of the target
 // context.
 json aci_server_props_json(

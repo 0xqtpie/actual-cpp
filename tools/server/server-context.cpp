@@ -4724,6 +4724,8 @@ server_context_meta server_context::get_meta() const {
         /* model_vocab_type       */ llama_vocab_type(impl->vocab),
         /* model_vocab_n_tokens   */ llama_vocab_n_tokens(impl->vocab),
         /* model_n_ctx_train      */ llama_model_n_ctx_train(impl->model_tgt),
+        /* model_n_layer          */ llama_model_n_layer(impl->model_tgt),
+        /* model_n_gpu_layers     */ impl->params_base.n_gpu_layers,
         /* model_n_embd_inp       */ llama_model_n_embd(impl->model_tgt),
         /* model_n_params         */ llama_model_n_params(impl->model_tgt),
         /* model_size             */ llama_model_size(impl->model_tgt),

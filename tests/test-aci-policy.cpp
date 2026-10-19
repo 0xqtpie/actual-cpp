@@ -399,6 +399,15 @@ static void test_aci_configure_mtp_auto(testing & t) {
     t.assert_equal("--mtp-draft uses n_min 0", 0, params.speculative.draft.n_min);
 }
 
+static void test_aci_gpu_layers(testing & t) {
+    const aci_gpu_layers all = aci_server_gpu_layers(42, -1);
+    t.assert_equal("auto offload places every layer", 43, all.offloaded);
+    t.assert_equal("total counts the output layer", 43, all.total);
+    t.assert_equal("a fitted count is reported as is", 30, aci_server_gpu_layers(42, 30).offloaded);
+    t.assert_equal("an oversized count is clamped", 43, aci_server_gpu_layers(42, 999).offloaded);
+    t.assert_equal("cpu-only reports none", 0, aci_server_gpu_layers(42, 0).offloaded);
+}
+
 int main() {
     testing t;
 
@@ -410,6 +419,7 @@ int main() {
     t.test("ACI metrics KV occupancy rule", test_aci_metrics_kv_occupancy_rule);
     t.test("ACI metrics prompt cache lines", test_aci_metrics_prompt_cache_lines);
     t.test("ACI MTP auto rule", test_aci_configure_mtp_auto);
+    t.test("ACI GPU layer report", test_aci_gpu_layers);
 
     if (t.failures > 0) {
         return 1;

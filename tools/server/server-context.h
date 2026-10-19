@@ -163,6 +163,9 @@ struct server_context_meta {
     enum llama_vocab_type model_vocab_type;
     int32_t model_vocab_n_tokens;
     int32_t model_n_ctx_train;
+    int32_t model_n_layer;
+    // layers the fit placed on accelerators, -1 when every layer is
+    int32_t model_n_gpu_layers;
     int32_t model_n_embd_inp;
     uint64_t model_n_params;
     uint64_t model_size;
