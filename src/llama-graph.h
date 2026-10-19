@@ -136,6 +136,15 @@ public:
     const int64_t n_embd = 0;
 };
 
+// MTP hidden state rows that stay on the device of another context (see llama_set_embeddings_nextn_src)
+struct llm_graph_nextn_src {
+    ggml_tensor * rows = nullptr; // F32 [n_embd, n_rows]
+
+    std::vector<int32_t> ids; // row in rows per batch token
+
+    uint32_t gen = 0; // buffer generation of rows
+};
+
 // similar to llm_graph_input_embd but with an additional hidden state input
 class llm_graph_input_embd_h : public llm_graph_input_i {
 public:
@@ -149,6 +158,13 @@ public:
     ggml_tensor * tokens = nullptr; // I32 [n_batch]
     ggml_tensor * embd   = nullptr; // F32 [n_embd, n_batch]
     ggml_tensor * h      = nullptr; // F32 [n_embd, n_batch]
+
+    // h gathered from src->rows
+    ggml_tensor * h_ids = nullptr; // I32 [n_batch]
+
+    const llm_graph_nextn_src * src = nullptr;
+    const ggml_tensor * src_rows = nullptr;
+    uint32_t src_gen = 0;
 
     const int64_t n_embd = 0;
 };
@@ -775,6 +791,8 @@ struct llm_graph_params {
 
     llm_graph_result * res;
 
+    const llm_graph_nextn_src * nextn_src = nullptr;
+
     // return true if the "other" params would result in a graph with the same topology as with the current params
     //   having the same topology allows us to reuse the graph in some cases
     bool allow_reuse(const llm_graph_params & other) const {
@@ -833,6 +851,10 @@ struct llm_graph_params {
 
         // TODO: https://github.com/ggml-org/llama.cpp/pull/24340#discussion_r3448035248
         if (cparams.nextn_layer_offset != other.cparams.nextn_layer_offset) {
+            return false;
+        }
+
+        if ((nextn_src == nullptr) != (other.nextn_src == nullptr)) {
             return false;
         }
 
@@ -901,6 +923,9 @@ public:
     ggml_tensor * t_embd        = nullptr;
     ggml_tensor * t_embd_pooled = nullptr;
     ggml_tensor * t_h_nextn     = nullptr; // [n_embd, n_outputs] hidden state before final output norm
+
+    // the graph reads its MTP h input through llm_graph_context::build_inp_h()
+    bool h_src_ok = false;
 
     std::vector<ggml_tensor *> t_layer_inp;
 
@@ -991,6 +1016,8 @@ struct llm_graph_context {
     const llama_adapter_loras    * loras;
     const llama_memory_context_i * mctx;
     const llama_cross            * cross;
+
+    const llm_graph_nextn_src    * nextn_src;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
 
@@ -1114,6 +1141,10 @@ struct llm_graph_context {
     //
 
     ggml_tensor * build_inp_embd(ggml_tensor * tok_embd) const;
+
+    // MTP hidden state input: host rows from the batch, or rows read on the device from nextn_src
+    ggml_tensor * build_inp_h(llm_graph_input_embd_h * inp, int64_t n_embd) const;
+
     ggml_tensor * build_inp_pos() const;
     ggml_tensor * build_inp_attn_scale() const;
     ggml_tensor * build_inp_out_ids() const;

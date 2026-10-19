@@ -110,6 +110,17 @@ void llm_graph_input_embd_h::set_input(const llama_ubatch * ubatch) {
 
         ggml_backend_tensor_set(h, ubatch->embd, 0, n_tokens*n_embd*ggml_element_size(h));
     }
+
+    if (h_ids) {
+        GGML_ASSERT(src && ubatch->data && ubatch->data->idx.size() == (size_t) n_tokens);
+
+        std::vector<int32_t> ids(n_tokens);
+        for (int64_t i = 0; i < n_tokens; ++i) {
+            ids[i] = src->ids[ubatch->data->idx[i]];
+        }
+
+        ggml_backend_tensor_set(h_ids, ids.data(), 0, n_tokens*ggml_element_size(h_ids));
+    }
 }
 
 bool llm_graph_input_embd_h::can_reuse(const llm_graph_params & params) {
@@ -118,6 +129,12 @@ bool llm_graph_input_embd_h::can_reuse(const llm_graph_params & params) {
     res &= (!params.ubatch.token) || (tokens && tokens->ne[0] == params.ubatch.n_tokens);
     res &= (!params.ubatch.embd)  || (embd   && embd->ne[1]   == params.ubatch.n_tokens);
     res &= (!params.ubatch.embd)  || (h      && h->ne[1]      == params.ubatch.n_tokens);
+
+    res &= (h_ids != nullptr) == (params.nextn_src != nullptr);
+    if (res && h_ids) {
+        res &= src == params.nextn_src && src_rows == params.nextn_src->rows && src_gen == params.nextn_src->gen;
+        res &= h_ids->ne[0] == params.ubatch.n_tokens;
+    }
 
     return res;
 }
@@ -1303,6 +1320,8 @@ void llm_graph_result::reset() {
     t_embd_pooled = nullptr;
     t_h_nextn     = nullptr;
 
+    h_src_ok = false;
+
     t_layer_inp.resize(LLAMA_MAX_LAYERS + 1);
     std::fill(t_layer_inp.begin(), t_layer_inp.end(), nullptr);
 
@@ -1465,6 +1484,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     loras            (params.loras),
     mctx             (params.mctx),
     cross            (params.cross),
+    nextn_src        (params.nextn_src),
     samplers         (params.samplers),
     cb_func          (params.cb),
     res              (params.res),
@@ -2267,6 +2287,33 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 }
 
 // input embeddings with optional lora
+ggml_tensor * llm_graph_context::build_inp_h(llm_graph_input_embd_h * inp, int64_t n_embd) const {
+    res->h_src_ok = true;
+
+    if (!nextn_src) {
+        inp->h = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, n_tokens);
+        ggml_set_input(inp->h);
+        ggml_set_name(inp->h, "mtp_h_input");
+
+        return inp->h;
+    }
+
+    GGML_ASSERT(nextn_src->rows && nextn_src->rows->ne[0] == n_embd);
+
+    inp->src      = nextn_src;
+    inp->src_rows = nextn_src->rows;
+    inp->src_gen  = nextn_src->gen;
+
+    inp->h_ids = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
+    ggml_set_input(inp->h_ids);
+
+    ggml_tensor * h = ggml_get_rows(ctx0, nextn_src->rows, inp->h_ids);
+    ggml_set_name(h, "mtp_h_input");
+    inp->h = h;
+
+    return h;
+}
+
 ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd) const {
     const int64_t n_embd_inp = hparams.n_embd_inp();
     const int64_t n_embd     = hparams.n_embd;

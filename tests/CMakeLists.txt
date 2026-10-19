@@ -352,6 +352,8 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
         ARGS --backend-sampling-test -s 1068021971)
     llama_test(test-llama-archs NAME test-ssm-beta-alpha-cat-model
         ARGS --ssm-ab-test -s 1068021971)
+    llama_test(test-llama-archs NAME test-nextn-src
+        ARGS --nextn-src-test -s 1068021971)
 
     if (GGML_METAL)
         llama_test(test-llama-archs NAME test-qwen4exp-mtp-metal

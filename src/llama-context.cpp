@@ -692,6 +692,8 @@ void llama_context::sched_reserve() {
         LLAMA_LOG_INFO("%s: graph splits = %d (with bs=%d), %d (with bs=1)\n", __func__, n_splits_pp, n_tokens, n_splits_tg);
     }
 
+    nextn_src_used = nextn_src_ctx != nullptr;
+
     const int64_t t_end_us = ggml_time_us();
 
     LLAMA_LOG_INFO("%s: reserve took %.2f ms, sched copies = %d\n",
@@ -942,6 +944,8 @@ float * llama_context::get_embeddings_seq(llama_seq_id seq_id) {
 float * llama_context::get_embeddings_nextn() {
     output_reorder();
 
+    embd_nextn_dev_fetch(0, embd_nextn_dev_rows);
+
     return embd_nextn.data;
 }
 
@@ -959,6 +963,9 @@ float * llama_context::get_embeddings_nextn_ith(int32_t i) {
             // unmasked: nextn rows are stored densely, indexed by raw token position.
             if (i < 0 || (size_t)(i + 1) * n_embd > embd_nextn.size) {
                 throw std::runtime_error(format("out of range [0, %zu)", embd_nextn.size / n_embd));
+            }
+            if (i < embd_nextn_dev_rows) {
+                embd_nextn_dev_fetch(i, 1);
             }
             return embd_nextn.data + (size_t) i * n_embd;
         }
@@ -1185,6 +1192,162 @@ void llama_context::set_nextn_layer_offset(int32_t offset) {
     cparams.nextn_layer_offset = offset;
 }
 
+bool llama_context::set_embeddings_nextn_src(llama_context * src, const int32_t * ids, int32_t n_ids, const float * host, int32_t n_host) {
+    nextn_src_ctx  = nullptr;
+    nextn_src.rows = nullptr;
+    nextn_src.ids.clear();
+
+    if (src == nullptr) {
+        return true;
+    }
+
+    if (!nextn_src_ok || nextn_src_failed) {
+        LLAMA_LOG_DEBUG("%s: this context does not read h on the device\n", __func__);
+        return false;
+    }
+
+    // the source keeps its rows on the device from its next decode on
+    src->embd_nextn_dev_wanted = true;
+
+    if (!src->embd_nextn_dev_ok) {
+        LLAMA_LOG_DEBUG("%s: the last decode of the source has no device rows\n", __func__);
+        return false;
+    }
+
+    const int64_t n_embd    = model.hparams.n_embd_out();
+    const int64_t i_host    = src->cparams.n_batch;
+    const int64_t n_host_max = src->embd_nextn_dev->ne[1] - i_host;
+    if (src->embd_nextn_dev->ne[0] != n_embd || n_host > n_host_max) {
+        LLAMA_LOG_DEBUG("%s: the rows do not fit (n_embd %" PRId64 ", %d host rows)\n", __func__, src->embd_nextn_dev->ne[0], n_host);
+        return false;
+    }
+
+    // the rows are read in place, so this context needs a backend on their device
+    ggml_backend_t backend_dev = nullptr;
+    for (const auto & backend : backends) {
+        if (ggml_backend_get_device(backend.get()) == ggml_backend_get_device(src->embd_nextn_dev_backend)) {
+            backend_dev = backend.get();
+            break;
+        }
+    }
+    if (!backend_dev) {
+        LLAMA_LOG_DEBUG("%s: no backend on the device of the rows\n", __func__);
+        return false;
+    }
+
+    nextn_src.ids.resize(n_ids);
+    for (int32_t i = 0; i < n_ids; ++i) {
+        GGML_ASSERT(ids[i] < src->embd_nextn_dev_rows && -1 - ids[i] < n_host);
+        nextn_src.ids[i] = ids[i] >= 0 ? ids[i] : i_host - 1 - ids[i];
+    }
+
+    // the rows must be complete before this context reads them
+    src->synchronize();
+
+    // the host rows go after the rows of the source, which it does not write. wait for the last graph that read them
+    if (n_host > 0) {
+        ggml_backend_synchronize(backend_dev);
+
+        const size_t row_size = ggml_row_size(GGML_TYPE_F32, n_embd);
+        ggml_backend_tensor_set(src->embd_nextn_dev, host, i_host*row_size, n_host*row_size);
+    }
+
+    nextn_src.rows = src->embd_nextn_dev;
+    nextn_src.gen  = src->embd_nextn_dev_gen;
+    nextn_src_ctx  = src;
+
+    if (!nextn_src_used && !nextn_src_reserve()) {
+        LLAMA_LOG_WARN("%s: failed to reserve the compute graph that reads the device rows, using host copies\n", __func__);
+
+        nextn_src_failed = true;
+        nextn_src_ctx    = nullptr;
+        nextn_src.rows   = nullptr;
+        nextn_src.ids.clear();
+
+        if (!nextn_src_reserve()) {
+            LLAMA_LOG_ERROR("%s: failed to reserve the compute graph\n", __func__);
+        }
+        return false;
+    }
+
+    return true;
+}
+
+bool llama_context::nextn_src_reserve() {
+    // graphs with and without nextn_src have different compute buffer layouts, reserve the worst case of the next one
+    // otherwise each graph larger than the previous one reallocates
+    nextn_src_used = nextn_src_ctx != nullptr;
+
+    synchronize();
+
+    const uint32_t n_tokens = std::min(cparams.n_ctx, cparams.n_ubatch);
+    const auto mctx_full = memory->init_full();
+    return mctx_full && graph_reserve(n_tokens, cparams.n_seq_max, std::min(n_tokens, cparams.n_outputs_max), mctx_full.get());
+}
+
+bool llama_context::embd_nextn_dev_reserve(ggml_backend_t backend) {
+    const int64_t n_embd = model.hparams.n_embd_out();
+    const int64_t n_rows = cparams.n_batch + cparams.n_seq_max;
+
+    if (embd_nextn_dev && embd_nextn_dev_backend == backend) {
+        return true;
+    }
+
+    // a reader of the old rows may still run
+    if (embd_nextn_dev_ev_wait) {
+        ggml_backend_event_synchronize(embd_nextn_dev_ev.get());
+    }
+
+    embd_nextn_dev = nullptr;
+    embd_nextn_dev_backend = nullptr;
+    embd_nextn_dev_buf.reset();
+    embd_nextn_dev_ev.reset();
+    embd_nextn_dev_ev_wait = false;
+
+    ggml_init_params params = {
+        /*.mem_size   =*/ ggml_tensor_overhead(),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    embd_nextn_dev_ctx.reset(ggml_init(params));
+
+    ggml_tensor * t = ggml_new_tensor_2d(embd_nextn_dev_ctx.get(), GGML_TYPE_F32, n_embd, n_rows);
+    ggml_set_name(t, "embd_nextn_dev");
+
+    embd_nextn_dev_buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(embd_nextn_dev_ctx.get(), ggml_backend_get_default_buffer_type(backend)));
+    if (!embd_nextn_dev_buf) {
+        LLAMA_LOG_WARN("%s: failed to allocate %.2f MiB for the nextn rows, using host copies\n", __func__, ggml_nbytes(t) / (1024.0 * 1024.0));
+        embd_nextn_dev_failed = true;
+        return false;
+    }
+
+    LLAMA_LOG_DEBUG("%s: %s nextn rows buffer size = %.2f MiB\n", __func__, ggml_backend_buffer_name(embd_nextn_dev_buf.get()), ggml_nbytes(t) / (1024.0 * 1024.0));
+
+    embd_nextn_dev = t;
+    embd_nextn_dev_backend = backend;
+    embd_nextn_dev_gen++;
+    embd_nextn_dev_ev.reset(ggml_backend_event_new(ggml_backend_get_device(backend)));
+
+    return true;
+}
+
+void llama_context::embd_nextn_dev_fetch(int64_t i0, int64_t n) {
+    bool on_host = true;
+    for (int64_t i = i0; i < i0 + n; ++i) {
+        on_host = on_host && embd_nextn_on_host[i];
+    }
+    if (on_host) {
+        return;
+    }
+
+    const size_t row_size = ggml_row_size(GGML_TYPE_F32, embd_nextn_dev->ne[0]);
+
+    ggml_backend_tensor_get_async(embd_nextn_dev_backend, embd_nextn_dev, (uint8_t *) embd_nextn.data + i0*row_size, i0*row_size, n*row_size);
+    ggml_backend_synchronize(embd_nextn_dev_backend);
+
+    std::fill(embd_nextn_on_host.begin() + i0, embd_nextn_on_host.begin() + i0 + n, 1);
+}
+
 void llama_context::set_causal_attn(bool value) {
     LLAMA_LOG_DEBUG("%s: value = %d\n", __func__, value);
 
@@ -1338,7 +1501,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     // the new graph parameters
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
-    const auto gparams = graph_params(res, ubatch, mctx, gtype);
+    auto gparams = graph_params(res, ubatch, mctx, gtype);
+    gparams.nextn_src = nextn_src_ctx ? &nextn_src : nullptr;
 
     if (!graph_reuse_disable && res->can_reuse(gparams)) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
@@ -1544,6 +1708,10 @@ int llama_context::encode(const llama_batch & batch_inp) {
                 }
         }
     }
+
+    embd_nextn_dev_rows = 0;
+    embd_nextn_dev_ok   = false;
+    embd_nextn_on_host.clear();
 
     // extract nextn embeddings (hidden state before the final output norm)
     if (embd_nextn.data && t_h_nextn && cparams.pooling_type == LLAMA_POOLING_TYPE_NONE) {
@@ -1795,7 +1963,18 @@ int llama_context::decode(const llama_batch & batch_inp) {
 
     output_swaps.clear();
 
+    embd_nextn_dev_rows = 0;
+    embd_nextn_dev_ok   = false;
+    embd_nextn_on_host.clear();
+
+    GGML_ASSERT(!nextn_src_ctx || (!batch_inp.embd && (int32_t) nextn_src.ids.size() == batch_inp.n_tokens));
+
     sched_reserve();
+
+    if (nextn_src_used != (nextn_src_ctx != nullptr) && !nextn_src_reserve()) {
+        LLAMA_LOG_ERROR("%s: failed to reserve the compute graph\n", __func__);
+        return -2;
+    }
 
     bool did_optimize = false;
 
@@ -1878,6 +2057,24 @@ int llama_context::decode(const llama_batch & batch_inp) {
         ggml_status status;
 
         const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
+
+        if (nextn_src_ctx) {
+            // the rows of the source must not be overwritten before this graph has read them
+            llama_context * src = nextn_src_ctx;
+            ggml_backend_dev_t dev = ggml_backend_get_device(src->embd_nextn_dev_backend);
+            for (const auto & backend : backends) {
+                if (ggml_backend_get_device(backend.get()) != dev) {
+                    continue;
+                }
+                if (src->embd_nextn_dev_ev) {
+                    ggml_backend_event_record(src->embd_nextn_dev_ev.get(), backend.get());
+                    src->embd_nextn_dev_ev_wait = true;
+                } else {
+                    ggml_backend_synchronize(backend.get());
+                }
+                break;
+            }
+        }
 
         if (!res) {
             // the last ubatch failed or was aborted -> remove all positions of that ubatch from the memory module
@@ -2015,7 +2212,58 @@ int llama_context::decode(const llama_batch & batch_inp) {
                 float * embd_nextn_out = embd_nextn.data + offset*n_embd;
 
                 GGML_ASSERT((offset + n_rows)*n_embd <= (int64_t) embd_nextn.size);
-                ggml_backend_tensor_get_async(backend_h, t_h_nextn, embd_nextn_out, 0, n_rows*n_embd*sizeof(float));
+
+                bool use_dev = !masked && embd_nextn_dev_wanted && !embd_nextn_dev_failed && embd_nextn_dev_rows == n_tokens_prev;
+                if (use_dev && embd_nextn_dev_backend != backend_h) {
+                    // a new buffer would lose the rows of the earlier ubatches of this decode
+                    use_dev = n_tokens_prev == 0 && embd_nextn_dev_reserve(backend_h);
+                }
+
+                if (use_dev) {
+                    if (embd_nextn_dev_ev_wait) {
+                        ggml_backend_event_wait(backend_h, embd_nextn_dev_ev.get());
+                        embd_nextn_dev_ev_wait = false;
+                    }
+
+                    ggml_init_params params = {
+                        /*.mem_size   =*/ 2*ggml_tensor_overhead(),
+                        /*.mem_buffer =*/ nullptr,
+                        /*.no_alloc   =*/ true,
+                    };
+                    ggml_context_ptr ctx_view(ggml_init(params));
+
+                    ggml_tensor * src = ggml_view_2d(ctx_view.get(), t_h_nextn, n_embd, n_rows, t_h_nextn->nb[1], 0);
+                    ggml_tensor * dst = ggml_view_2d(ctx_view.get(), embd_nextn_dev, n_embd, n_rows, embd_nextn_dev->nb[1], offset*embd_nextn_dev->nb[1]);
+                    ggml_backend_view_init(src);
+                    ggml_backend_view_init(dst);
+
+                    ggml_backend_tensor_copy_async(backend_h, backend_h, src, dst);
+
+                    embd_nextn_dev_rows = offset + n_rows;
+                    embd_nextn_on_host.resize(embd_nextn_dev_rows, 0);
+
+                    // rows with logits are read by the host right after the decode
+                    for (int64_t i = 0; i < n_rows; ++i) {
+                        if (!ubatch.output[i]) {
+                            continue;
+                        }
+                        int64_t n = 1;
+                        while (i + n < n_rows && ubatch.output[i + n]) {
+                            n++;
+                        }
+                        ggml_backend_tensor_get_async(backend_h, t_h_nextn, embd_nextn_out + i*n_embd, i*n_embd*sizeof(float), n*n_embd*sizeof(float));
+                        std::fill(embd_nextn_on_host.begin() + offset + i, embd_nextn_on_host.begin() + offset + i + n, 1);
+                        i += n - 1;
+                    }
+                } else {
+                    // the rest of this decode goes through the host
+                    if (embd_nextn_dev_rows > 0) {
+                        embd_nextn_dev_fetch(0, embd_nextn_dev_rows);
+                        embd_nextn_dev_rows = 0;
+                        embd_nextn_on_host.clear();
+                    }
+                    ggml_backend_tensor_get_async(backend_h, t_h_nextn, embd_nextn_out, 0, n_rows*n_embd*sizeof(float));
+                }
             }
         }
 
@@ -2085,6 +2333,9 @@ int llama_context::decode(const llama_batch & batch_inp) {
             }
         }
     }
+
+    // other contexts read the device rows in batch order, so not after output swaps
+    embd_nextn_dev_ok = embd_nextn_dev_rows > 0 && output_swaps.empty();
 
     // wait for the computation to finish (automatically done when obtaining the model output)
     //synchronize();
@@ -2291,6 +2542,10 @@ void llama_context::output_reorder() {
     const uint64_t n_embd      = model.hparams.n_embd;
     const uint64_t n_embd_out  = model.hparams.n_embd_out();
 
+    if (!output_swaps.empty()) {
+        embd_nextn_dev_fetch(0, embd_nextn_dev_rows);
+    }
+
     for (size_t s = 0; s < output_swaps.size(); ++s) {
         const uint64_t i0 = output_swaps[s].i0;
         const uint64_t i1 = output_swaps[s].i1;
@@ -2420,13 +2675,18 @@ ggml_cgraph * llama_context::graph_reserve(
 
     auto * res = gf_res_reserve.get();
 
-    const auto gparams = graph_params(res, ubatch, mctx, ctx_type_to_graph_type(cparams.ctx_type));
+    auto gparams = graph_params(res, ubatch, mctx, ctx_type_to_graph_type(cparams.ctx_type));
+    gparams.nextn_src = nextn_src_ctx ? &nextn_src : nullptr;
 
     res->reset();
 
     auto * gf = model.build_graph(gparams);
 
     this->n_outputs = save_n_outputs;
+
+    if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
+        nextn_src_ok = res->h_src_ok;
+    }
 
     // initialize scheduler with the specified graph
     if (split_only) {
@@ -2465,6 +2725,7 @@ llm_graph_params llama_context::graph_params(
         /*.n_outputs   =*/ n_outputs,
         /*.cb          =*/ graph_get_cb(),
         /*.res         =*/ res,
+        /*.nextn_src   =*/ nullptr,
     };
 }
 
@@ -3775,6 +4036,10 @@ void llama_set_embeddings_layer_inp(llama_context * ctx, uint32_t lid, bool valu
 
 void llama_set_nextn_layer_offset(llama_context * ctx, int32_t offset) {
     ctx->set_nextn_layer_offset(offset);
+}
+
+bool llama_set_embeddings_nextn_src(llama_context * ctx, llama_context * ctx_src, const int32_t * ids, int32_t n_ids, const float * host, int32_t n_host) {
+    return ctx->set_embeddings_nextn_src(ctx_src, ids, n_ids, host, n_host);
 }
 
 llama_memory_t llama_get_memory(const struct llama_context * ctx) {

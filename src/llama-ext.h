@@ -105,6 +105,20 @@ LLAMA_API void llama_set_embeddings_nextn(struct llama_context * ctx, bool value
 // chain multiple trained NextN heads. Default 0 (first head).
 LLAMA_API void llama_set_nextn_layer_offset(struct llama_context * ctx, int32_t offset);
 
+// Make the next decodes on the MTP context ctx read their hidden state rows from the unmasked nextn rows
+// of the last decode of ctx_src, in place on the device, instead of from batch.embd (which must be NULL).
+// For batch token i, ids[i] >= 0 reads row ids[i] of ctx_src and ids[i] < 0 reads host row -1 - ids[i]
+// of host ([n_host][n_embd], n_host <= n_seq_max of ctx_src). Synchronizes ctx_src. Returns false if the
+// rows cannot be read on the device, in which case pass them in batch.embd. ctx_src == NULL clears the source.
+// ctx_src keeps its unmasked nextn rows on the device only after the first call names it, so that call returns false.
+LLAMA_API bool llama_set_embeddings_nextn_src(
+        struct llama_context * ctx,
+        struct llama_context * ctx_src,
+               const int32_t * ids,
+                     int32_t   n_ids,
+                 const float * host,
+                     int32_t   n_host);
+
 // mirrors:
 // LLAMA_API float * llama_get_embeddings(struct llama_context * ctx);
 LLAMA_API float * llama_get_embeddings_nextn(struct llama_context * ctx);

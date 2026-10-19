@@ -1427,6 +1427,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     std::vector<int>                i_last;
     std::vector<std::vector<float>> chain_h;
 
+    // catch-up h rows: target row per batch token, or -1 - k for row k of h_src_host
+    std::vector<int32_t> h_src_ids;
+    std::vector<float>   h_src_host;
+
     common_speculative_impl_draft_mtp(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_MTP, n_seq)
         , params(params.draft)
@@ -1578,6 +1582,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         const size_t row_bytes = (size_t) n_embd * sizeof(float);
 
+        llama_batch batch_dft = {};
+
         // if kv is shared with target (e.g Gemma4), then we can skip this catch-up decode
         if (!is_mem_shared) {
             common_batch_clear(batch);
@@ -1586,29 +1592,72 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 common_batch_add(batch, batch_in.token[k], batch_in.pos[k], { batch_in.seq_id[k][0] }, 0);
             }
 
-            // shift the tgt embeddings to the right by one position
+            // shift the tgt embeddings to the right by one position, the first row of each sequence is the pending row
             // assumes that the tokens in the batch are sequential for each sequence
             // i.e. we cannot have seq_id like this: [0, 0, 0, 1, 1, 0, 1, 1]
             //                                                       ^--- this is a problem
             // TODO:this is generally true, but would be nice to assert it
-            {
-                const float * h_tgt = llama_get_embeddings_nextn(ctx_tgt);
-                std::memcpy(batch.embd + (size_t) 1 * n_embd, h_tgt, row_bytes * (n_tokens-1));
+            h_src_ids.resize(n_tokens);
+            h_src_host.clear();
+            for (int k = 0; k < n_tokens; ++k) {
+                h_src_ids[k] = k - 1;
             }
-
-            // fill the pending embeddings from a previous run
-            auto set_h = [&](int idx, const float * h_row) {
-                std::memcpy(batch.embd + (size_t) idx * n_embd, h_row, row_bytes);
-            };
-
             for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
                 if (i_batch_beg[seq_id] < 0) {
                     continue;
                 }
 
-                set_h(i_batch_beg[seq_id], pending_h[seq_id].data());
+                h_src_ids[i_batch_beg[seq_id]] = -1 - (int32_t) (h_src_host.size() / n_embd);
+                h_src_host.insert(h_src_host.end(), pending_h[seq_id].begin(), pending_h[seq_id].end());
             }
 
+            // the target copies the rows with logits to the host anyway, the other rows (prompt) are read on the device
+            bool all_logits = batch_in.logits != nullptr;
+            for (int k = 0; k < n_tokens && all_logits; ++k) {
+                all_logits = batch_in.logits[k] != 0;
+            }
+
+            batch_dft = batch;
+            if (!all_logits && llama_set_embeddings_nextn_src(ctx_dft, ctx_tgt, h_src_ids.data(), n_tokens, h_src_host.data(), (int32_t) (h_src_host.size() / n_embd))) {
+                batch_dft.embd = nullptr;
+            } else {
+                const float * h_tgt = llama_get_embeddings_nextn(ctx_tgt);
+                for (int k = 0; k < n_tokens; ++k) {
+                    const int32_t id = h_src_ids[k];
+                    const float * h_row = id >= 0 ? h_tgt + (size_t) id * n_embd : h_src_host.data() + (size_t) (-1 - id) * n_embd;
+                    std::memcpy(batch.embd + (size_t) k * n_embd, h_row, row_bytes);
+                }
+            }
+        }
+
+        // read the rows needed on the host before the catch-up is queued, so the read does not wait for it
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+            if (i_batch_end[seq_id] < 0) {
+                continue;
+            }
+
+            // accept() reads the row of the last accepted draft token, and every verified row has logits.
+            // a sequence with rows without logits (prompt) keeps only its last row.
+            bool all_logits = true;
+            for (int32_t k = i_batch_beg[seq_id]; k <= i_batch_end[seq_id]; ++k) {
+                all_logits = all_logits && batch_in.logits && batch_in.logits[k] != 0;
+            }
+
+            const int32_t i_beg  = all_logits ? i_batch_beg[seq_id] : i_batch_end[seq_id];
+            const int32_t n_rows = i_batch_end[seq_id] - i_beg + 1;
+            verify_h_rows[seq_id] = n_rows;
+            verify_h[seq_id].resize((size_t) n_rows * n_embd);
+
+            for (int32_t i = 0; i < n_rows; ++i) {
+                const float * h = llama_get_embeddings_nextn_ith(ctx_tgt, i_beg + i);
+                std::memcpy(verify_h[seq_id].data() + (size_t) i * n_embd, h, row_bytes);
+            }
+
+            std::memcpy(pending_h[seq_id].data(),
+                    verify_h[seq_id].data() + (size_t) (n_rows - 1) * n_embd, row_bytes);
+        }
+
+        if (!is_mem_shared) {
             auto * mem_dft = llama_get_memory(ctx_dft);
 
             bool ok = true;
@@ -1624,7 +1673,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     llama_set_nextn_layer_offset(ctx_dft, head);
                 }
 
-                const int32_t rc = llama_decode(ctx_dft, batch);
+                const int32_t rc = llama_decode(ctx_dft, batch_dft);
                 if (rc != 0) {
                     SPC_ERR("llama_decode(ctx_dft) head=%d failed rc=%d (pos=%d)\n",
                             head, (int) rc, (int) batch_in.pos[0]);
@@ -1633,30 +1682,14 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 }
             }
 
+            llama_set_embeddings_nextn_src(ctx_dft, nullptr, nullptr, 0, nullptr, 0);
+
             if (chain_heads) {
                 llama_set_nextn_layer_offset(ctx_dft, 0); // restore default for non-draft decodes
             }
             if (!ok) {
                 return false;
             }
-        }
-
-        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
-            if (i_batch_end[seq_id] < 0) {
-                continue;
-            }
-
-            const int32_t n_rows = i_batch_end[seq_id] - i_batch_beg[seq_id] + 1;
-            verify_h_rows[seq_id] = n_rows;
-            verify_h[seq_id].resize((size_t) n_rows * n_embd);
-
-            for (int32_t i = 0; i < n_rows; ++i) {
-                const float * h = llama_get_embeddings_nextn_ith(ctx_tgt, i_batch_beg[seq_id] + i);
-                std::memcpy(verify_h[seq_id].data() + (size_t) i * n_embd, h, row_bytes);
-            }
-
-            std::memcpy(pending_h[seq_id].data(),
-                    verify_h[seq_id].data() + (size_t) (n_rows - 1) * n_embd, row_bytes);
         }
 
         return true;

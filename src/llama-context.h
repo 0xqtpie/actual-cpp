@@ -118,6 +118,7 @@ struct llama_context {
     void set_embeddings_nextn(bool value, bool masked);
     void set_embeddings_layer_inp(uint32_t lid, bool enable);
     void set_nextn_layer_offset(int32_t offset);
+    bool set_embeddings_nextn_src(llama_context * src, const int32_t * ids, int32_t n_ids, const float * host, int32_t n_host);
     void set_causal_attn(bool value);
     void set_warmup(bool value);
 
@@ -393,4 +394,31 @@ private:
     mutable int32_t n_eval   = 0; // number of eval calls
 
     mutable int32_t n_reused = 0; // number of times the previous graph was reused
+
+    // unmasked nextn rows of the last decode stay on the device, rows without logits are copied to the host on demand
+    bool embd_nextn_dev_reserve(ggml_backend_t backend);
+    void embd_nextn_dev_fetch(int64_t i0, int64_t n);
+    bool nextn_src_reserve();
+
+    ggml_context_ptr        embd_nextn_dev_ctx;
+    ggml_backend_buffer_ptr embd_nextn_dev_buf;
+    ggml_tensor *           embd_nextn_dev         = nullptr; // F32 [n_embd_out, n_batch + n_seq_max], the last rows are set by readers
+    ggml_backend_t          embd_nextn_dev_backend = nullptr;
+    int64_t                 embd_nextn_dev_rows    = 0;       // rows written by the last decode
+    bool                    embd_nextn_dev_ok      = false;   // other contexts can read the rows (no output swaps)
+    std::vector<uint8_t>    embd_nextn_on_host;               // [embd_nextn_dev_rows] the host buffer holds the row
+    bool                    embd_nextn_dev_wanted  = false;   // a reader asked for the rows on the device
+    bool                    embd_nextn_dev_failed  = false;   // the buffer could not be allocated, do not retry
+    uint32_t                embd_nextn_dev_gen     = 0;       // incremented when the buffer is reallocated
+
+    // recorded by readers in other contexts, waited on before the rows are overwritten
+    ggml_backend_event_ptr  embd_nextn_dev_ev;
+    bool                    embd_nextn_dev_ev_wait = false;
+
+    // MTP h input read from the device rows of nextn_src_ctx
+    llm_graph_nextn_src nextn_src;
+    llama_context *     nextn_src_ctx  = nullptr;
+    bool                nextn_src_ok   = false; // the MTP graph supports nextn_src
+    bool                nextn_src_used = false; // the compute buffer is reserved for nextn_src graphs
+    bool                nextn_src_failed = false; // the compute buffer for nextn_src graphs could not be reserved
 };

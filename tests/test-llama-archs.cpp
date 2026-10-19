@@ -71,7 +71,7 @@ static void set_tensor_data(struct ggml_tensor * tensor, void * userdata) {
 }
 
 static void usage(char ** argv) {
-    printf("Usage: %s [-a/--arch arch] [-s/--seed seed] [-v/--verbose] [--extract-test] [--backend-sampling-test] [--ssm-ab-test]\n", argv[0]);
+    printf("Usage: %s [-a/--arch arch] [-s/--seed seed] [-v/--verbose] [--extract-test] [--backend-sampling-test] [--ssm-ab-test] [--nextn-src-test]\n", argv[0]);
 }
 
 static std::vector<llama_token> get_tokens(const uint32_t n_tokens, const uint32_t n_vocab, const size_t seed){
@@ -94,7 +94,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     uint32_t n_embd  = 256;
     uint32_t n_head  = 2;
     uint32_t n_ff    = 384;
-    uint32_t n_layer = arch == LLM_ARCH_QWEN4EXP && mtp ? 3 : 2;
+    uint32_t n_layer = mtp ? 3 : 2;
     if (arch == LLM_ARCH_LLAMA4) {
         n_layer = 4; // hparams.n_no_rope_layer_step is hard-coded to 4
     } else if (arch == LLM_ARCH_GEMMA4) {
@@ -226,6 +226,10 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
             ggml_set_name(&t, "blk.0.hc_attn_norm.weight");
             gguf_add_tensor(ms.gguf_ctx, &t);
         }
+    }
+
+    if ((arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE) && mtp) {
+        ms.add_kv(LLM_KV_NEXTN_PREDICT_LAYERS, uint32_t(1));
     }
 
     ms.add_kv(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT,   arch == LLM_ARCH_MINIMAX_M3 ? n_head : uint32_t(1));
@@ -868,6 +872,255 @@ static int test_backend_sampling_multi_output(const size_t seed, const ggml_log_
     return rc == -1 ? 0 : 1;
 }
 
+// The MTP catch-up decode must give bitwise identical logits and draft hidden rows whether the draft context reads
+// the target nextn rows in place on the device (llama_set_embeddings_nextn_src) or from batch.embd via the host.
+struct nextn_src_out {
+    std::vector<float> logits;
+    std::vector<float> h;
+};
+
+static void mtp_catch_up_launch(
+        llama_context * ctx_dft, llama_context * ctx_tgt, const std::vector<llama_token> & tokens, int32_t p0, int32_t p1,
+        const std::vector<int32_t> & ids, const std::vector<float> & pending, bool on_device) {
+    const int32_t n_tokens = p1 - p0;
+    const int32_t n_embd   = llama_model_n_embd_out(llama_get_model(ctx_dft));
+
+    llama_batch batch = llama_batch_init(n_tokens, n_embd, 1);
+    batch.token = (llama_token *) malloc(sizeof(llama_token) * n_tokens);
+    for (int32_t i = 0; i < n_tokens; ++i) {
+        batch.token[i]     = tokens[p0 + i];
+        batch.pos[i]       = p0 + i;
+        batch.n_seq_id[i]  = 1;
+        batch.seq_id[i][0] = 0;
+        batch.logits[i]    = 1;
+    }
+    batch.n_tokens = n_tokens;
+
+    llama_batch batch_dft = batch;
+    if (on_device) {
+        if (!llama_set_embeddings_nextn_src(ctx_dft, ctx_tgt, ids.data(), n_tokens, pending.data(), 1)) {
+            llama_batch_free(batch);
+            throw std::runtime_error("nextn rows are not readable on the device");
+        }
+        batch_dft.embd = nullptr;
+    } else {
+        const float * h_tgt = llama_get_embeddings_nextn(ctx_tgt);
+        for (int32_t i = 0; i < n_tokens; ++i) {
+            const float * row = ids[i] >= 0 ? h_tgt + (size_t) ids[i] * n_embd : pending.data();
+            memcpy(batch.embd + (size_t) i * n_embd, row, n_embd * sizeof(float));
+        }
+    }
+
+    const int rc = llama_decode(ctx_dft, batch_dft);
+    llama_set_embeddings_nextn_src(ctx_dft, nullptr, nullptr, 0, nullptr, 0);
+    llama_batch_free(batch);
+    if (rc != 0) {
+        throw std::runtime_error("failed to decode MTP catch-up batch");
+    }
+}
+
+static nextn_src_out mtp_collect(llama_context * ctx_dft, int32_t n_tokens) {
+    const int32_t n_embd  = llama_model_n_embd_out(llama_get_model(ctx_dft));
+    const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx_dft)));
+
+    nextn_src_out res;
+    for (int32_t i = 0; i < n_tokens; ++i) {
+        const float * logits = llama_get_logits_ith(ctx_dft, i);
+        const float * h      = llama_get_embeddings_nextn_ith(ctx_dft, i);
+        res.logits.insert(res.logits.end(), logits, logits + n_vocab);
+        res.h.insert(res.h.end(), h, h + n_embd);
+    }
+    return res;
+}
+
+static nextn_src_out mtp_catch_up(
+        llama_context * ctx_dft, llama_context * ctx_tgt, const std::vector<llama_token> & tokens, int32_t p0, int32_t p1,
+        const std::vector<int32_t> & ids, const std::vector<float> & pending, bool on_device) {
+    mtp_catch_up_launch(ctx_dft, ctx_tgt, tokens, p0, p1, ids, pending, on_device);
+    return mtp_collect(ctx_dft, p1 - p0);
+}
+
+static int test_nextn_src(const size_t seed, const ggml_log_level log_level) {
+    struct user_data_t {
+        struct {
+            ggml_log_callback callback;
+            void * user_data;
+        } original_logger;
+        ggml_log_level min_level;
+    };
+    user_data_t ud;
+    llama_log_get(&ud.original_logger.callback, &ud.original_logger.user_data);
+    ud.min_level = log_level;
+
+    llama_log_set([](ggml_log_level level, const char * text, void * user_data) {
+        const user_data_t * ud = (const user_data_t *) user_data;
+        const ggml_log_level level_eff = level >= ud->min_level ? level : GGML_LOG_LEVEL_DEBUG;
+        ud->original_logger.callback(level_eff, text, ud->original_logger.user_data);
+    }, &ud);
+
+    std::vector<std::pair<std::string, std::vector<ggml_backend_dev_t>>> configs = { { "CPU", {} } };
+    for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
+        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+            configs.push_back({ ggml_backend_dev_name(dev), { dev } });
+        }
+    }
+
+    // prompt batches [0, 40) and [40, 64), then a 4-token verify batch with logits on every row
+    const std::vector<llama_token> tokens = get_tokens(68, 128, seed);
+    const std::vector<std::pair<int32_t, int32_t>> spans = { { 0, 40 }, { 40, 64 }, { 64, 68 } };
+
+    int n_fail = 0;
+    for (const llm_arch arch : { LLM_ARCH_QWEN35, LLM_ARCH_QWEN35MOE }) {
+        gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, arch == LLM_ARCH_QWEN35MOE, /*mtp=*/ true);
+        for (const auto & [label, devs] : configs) {
+            llama_model_params mparams = llama_model_default_params();
+            mparams.progress_callback = silent_model_load_progress;
+            std::vector<ggml_backend_dev_t> devs_copy = devs;
+            devs_copy.push_back(nullptr);
+            mparams.devices  = devs_copy.data();
+            mparams.load_mtp = true;
+
+            size_t tmp = seed;
+            llama_model_ptr model(llama_model_init_from_user(gguf_ctx.get(), set_tensor_data, &tmp, mparams));
+            if (!model) {
+                throw std::runtime_error("failed to create llama model");
+            }
+
+            llama_context_params cparams = llama_context_default_params();
+            cparams.n_ctx           = 0;
+            cparams.n_batch         = 64;
+            cparams.n_ubatch        = 16;
+            cparams.n_threads       = 4;
+            cparams.n_threads_batch = 4;
+            llama_context_ptr ctx_tgt(llama_init_from_model(model.get(), cparams));
+
+            cparams.ctx_type  = LLAMA_CONTEXT_TYPE_MTP;
+            cparams.ctx_other = ctx_tgt.get();
+            llama_context_ptr ctx_dev (llama_init_from_model(model.get(), cparams));
+            llama_context_ptr ctx_host(llama_init_from_model(model.get(), cparams));
+            if (!ctx_tgt || !ctx_dev || !ctx_host) {
+                throw std::runtime_error("failed to create llama contexts");
+            }
+
+            llama_set_embeddings_nextn(ctx_tgt.get(),  true, /*masked*/ false);
+            llama_set_embeddings_nextn(ctx_dev.get(),  true, /*masked*/ true);
+            llama_set_embeddings_nextn(ctx_host.get(), true, /*masked*/ true);
+
+            const int32_t n_embd = llama_model_n_embd_out(model.get());
+            std::vector<float> pending(n_embd, 0.0f);
+
+            // the target keeps device rows only after a reader names it
+            bool ok = !llama_set_embeddings_nextn_src(ctx_dev.get(), ctx_tgt.get(), nullptr, 0, nullptr, 0);
+            bool planted_ok = true;
+
+            // the device catch-up of span s is read after the target decodes span s + 1 over the same rows
+            int32_t            n_dev_pending = 0;
+            nextn_src_out      host_pending;
+            for (size_t s = 0; s < spans.size(); ++s) {
+                const auto [p0, p1] = spans[s];
+                const bool verify = s + 1 == spans.size();
+
+                llama_batch batch = llama_batch_init(p1 - p0, 0, 1);
+                for (int32_t p = p0; p < p1; ++p) {
+                    common_batch_add(batch, tokens[p], p, { 0 }, verify || p == p1 - 1);
+                }
+                if (llama_decode(ctx_tgt.get(), batch) != 0) {
+                    llama_batch_free(batch);
+                    throw std::runtime_error("failed to decode target batch");
+                }
+                llama_batch_free(batch);
+
+                if (n_dev_pending > 0) {
+                    const nextn_src_out out_dev = mtp_collect(ctx_dev.get(), n_dev_pending);
+                    ok = ok && out_dev.logits == host_pending.logits && out_dev.h == host_pending.h;
+                    n_dev_pending = 0;
+                }
+
+                // single rows read before the whole buffer must match it (row 0 has no logits in a prompt batch)
+                const float * h_first = llama_get_embeddings_nextn_ith(ctx_tgt.get(), 0);
+                const std::vector<float> h_first_row(h_first, h_first + n_embd);
+                const float * h_last = llama_get_embeddings_nextn_ith(ctx_tgt.get(), p1 - p0 - 1);
+                const std::vector<float> h_last_row(h_last, h_last + n_embd);
+
+                // row i pairs token i with the target row of token i - 1, row 0 with the pending row
+                std::vector<int32_t> ids(p1 - p0);
+                for (int32_t i = 0; i < p1 - p0; ++i) {
+                    ids[i] = i - 1;
+                }
+
+                const nextn_src_out out_host = mtp_catch_up(ctx_host.get(), ctx_tgt.get(), tokens, p0, p1, ids, pending, false);
+
+                // planted bug: a missing shift must change the result
+                if (s == 0) {
+                    llama_memory_seq_rm(llama_get_memory(ctx_dev.get()), 0, p0, -1);
+                    std::vector<int32_t> ids_bad(p1 - p0);
+                    for (int32_t i = 0; i < p1 - p0; ++i) {
+                        ids_bad[i] = i == 0 ? -1 : i;
+                    }
+                    const nextn_src_out out_bad = mtp_catch_up(ctx_dev.get(), ctx_tgt.get(), tokens, p0, p1, ids_bad, pending, true);
+                    planted_ok = out_bad.logits != out_host.logits;
+
+                    llama_memory_seq_rm(llama_get_memory(ctx_dev.get()), 0, p0, -1);
+                    const nextn_src_out out_again = mtp_catch_up(ctx_dev.get(), ctx_tgt.get(), tokens, p0, p1, ids, pending, true);
+                    ok = ok && out_again.logits == out_host.logits && out_again.h == out_host.h;
+
+                    llama_memory_seq_rm(llama_get_memory(ctx_dev.get()), 0, p0, -1);
+                }
+
+                const float * h_all = llama_get_embeddings_nextn(ctx_tgt.get());
+                ok = ok && memcmp(h_first_row.data(), h_all, n_embd * sizeof(float)) == 0;
+                ok = ok && memcmp(h_last_row.data(), h_all + (size_t) (p1 - p0 - 1) * n_embd, n_embd * sizeof(float)) == 0;
+
+                mtp_catch_up_launch(ctx_dev.get(), ctx_tgt.get(), tokens, p0, p1, ids, pending, true);
+                n_dev_pending = p1 - p0;
+                host_pending  = out_host;
+
+                pending = h_last_row;
+            }
+            {
+                const nextn_src_out out_dev = mtp_collect(ctx_dev.get(), n_dev_pending);
+                ok = ok && out_dev.logits == host_pending.logits && out_dev.h == host_pending.h;
+            }
+
+            // a host rows draft step after the device rows decodes must match too
+            {
+                const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+                std::vector<float> logits[2];
+                llama_context * ctxs[2] = { ctx_dev.get(), ctx_host.get() };
+                for (int c = 0; c < 2; ++c) {
+                    llama_batch batch = llama_batch_init(1, n_embd, 1);
+                    batch.token = (llama_token *) malloc(sizeof(llama_token));
+                    batch.token[0]     = tokens[0];
+                    batch.pos[0]       = (llama_pos) tokens.size();
+                    batch.n_seq_id[0]  = 1;
+                    batch.seq_id[0][0] = 0;
+                    batch.logits[0]    = 1;
+                    batch.n_tokens     = 1;
+                    memcpy(batch.embd, pending.data(), n_embd * sizeof(float));
+                    const int rc = llama_decode(ctxs[c], batch);
+                    llama_batch_free(batch);
+                    if (rc != 0) {
+                        throw std::runtime_error("failed to decode MTP draft step");
+                    }
+                    const float * l = llama_get_logits_ith(ctxs[c], 0);
+                    logits[c].assign(l, l + n_vocab);
+                }
+                ok = ok && logits[0] == logits[1];
+            }
+
+            const bool pass = ok && planted_ok;
+            n_fail += !pass;
+            printf("nextn src test: %-10s %-12s | %s (device == host: %s, planted shift bug detected: %s)\n",
+                    llm_arch_name(arch), label.c_str(), pass ? "\033[1;32mOK\033[0m" : "\033[1;31mFAIL\033[0m",
+                    ok ? "yes" : "no", planted_ok ? "yes" : "no");
+        }
+    }
+
+    llama_log_set(ud.original_logger.callback, ud.original_logger.user_data);
+    return n_fail == 0 ? 0 : 1;
+}
+
 static int test_backends(const llm_arch target_arch, const size_t seed, const ggml_log_level log_level) {
     struct user_data_t {
         struct {
@@ -1110,6 +1363,7 @@ int main(int argc, char ** argv) {
     bool extract_test = false;
     bool backend_sampling_test = false;
     bool ssm_ab_test = false;
+    bool nextn_src_test = false;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-a") == 0 || strcmp(argv[i], "--arch") == 0) {
@@ -1149,6 +1403,10 @@ int main(int argc, char ** argv) {
             ssm_ab_test = true;
             continue;
         }
+        if (strcmp(argv[i], "--nextn-src-test") == 0) {
+            nextn_src_test = true;
+            continue;
+        }
         if (strcmp(argv[i], "-o") == 0 || strcmp(argv[i], "--out") == 0) {
             if (i + 1 < argc) {
                 out = argv[++i];
@@ -1172,6 +1430,9 @@ int main(int argc, char ** argv) {
         }
         if (ssm_ab_test) {
             return test_ssm_beta_alpha_cat(seed);
+        }
+        if (nextn_src_test) {
+            return test_nextn_src(seed, log_level);
         }
         return test_backends(arch, seed, log_level);
     } catch (const std::exception & err) {
