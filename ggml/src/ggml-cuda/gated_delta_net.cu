@@ -1057,7 +1057,6 @@ static void ggml_cuda_op_gated_delta_net_impl(
         }
     };
 
-    // Snapshot mode stays on the recurrent path; chunked prefill retains only the final state.
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
     // the chunked kernels copy q, k and v with 16 byte cp.async
     const bool aligned = ((uintptr_t) s_d) % 16 == 0 && ((uintptr_t) state_d) % 16 == 0 &&
@@ -1066,8 +1065,11 @@ static void ggml_cuda_op_gated_delta_net_impl(
     int64_t n_full = 0;
     // the chunked kernel reads s_d without row indirection, so it cannot run when a
     // state gather supplies state_rows
-    if (gather == nullptr && cc == GGML_CUDA_CC_BLACKWELL && !kda && !keep_rs && S_v == 128 && n_tokens >= GGML_CUDA_GDN_CHUNKED_MIN_TOKENS && cp_async_available(cc) && aligned) {
-        n_full = (n_tokens / GDN_CHUNK) * GDN_CHUNK;
+    // In snapshot mode the chunked kernel covers the head of the batch and the recurrent tail replays at least the
+    // last K tokens, so every rollback slot is written by the same kernel as plain decode would write it.
+    if (gather == nullptr && cc == GGML_CUDA_CC_BLACKWELL && !kda && S_v == 128 && n_tokens >= GGML_CUDA_GDN_CHUNKED_MIN_TOKENS && cp_async_available(cc) && aligned) {
+        const int64_t n_head = keep_rs ? n_tokens - K : n_tokens;
+        n_full = n_head > 0 ? (n_head / GDN_CHUNK) * GDN_CHUNK : 0;
     }
 
     if (n_full == 0) {
