@@ -1621,6 +1621,23 @@ struct ggml_backend_cuda_context {
     // bumped at every graph evaluation walk (ggml-cuda.cu); entries created in
     // an older walk are never matched, so recycled tensor addresses cannot alias
     uint64_t mmq_shared_quant_generation = 0;
+
+    // Shared MMVQ activation-quantization cache (populated in mmvq.cu): the
+    // decode twin of mmq_shared_quant above. Within one graph evaluation, every
+    // MMVQ consuming the same contiguous f32 input tensor reuses a single q8_1
+    // quantization -- decode graphs quantize the layer's attn_norm output three
+    // times (wqkv, beta-alpha and z projections) and the FFN post-attention norm
+    // output twice (gate/up). The MMVQ q8_1 layout is a pure function of the
+    // input bytes alone (quantize_row_q8_1_cuda ignores the weight type), so one
+    // quantization serves consumers of any weight type and every consumer reads
+    // byte-identical bytes (bitwise-exact). The publish buffer follows
+    // the same dedicated-cudaMalloc rules as mmq_shared_quant (never the LIFO
+    // VMM pool, retire on growth, no growth during CUDA graph capture); the
+    // host-side invalidation hazard is identical (in-graph writes into the
+    // cached input's byte range).
+    mmq_shared_quant_cache mmvq_shared_quant;
+    // bumped together with mmq_shared_quant_generation at every graph walk
+    uint64_t mmvq_shared_quant_generation = 0;
     // last ggml_cuda_mmq_get_J_max result per (type, fallback), keyed by ne11 (cc is fixed per device)
     int mmq_jmax_memo_ne11[2 * GGML_TYPE_COUNT] = {};
     int mmq_jmax_memo[2 * GGML_TYPE_COUNT] = {};

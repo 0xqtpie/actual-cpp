@@ -716,6 +716,15 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     }
     mmq_shared_quant.retired.clear();
 
+    if (mmvq_shared_quant.buffer != nullptr) {
+        CUDA_CHECK(cudaFree(mmvq_shared_quant.buffer));
+        mmvq_shared_quant.buffer = nullptr;
+    }
+    for (auto & b : mmvq_shared_quant.retired) {
+        CUDA_CHECK(cudaFree(b.first));
+    }
+    mmvq_shared_quant.retired.clear();
+
     if (shared_f16_convert.buffer != nullptr) {
         CUDA_CHECK(cudaFree(shared_f16_convert.buffer));
         shared_f16_convert.buffer = nullptr;
@@ -2228,7 +2237,7 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     char * src1_data_cur = (char *) src1_sorted.ptr;
     char *  dst_data_cur = (char *)  dst_sorted.ptr;
     // per-expert src1 slices are stack tensors, not graph nodes: exclude them
-    // from the shared f16 conversion cache (see common.cuh)
+    // from the shared f16 conversion and MMVQ q8_1 caches (see common.cuh)
     ctx.mul_mat_id_fallback_active = true;
     for (int64_t i02 = 0; i02 < ne02; ++i02) {
         if (tokens_per_expert[i02] == 0) {
@@ -4983,6 +4992,14 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 sq.ne10_padded = 0;
                 cuda_ctx->mmq_shared_quant_generation++;
 
+                auto & sv = cuda_ctx->mmvq_shared_quant;
+                sv.src1 = nullptr;
+                sv.src1_data = nullptr;
+                sv.type_x = GGML_TYPE_COUNT;
+                sv.ne11 = 0;
+                sv.ne10_padded = 0;
+                cuda_ctx->mmvq_shared_quant_generation++;
+
                 auto & sf = cuda_ctx->shared_f16_convert;
                 sf.src1 = nullptr;
                 sf.src1_data = nullptr;
@@ -5130,6 +5147,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 if (cuda_ctx->mmq_shared_quant.invalidates(node)) {
                     cuda_ctx->mmq_shared_quant.invalidate();
                 }
+                if (cuda_ctx->mmvq_shared_quant.invalidates(node)) {
+                    cuda_ctx->mmvq_shared_quant.invalidate();
+                }
                 if (cuda_ctx->shared_f16_convert.invalidates(node)) {
                     cuda_ctx->shared_f16_convert.invalidate();
                 }
@@ -5161,6 +5181,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                         }
                         if (cuda_ctx->mmq_shared_quant.invalidates(cgraph->nodes[j])) {
                             cuda_ctx->mmq_shared_quant.invalidate();
+                        }
+                        if (cuda_ctx->mmvq_shared_quant.invalidates(cgraph->nodes[j])) {
+                            cuda_ctx->mmvq_shared_quant.invalidate();
                         }
                         if (cuda_ctx->shared_f16_convert.invalidates(cgraph->nodes[j])) {
                             cuda_ctx->shared_f16_convert.invalidate();

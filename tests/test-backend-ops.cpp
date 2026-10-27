@@ -5148,6 +5148,352 @@ struct test_mul_mat_shared_input : public test_case {
     }
 };
 
+// GGML_OP_MUL_MAT — MMVQ (decode-path) shared activation quantization.
+//
+// The CUDA backend may also quantize a contiguous f32 MUL_MAT input to q8_1
+// once and reuse the bytes for every later MMVQ on the same input tensor
+// within a single graph evaluation (see ggml_cuda_mul_mat_vec_q_shared in
+// mmvq.cu) -- unlike the MMQ cache above, the MMVQ q8_1 layout does not depend
+// on the weight type, so consumers of ANY quantized weight type share the same
+// bytes. The same two failure modes need coverage (in-graph write into the
+// input's byte range between two MMVQs; reuse of stale bytes across graph
+// evaluations), plus an exactness case: a cache-hit matmul must be BITWISE
+// identical to a fresh quantization of the same input bytes.
+
+// shared input across consumers with different quantized weight types (decode shapes: t = 1)
+struct test_mul_mat_mmvq_shared_input : public test_case {
+    const int64_t n; // output columns per weight
+    const int64_t k; // reduction dim
+
+    std::string vars() override {
+        return "mmvq_shared," + VARS_TO_STR2(n, k);
+    }
+
+    double max_nmse_err() override {
+        // see test_mul_mat_shared_input_inplace: only correct-byte rounding
+        return 5e-4;
+    }
+
+    uint64_t op_flops(ggml_tensor * tensor) override {
+        GGML_UNUSED(tensor);
+        return 3 * 2 * n * k; // three MUL_MATs
+    }
+
+    test_mul_mat_mmvq_shared_input(int64_t n = 1024, int64_t k = 5120)
+        : n(n), k(k) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        // x: publishable f32 MMVQ input (fresh contiguous tensor, written once);
+        // three consumers in cgraph order:
+        //   y1 = mul_mat(w4k, x) — publishes the q8_1 bytes
+        //   y2 = mul_mat(w8, x)  — different weight type, same layout: must reuse them
+        //   y3 = mul_mat(w6k, x) — another weight type: must reuse them too
+        ggml_tensor * a   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, 1);
+        ggml_set_name(a, "a");
+        ggml_tensor * x   = ggml_rms_norm(ctx, a, 1e-5f);
+        ggml_set_name(x, "x");
+        ggml_tensor * w4k = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, k, n);
+        ggml_set_name(w4k, "w4k");
+        ggml_tensor * w8  = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, k, n);
+        ggml_set_name(w8, "w8");
+        ggml_tensor * w6k = ggml_new_tensor_2d(ctx, GGML_TYPE_Q6_K, k, n);
+        ggml_set_name(w6k, "w6k");
+        ggml_tensor * y1 = ggml_mul_mat(ctx, w4k, x);
+        ggml_set_name(y1, "y1");
+        ggml_tensor * y2 = ggml_mul_mat(ctx, w8, x);
+        ggml_set_name(y2, "y2");
+        ggml_tensor * y3 = ggml_mul_mat(ctx, w6k, x);
+        ggml_set_name(y3, "y3");
+        ggml_tensor * out = ggml_add(ctx, ggml_add(ctx, y1, y2), y3);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    bool run_whole_graph() override { return true; }
+    int graph_replay_reps() override { return 2; }
+
+    std::string op_desc(ggml_tensor * tensor) override {
+        GGML_UNUSED(tensor);
+        return ggml_op_name(GGML_OP_MUL_MAT);
+    }
+};
+
+// MMVQ shared quantization exactness: the cache-hit matmul must be BITWISE
+// identical to a fresh quantization of byte-identical input. y_hit consumes
+// the cached q8_1 (second consumer of x); y_fresh consumes a fresh CPY of x
+// (first consumer of xc, own quantization). Both backends compute
+// 0*y_pub + (y_hit - y_fresh), which is exactly 0 iff the shared bytes equal
+// a fresh quantization (CPU: identical f32 matmuls; CUDA: identical q8_1).
+struct test_mul_mat_mmvq_shared_exact : public test_case {
+    const int64_t n;
+    const int64_t k;
+
+    std::string vars() override {
+        return "mmvq_shared_exact," + VARS_TO_STR2(n, k);
+    }
+
+    // exact comparison, not NMSE: any byte difference in the shared q8_1 is O(1)
+    double max_err() override {
+        return 1e-6;
+    }
+
+    double err(const float * a, const float * b, size_t) override {
+        // compare against an exactly-zero reference on both backends
+        double result = 0.0;
+        for (int64_t i = 0; i < n_out; ++i) {
+            result = std::max(result, (double) fabsf(a[i]));
+            result = std::max(result, (double) fabsf(b[i]));
+        }
+        return result;
+    }
+
+    uint64_t op_flops(ggml_tensor * tensor) override {
+        GGML_UNUSED(tensor);
+        return 3 * 2 * n * k; // three MUL_MATs
+    }
+
+    test_mul_mat_mmvq_shared_exact(int64_t n = 1024, int64_t k = 5120)
+        : n(n), k(k) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, 1);
+        ggml_set_name(a, "a");
+        ggml_tensor * x  = ggml_rms_norm(ctx, a, 1e-5f);
+        ggml_set_name(x, "x");
+        ggml_tensor * w  = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, k, n);
+        ggml_set_name(w, "w");
+        ggml_tensor * xc = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, 1);
+        ggml_set_name(xc, "xc");
+        // x and xc are byte-identical; a different tensor object and allocation.
+        // Expanded explicitly: y_fresh alone would not pull the CPY into the graph.
+        if (gf != nullptr) {
+            ggml_build_forward_expand(gf, ggml_cpy(ctx, x, xc));
+        }
+        ggml_tensor * y_fresh = ggml_mul_mat(ctx, w, xc);
+        ggml_set_name(y_fresh, "y_fresh");
+        ggml_tensor * y_pub = ggml_mul_mat(ctx, w, x);
+        ggml_set_name(y_pub, "y_pub");
+        // y_pub must precede y_hit in node order, otherwise y_hit publishes and
+        // the compare never sees a cache hit
+        if (gf != nullptr) {
+            ggml_build_forward_expand(gf, y_pub);
+        }
+        // hit: second consumer of x reuses the shared q8_1 bytes
+        ggml_tensor * y_hit = ggml_mul_mat(ctx, w, x);
+        ggml_set_name(y_hit, "y_hit");
+        // keep the publisher in the graph without polluting the exact compare
+        ggml_tensor * zero = ggml_scale(ctx, y_pub, 0.0f);
+        ggml_set_name(zero, "zero");
+        out = ggml_add(ctx, ggml_sub(ctx, y_hit, y_fresh), zero);
+        ggml_set_name(out, "out");
+        n_out = n;
+        return out;
+    }
+
+    bool run_whole_graph() override { return true; }
+    int graph_replay_reps() override { return 2; }
+
+    std::string op_desc(ggml_tensor * tensor) override {
+        GGML_UNUSED(tensor);
+        return ggml_op_name(GGML_OP_MUL_MAT);
+    }
+
+  private:
+    ggml_tensor * out = nullptr;
+    int64_t n_out = 0;
+};
+
+// MMVQ shared quantization must not key on the per-expert stack slices of the
+// CUDA MUL_MAT_ID fallback loop (taken when MMQ declines the expert type, e.g.
+// IQ1_M, or in GGML_CUDA_FORCE_CUBLAS builds). With every token routed to
+// expert 0, two MUL_MAT_ID nodes present the same stack slice address, the same
+// sorted-buffer address and the same ne11 to MMVQ, so a keyed hit in the second
+// node would read the first node's q8_1 bytes. The stale-hit shape needs
+// n_tokens above the direct MMVQ-with-ids limit for the type and at most
+// MMVQ_MAX_BATCH_SIZE (Q3_K on Turing+: 6..8), so it only reaches the fallback
+// in FORCE_CUBLAS builds; default builds run the same graph through MMQ.
+struct test_mul_mat_id_mmvq_shared_fallback : public test_case {
+    const ggml_type type_a;
+    const int n_mats;
+    const int n_used;
+    const int64_t m;
+    const int64_t n;
+    const int64_t k;
+
+    std::string vars() override {
+        return "mmvq_shared_id_fallback," + VARS_TO_STR6(type_a, n_mats, n_used, m, n, k);
+    }
+
+    // the output node is a CONCAT; report under MUL_MAT_ID so `-o MUL_MAT_ID` selects it
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_ID";
+    }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    test_mul_mat_id_mmvq_shared_fallback(ggml_type type_a = GGML_TYPE_Q3_K, int n_mats = 4, int n_used = 1,
+            int64_t m = 512, int64_t n = 6, int64_t k = 256)
+        : type_a(type_a), n_mats(n_mats), n_used(n_used), m(m), n(n), k(k) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * as = ggml_new_tensor_3d(ctx, type_a, k, m, n_mats);
+        ggml_set_name(as, "as");
+        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_mats, n);
+        ggml_set_name(ids, "ids");
+        ids = ggml_view_2d(ctx, ids, n_used, n, ids->nb[1], 0);
+        ggml_set_name(ids, "view_of_ids");
+        ggml_tensor * b0 = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, n_used, n);
+        ggml_set_name(b0, "b0");
+        ggml_tensor * b1 = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, n_used, n);
+        ggml_set_name(b1, "b1");
+        ggml_tensor * y0 = ggml_mul_mat_id(ctx, as, b0, ids);
+        ggml_set_name(y0, "y0");
+        if (gf != nullptr) {
+            ggml_build_forward_expand(gf, y0);
+        }
+        ggml_tensor * y1 = ggml_mul_mat_id(ctx, as, b1, ids);
+        ggml_set_name(y1, "y1");
+        ggml_tensor * out = ggml_concat(ctx, y0, y1, 1);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type == GGML_TYPE_I32) {
+                if (ggml_is_view_op(t->op)) { continue; }
+                // route every token to expert 0 first, the rest in order
+                for (int64_t r = 0; r < ggml_nrows(t); r++) {
+                    std::vector<int32_t> data(t->ne[0]);
+                    for (int i = 0; i < t->ne[0]; i++) {
+                        data[i] = i % n_mats;
+                    }
+                    ggml_backend_tensor_set(t, data.data(), r * t->nb[1], t->ne[0] * sizeof(int32_t));
+                }
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+
+    bool run_whole_graph() override { return true; }
+};
+
+// MMVQ shared quantization, in-graph write into the input's byte range between
+// two consumers (decode twin of test_mul_mat_shared_input_inplace): a CPY into
+// a strided VIEW of x between the two matvecs must invalidate the shared q8_1.
+struct test_mul_mat_mmvq_shared_inplace : public test_case {
+    const ggml_type type_w;
+    const int64_t n;
+    const int64_t k;
+
+    std::string vars() override {
+        return "mmvq_shared_inplace," + VARS_TO_STR3(type_w, n, k);
+    }
+
+    double max_nmse_err() override {
+        // stale q8_1 bytes come from a different input (NMSE ~ O(1))
+        return 5e-4;
+    }
+
+    uint64_t op_flops(ggml_tensor * tensor) override {
+        GGML_UNUSED(tensor);
+        return 2 * 2 * n * k; // two MUL_MATs
+    }
+
+    test_mul_mat_mmvq_shared_inplace(ggml_type type_w = GGML_TYPE_Q4_K,
+            int64_t n = 1024, int64_t k = 5120)
+        : type_w(type_w), n(n), k(k) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, 1);
+        ggml_set_name(a, "a");
+        ggml_tensor * x  = ggml_rms_norm(ctx, a, 1e-5f);
+        ggml_set_name(x, "x");
+        ggml_tensor * w1 = ggml_new_tensor_2d(ctx, type_w, k, n);
+        ggml_set_name(w1, "w1");
+        ggml_tensor * w2 = ggml_new_tensor_2d(ctx, type_w, k, n);
+        ggml_set_name(w2, "w2");
+        ggml_tensor * y1 = ggml_mul_mat(ctx, w1, x); // publisher: quantizes x
+        ggml_set_name(y1, "y1");
+        // in-graph write INTO x's byte range, between the two MUL_MATs
+        ggml_tensor * z = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, 1);
+        ggml_set_name(z, "z");
+        ggml_tensor * v = ggml_view_2d(ctx, x, n, 1, x->nb[1], 0);
+        ggml_set_name(v, "v");
+        ggml_tensor * c = ggml_cpy(ctx, z, v);
+        ggml_set_name(c, "c");
+        ggml_tensor * y2 = ggml_mul_mat(ctx, w2, x); // must NOT reuse stale q8_1
+        ggml_set_name(y2, "y2");
+        ggml_tensor * out = ggml_add(ctx, ggml_add(ctx, y1, c), y2);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    bool run_whole_graph() override { return true; }
+    int graph_replay_reps() override { return 2; }
+
+    std::string op_desc(ggml_tensor * tensor) override {
+        GGML_UNUSED(tensor);
+        return ggml_op_name(GGML_OP_MUL_MAT);
+    }
+};
+
+// MMVQ shared quantization across graph evaluations (decode twin of
+// test_mul_mat_shared_input_replay): graph_replay_reps re-randomizes x between
+// evaluations, so an entry that survives an evaluation boundary produces stale
+// outputs.
+struct test_mul_mat_mmvq_shared_replay : public test_case {
+    const ggml_type type_w;
+    const int64_t n;
+    const int64_t k;
+
+    std::string vars() override {
+        return "mmvq_shared_replay," + VARS_TO_STR3(type_w, n, k);
+    }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    uint64_t op_flops(ggml_tensor * tensor) override {
+        GGML_UNUSED(tensor);
+        return 2 * 2 * n * k; // two MUL_MATs
+    }
+
+    test_mul_mat_mmvq_shared_replay(ggml_type type_w = GGML_TYPE_Q4_K,
+            int64_t n = 1024, int64_t k = 5120)
+        : type_w(type_w), n(n), k(k) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, 1);
+        ggml_set_name(a, "a");
+        ggml_tensor * x  = ggml_rms_norm(ctx, a, 1e-5f);
+        ggml_set_name(x, "x");
+        ggml_tensor * w1 = ggml_new_tensor_2d(ctx, type_w, k, n);
+        ggml_set_name(w1, "w1");
+        ggml_tensor * w2 = ggml_new_tensor_2d(ctx, type_w, k, n);
+        ggml_set_name(w2, "w2");
+        ggml_tensor * y1 = ggml_mul_mat(ctx, w1, x);
+        ggml_set_name(y1, "y1");
+        ggml_tensor * y2 = ggml_mul_mat(ctx, w2, x);
+        ggml_set_name(y2, "y2");
+        ggml_tensor * out = ggml_add(ctx, y1, y2);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    bool run_whole_graph() override { return true; }
+    int graph_replay_reps() override { return 2; }
+
+    std::string op_desc(ggml_tensor * tensor) override {
+        GGML_UNUSED(tensor);
+        return ggml_op_name(GGML_OP_MUL_MAT);
+    }
+};
 // decode-stack adjacent Q4_K matvec pair: two MUL_MATs reading the same src1
 // back to back (activation-reuse pair path), plus a variant where src1 is
 // overwritten in place between the two matvecs, which must not reuse the
@@ -9883,6 +10229,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_shared_input(1024, 5120, 512));
     test_cases.emplace_back(new test_mul_mat_shared_input_replay(GGML_TYPE_Q8_0, 1024, 5120, 512));
     test_cases.emplace_back(new test_mul_mat_shared_input_replay(GGML_TYPE_Q4_K, 1024, 5120, 512));
+    // MMVQ (decode-path) shared activation quantization
+    test_cases.emplace_back(new test_mul_mat_mmvq_shared_input(1024, 5120));
+    test_cases.emplace_back(new test_mul_mat_mmvq_shared_input(1024, 6144));
+    test_cases.emplace_back(new test_mul_mat_mmvq_shared_exact(1024, 5120));
+    test_cases.emplace_back(new test_mul_mat_mmvq_shared_exact(1024, 17408));
+    for (int n : {6, 7, 8}) {
+        test_cases.emplace_back(new test_mul_mat_id_mmvq_shared_fallback(GGML_TYPE_Q3_K, 4, 1, 512, n, 256));
+    }
+    test_cases.emplace_back(new test_mul_mat_id_mmvq_shared_fallback(GGML_TYPE_IQ1_M, 8, 2, 512, 16, 256));
+    test_cases.emplace_back(new test_mul_mat_mmvq_shared_inplace(GGML_TYPE_Q4_K, 1024, 5120));
+    test_cases.emplace_back(new test_mul_mat_mmvq_shared_inplace(GGML_TYPE_Q8_0, 1024, 5120));
+    test_cases.emplace_back(new test_mul_mat_mmvq_shared_replay(GGML_TYPE_Q4_K, 1024, 5120));
+    test_cases.emplace_back(new test_mul_mat_mmvq_shared_replay(GGML_TYPE_Q8_0, 1024, 5120));
 
     // decode-stack mmvq regressions (Q4_K/Q6_K/Q8_0 mul_mat_vector_q, n <= 8):
     // - odd weight-row counts m in {33, 129} so the last CUDA block has

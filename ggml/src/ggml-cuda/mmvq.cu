@@ -1377,12 +1377,92 @@ static void ggml_cuda_mul_mat_vec_q_shared(
     }
 
     const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
-    if (src1_q8_1.get() == nullptr) {
-        src1_q8_1.alloc(ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1);
+    const char * quant_bytes  = src1_q8_1.get();
+    if (quant_bytes == nullptr) {
         const int64_t s11 = src1->nb[1] / ts_src1;
         const int64_t s12 = src1->nb[2] / ts_src1;
         const int64_t s13 = src1->nb[3] / ts_src1;
-        quantize_row_q8_1_cuda(src1_d, nullptr, src1_q8_1.get(), src0->type, ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
+
+        // Shared activation quantization, the MMVQ/decode twin of the
+        // MMQ cache in ggml_cuda_mul_mat_q_impl (mmq.cu): within one graph
+        // evaluation, every MMVQ consuming the same f32 input tensor reuses a
+        // single q8_1 quantization (decode: the wqkv / beta-alpha / z
+        // projections share the attn_norm output, FFN gate/up share the
+        // post-attention norm output). quantize_row_q8_1_cuda is a pure
+        // function of the input bytes -- the MMVQ q8_1 layout ignores the
+        // weight type -- and the input is written exactly once before its first
+        // consumer runs, so every consumer reads byte-identical q8_1
+        // (bitwise-exact).
+        //
+        // The q8_1 bytes live in a DEDICATED cudaMalloc allocation owned by
+        // this context and grown on demand -- NEVER in the ggml_cuda pool (the
+        // VMM pool is a strict LIFO stack; see mmq.cu). During CUDA graph
+        // capture the captured graph contains both the quantize kernel that
+        // writes this buffer and every consumer that reads it, so each replay
+        // rewrites the bytes before they are read (self-contained, bitwise
+        // identical); only growth is forbidden during capture. A buffer
+        // replaced by growth outside capture is retired (kept allocated until
+        // the context dies) so captured graphs stay valid.
+        auto & sq = ctx.mmvq_shared_quant;
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+        // no CI lane exercises these kernels on a device
+        constexpr bool shared_quant_enabled = false;
+#else
+        constexpr bool shared_quant_enabled = true;
+#endif
+        const size_t nbytes_src1_q8_1 = ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1;
+        const bool shared_quant_candidate = shared_quant_enabled &&
+            !ids && !ctx.mul_mat_id_fallback_active &&
+            ne12 == 1 && ne13 == 1 && ctx.curr_stream_no == 0 &&
+            src1->nb[0] == ts_src1 && src1->nb[1] == ts_src1*ne10 &&
+            (ne11 == 1 || src1->nb[2] == ts_src1*ne10*ne11) &&
+            src1->nb[3] == ts_src1*ne10*ne11*ne12*ne13 && ne10_padded % QK8_1 == 0;
+        bool shared_quant_hit = false;
+        if (shared_quant_candidate &&
+                sq.src1 == src1 && sq.src1_data == src1->data &&
+                sq.generation == ctx.mmvq_shared_quant_generation && sq.buffer &&
+                sq.ne11 == ne11 && sq.ne10_padded == ne10_padded &&
+                sq.buffer_size >= nbytes_src1_q8_1) {
+            shared_quant_hit = true;
+        }
+        bool shared_quant_publish = false;
+        if (shared_quant_candidate && !shared_quant_hit) {
+            if (sq.buffer_size < nbytes_src1_q8_1) {
+                if (!ctx.cuda_graph_capture_active) {
+                    // grow at least 2x so the retired buffers together stay smaller than the live one
+                    const size_t new_size = std::max(nbytes_src1_q8_1, 2*sq.buffer_size);
+                    void * new_buffer = nullptr;
+                    CUDA_CHECK(cudaMalloc(&new_buffer, new_size));
+                    if (sq.buffer != nullptr) {
+                        sq.retired.push_back({sq.buffer, sq.buffer_size});
+                    }
+                    sq.buffer       = new_buffer;
+                    sq.buffer_size  = new_size;
+                    shared_quant_publish = true;
+                }
+            } else {
+                shared_quant_publish = true;
+            }
+        }
+
+        if (shared_quant_hit) {
+            quant_bytes = (const char *) sq.buffer;
+        } else if (shared_quant_publish) {
+            quantize_row_q8_1_cuda(src1_d, nullptr, sq.buffer, src0->type, ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
+            CUDA_CHECK(cudaGetLastError());
+            quant_bytes = (const char *) sq.buffer;
+            // type_x is informational only: the MMVQ q8_1 layout is weight-type independent
+            sq.src1        = src1;
+            sq.src1_data   = src1->data;
+            sq.type_x      = src0->type;
+            sq.generation  = ctx.mmvq_shared_quant_generation;
+            sq.ne11        = ne11;
+            sq.ne10_padded = ne10_padded;
+        } else {
+            src1_q8_1.alloc(nbytes_src1_q8_1);
+            quantize_row_q8_1_cuda(src1_d, nullptr, src1_q8_1.get(), src0->type, ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
+            quant_bytes = src1_q8_1.get();
+        }
     }
 
     const int64_t s01 = src0->nb[1] / ts_src0;
@@ -1408,7 +1488,7 @@ static void ggml_cuda_mul_mat_vec_q_shared(
     const int64_t ids_stride = ids ? ids->nb[1] / ggml_type_size(ids->type) : 0;
 
     mul_mat_vec_q_switch_type(
-        src0->data, src0->type, src1_q8_1.get(), ids_d, fusion_local, dst_d, ne00,
+        src0->data, src0->type, quant_bytes, ids_d, fusion_local, dst_d, ne00,
         ne01,              ncols_dst,     s01, stride_col_y,     stride_col_dst,
         ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
         ne03,              ne3,           s03, s13,              s3,               ids_stride, stream);
