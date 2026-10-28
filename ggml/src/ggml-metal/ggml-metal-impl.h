@@ -123,6 +123,10 @@
 #define OP_FLASH_ATTN_EXT_VEC_NQPSG 1
 #define OP_FLASH_ATTN_EXT_VEC_NCPSG 32
 
+// row-blocked GATED_DELTA_NET (head size 128): state rows per simdgroup, simdgroups per threadgroup
+#define OP_GATED_DELTA_NET_RB_NR  4
+#define OP_GATED_DELTA_NET_RB_NSG 4
+
 #define OP_LIGHTNING_INDEXER_DK    128
 #define OP_LIGHTNING_INDEXER_NH     64
 #define OP_LIGHTNING_INDEXER_NHPTG   8

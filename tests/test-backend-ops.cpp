@@ -11886,6 +11886,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 128, n_tokens, 2, 2, true));
     }
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 128, 65, 2, 2, true, false, 4));
+    // head size 128 runs the Metal row-blocked kernel (4 rows per simdgroup, 4-token load blocks): token counts
+    // off the 4-token block, odd head counts, v_repeat, K > 1 with T < K, and the KDA vector gate
+    for (int64_t n_tokens : { 1, 3, 5, 67 }) {
+        test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 3, 128, n_tokens, 1));
+        test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 3, 128, n_tokens, 2, 3, true));
+        test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 1, 128, n_tokens, 1, 1, false, true));
+        test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 3, 128, n_tokens, 2, 3, false, true));
+        test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 2, 128, n_tokens, 2, 2, true, true, 4));
+    }
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 64, 4, 1));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 64, 4, 2));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 8, 32, 4, 2, 2));
@@ -12066,6 +12075,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 // Test cases for performance evaluation: should be representative of real-world use cases
 static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     std::vector<std::unique_ptr<test_case>> test_cases;
+
+    // Qwen3.8-27B linear-attention layer at a 2048-token ubatch (16 q/k heads, 48 v heads, head 128)
+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, 2048, 1, 3));
+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128,  512, 1, 3));
+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128,   16, 1, 3));
+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128,    1, 1, 3));
 
     // Conv2d: K=CRS=NPQ=4096 matmul performance
     uint32_t                        iwh_idx  = 0;

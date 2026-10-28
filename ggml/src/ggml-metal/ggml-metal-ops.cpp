@@ -11,6 +11,7 @@
 
 #include <atomic>
 #include <cassert>
+#include <cstring>
 #include <algorithm>
 #include <limits>
 #include <cmath>
@@ -1877,7 +1878,29 @@ int ggml_metal_op_gated_delta_net(ggml_metal_op_t ctx, int idx) {
     GGML_TENSOR_LOCALS( int32_t, ne,  op,         ne);
     GGML_TENSOR_LOCALS(uint64_t, nb,  op,         nb);
 
-    auto pipeline = ggml_metal_library_get_pipeline_gated_delta_net(lib, op);
+    // head size 128 uses the row-blocked kernel unless GGML_METAL_GDN_RB is exactly "0"; any other value keeps it.
+    // If its pipeline cannot be built for this device, every later call uses the per-row kernel.
+    static const bool rb_enabled = [] {
+        const char * e = getenv("GGML_METAL_GDN_RB");
+        return !(e && strcmp(e, "0") == 0);
+    }();
+    static std::atomic<bool> rb_unavailable{false};
+
+    bool use_rb = rb_enabled && ne20 == 128 && !rb_unavailable.load(std::memory_order_relaxed);
+
+    ggml_metal_pipeline_with_params pipeline = {};
+    if (use_rb) {
+        pipeline = ggml_metal_library_get_pipeline_gated_delta_net_rb(lib, op);
+        if (!pipeline.pipeline || ggml_metal_pipeline_max_theads_per_threadgroup(pipeline) < 32*pipeline.nsg) {
+            if (!rb_unavailable.exchange(true)) {
+                GGML_LOG_WARN("%s: row-blocked GATED_DELTA_NET pipeline unavailable on this device, using the per-row kernel\n", __func__);
+            }
+            use_rb = false;
+        }
+    }
+    if (!use_rb) {
+        pipeline = ggml_metal_library_get_pipeline_gated_delta_net(lib, op);
+    }
 
     int ida = 0;
 
@@ -1930,6 +1953,11 @@ int ggml_metal_op_gated_delta_net(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         ida++); // dst
 
     const int nsg = pipeline.nsg;
+
+    if (use_rb) {
+        ggml_metal_encoder_dispatch_threadgroups(enc, ne20/(OP_GATED_DELTA_NET_RB_NR*nsg), ne21, ne23, 32, nsg, 1);
+        return 1;
+    }
 
     ggml_metal_encoder_dispatch_threadgroups(enc, op->src[2]->ne[0]/nsg, op->src[2]->ne[1], op->src[2]->ne[3], 32, nsg, 1);
 
