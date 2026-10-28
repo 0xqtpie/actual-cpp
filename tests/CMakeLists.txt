@@ -489,6 +489,13 @@ if (NOT LLAMA_SANITIZE_ADDRESS AND NOT GGML_SCHED_NO_REALLOC)
   llama_build_and_test(test-opt.cpp)
 endif()
 llama_build_and_test(test-backend-ops.cpp)
+# the K-quant MUL_MAT cases again with the opt-in fused Q4_K/Q6_K -> f16 GEMM enabled; the env is read once per
+# process, hence a separate test. The kernel only runs on sm_120; elsewhere this repeats the default route.
+if (GGML_CUDA)
+    llama_test(test-backend-ops NAME test-backend-ops-cuda-kqf16
+               ARGS test -b CUDA0 -o MUL_MAT -p "type_a=q[46]_K")
+    set_tests_properties(test-backend-ops-cuda-kqf16 PROPERTIES ENVIRONMENT GGML_CUDA_Q4K_F16_FUSED=1)
+endif()
 
 if (GGML_RPC)
     # RPC ring topology test - validates layer assignment and struct layouts.

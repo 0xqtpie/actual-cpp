@@ -4801,6 +4801,70 @@ struct test_rwkv_wkv7 : public test_case {
 };
 
 // GGML_OP_MUL_MAT
+// MUL_MAT(a, b) - MUL_MAT(view(a), b) for a K-quant weight a and one-hot activations b (token t selects column
+// t % k, n >= k), so every output of either product is one dequantized weight value, exact in any accumulation order.
+// On CUDA a view of the weight never takes the fused GGML_CUDA_Q4K_F16_FUSED kernel, so with the flag set this
+// compares every value the fused kernel decodes with the dequant kernel (ggml_get_to_fp16_cuda) + cuBLAS route.
+// Each product must give the same bits on any backend, so the result must be exactly zero.
+struct test_mul_mat_kq_exact : public test_case {
+    const ggml_type type_a;
+    const int64_t m;
+    const int64_t n;
+    const int64_t k;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR4(type_a, m, n, k) + ",b=one_hot,out=fused-view";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override { return 0.0; }
+
+    // max |a - b|: any nonzero output fails
+    double err(const float * a, const float * b, size_t n) override {
+        double e = 0.0;
+        for (size_t i = 0; i < n; i++) {
+            e = std::max(e, (double) std::fabs(a[i] - b[i]));
+        }
+        return e;
+    }
+
+    test_mul_mat_kq_exact(ggml_type type_a, int64_t m, int64_t n, int64_t k) : type_a(type_a), m(m), n(n), k(k) {
+        GGML_ASSERT(n >= k);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor_2d(ctx, type_a, k, m);
+        ggml_set_name(a, "a");
+        ggml_tensor * a_view = ggml_view_2d(ctx, a, k, m, a->nb[1], 0);
+        ggml_set_name(a_view, "a_view");
+        ggml_tensor * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        ggml_set_name(b, "b");
+        ggml_tensor * out = ggml_sub(ctx, ggml_mul_mat(ctx, a, b), ggml_mul_mat(ctx, a_view, b));
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "b") == 0) {
+                std::vector<float> one_hot(ggml_nelements(t), 0.0f);
+                for (int64_t i = 0; i < n; i++) {
+                    one_hot[i * k + i % k] = 1.0f;
+                }
+                ggml_backend_tensor_set(t, one_hot.data(), 0, ggml_nbytes(t));
+            } else if (t->view_src == nullptr) {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 struct test_mul_mat : public test_case {
     const ggml_type type_a;
     const ggml_type type_b;
@@ -11312,6 +11376,25 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
 
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 6, 4096, 5120, {1, 1}, {1, 1}));
+    // sm_120 ne11 >= 2048 K-quant route (dequant + f16 cuBLAS, or the fused kernel with GGML_CUDA_Q4K_F16_FUSED=1).
+    // The fused kernel tiles 256 tokens x 128 weight rows and uses stream-K when the T tiles leave a last wave under
+    // half full: T > n_sm and 0 < T % n_sm < n_sm / 2. Comments give the mode on 188 SMs (RTX PRO 6000) and on 70.
+    for (ggml_type type_a : {GGML_TYPE_Q4_K, GGML_TYPE_Q6_K}) {
+        // T = 32: plain
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 512, 2048, 1024, {1, 1}, {1, 1}));
+        // ragged token count, T = 54: plain for Q4_K; Q6_K falls back to dequant + cuBLAS (k / 256 % 4 != 0)
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 768, 2085, 512, {1, 1}, {1, 1}));
+        // m % 128 != 0: falls back to dequant + cuBLAS
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 320, 2048, 512, {1, 1}, {1, 1}));
+        // ragged token count, T = 288: plain on 188 SMs (288 % 188 = 100), stream-K on 70
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 4096, 2085, 1024, {1, 1}, {1, 1}));
+        // T = 224 and T = 384: stream-K on both 188 and 70 SMs
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 3584, 2048, 1024, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 6144, 2048, 2048, {1, 1}, {1, 1}));
+        // exact decode check (test_mul_mat_kq_exact): plain (T = 36), and stream-K on 188 and 70 SMs (T = 224)
+        test_cases.emplace_back(new test_mul_mat_kq_exact(type_a, 512, 2085, 1024));
+        test_cases.emplace_back(new test_mul_mat_kq_exact(type_a, 3584, 2048, 1024));
+    }
     for (int m : {16, 32, 48, 64, 65}) {
         for (int n : {127, 128, 129, 512}) {
             test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, m, n, 256, {1, 1}, {1, 1}));

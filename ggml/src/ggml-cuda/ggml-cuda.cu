@@ -31,6 +31,7 @@
 #include "ggml-cuda/mmf.cuh"
 #include "ggml-cuda/mmq.cuh"
 #include "ggml-cuda/mmq-soa-gemm.cuh"
+#include "ggml-cuda/kqf16-mm.cuh"
 #include "ggml-cuda/mmvf.cuh"
 #include "ggml-cuda/mmvq.cuh"
 #include "ggml-cuda/norm.cuh"
@@ -1792,7 +1793,17 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
     bool is_src0_cont_2 = ggml_is_contiguous_2(src0);
     bool is_src1_cont_2 = ggml_is_contiguous_2(src1);
 
-    if (src0->type == compute_type) {
+    // GGML_CUDA_Q4K_F16_FUSED: Q4_K/Q6_K weights are decoded inside the GEMM (kqf16.cuh) instead of being
+    // dequantized into an f16 scratch for cuBLAS; same f16 B values, f32 accumulation and f32 output.
+    bool kqf16_fused = false;
+    if constexpr (compute_type == GGML_TYPE_F16) {
+        // src1 is f32 here unless src1_f16 is given: supports_op rejects f16 src1 for a quantized src0
+        kqf16_fused = ggml_cuda_kqf16_enabled() && dst->type == GGML_TYPE_F32 && (uintptr_t) dst->data % 8 == 0 &&
+            ne12 == 1 && ne13 == 1 && ggml_cuda_kqf16_supported(src0, ne11, ggml_cuda_info().devices[ctx.device].cc) &&
+            (src1_f16 != nullptr || (ggml_is_contiguous(src1) && src1->type == GGML_TYPE_F32));
+    }
+
+    if (src0->type == compute_type || kqf16_fused) {
         src0_ptr = (const cuda_t *) src0->data;
     } else {
         src0_alloc.alloc(ggml_nelements(src0));
@@ -1923,6 +1934,13 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
                 is_src1_cont_2 = true;
             }
             src1_ptr = src1_alloc.get();
+        }
+    }
+
+    if constexpr (compute_type == GGML_TYPE_F16) {
+        if (kqf16_fused) {
+            ggml_cuda_kqf16_mul_mat(ctx, src0, (const half *) src1_ptr, s11, dst_ddf, ne0, ne11);
+            return;
         }
     }
 
