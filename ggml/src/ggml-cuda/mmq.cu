@@ -2,6 +2,7 @@
 #include "mmq.cuh"
 #include "quantize.cuh"
 #include "mmid.cuh"
+#include "soa.cuh"
 
 #include <cstdint>
 
@@ -169,6 +170,9 @@ static void ggml_cuda_mul_mat_q_impl(
     const char  * src0_d = (const char  *) src0->data;
     const float * src1_d = (const float *) (glu_up ? src1->src[0]->data : src1->data);
     float       *  dst_d = (float       *)  dst->data;
+
+    // Q8_0 SoA (soa.cuh): repacks src0 (and a fused gate) when eligible; 0 keeps the GGUF loaders.
+    const int soa_kb = ggml_cuda_soa_prepare_reader(ctx, src0, gate, ids);
 
     // If src0 (or the fused gate weight) is a temporary compute buffer, clear any potential padding.
     for (const ggml_tensor * t : { src0, gate }) {
@@ -391,7 +395,10 @@ static void ggml_cuda_mul_mat_q_impl(
             ne00, ne01, ne1, s01, ne11, s1,
             ne02, ne12, s02, s12, s2,
             ne03, ne13, s03, s13, s3,
-            ne1, J_best, fusion_device};
+            ne1, J_best, fusion_device, soa_kb};
+        if (soa_kb) {
+            ggml_cuda_soa_count(ctx, gate ? GGML_CUDA_SOA_MMQ_GATE : GGML_CUDA_SOA_MMQ);
+        }
         ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
         return;
     }
@@ -471,7 +478,7 @@ static void ggml_cuda_mul_mat_q_impl(
         ne00, ne01, ne_get_rows, s01, ne_get_rows, s1,
         ne02, ne02, s02, s12, s2,
         ne03, ne13, s03, s13, s3,
-        ne12, J_best};
+        ne12, J_best, /*fusion =*/ {}, /*soa_kb =*/ 0};
 
     ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
 }

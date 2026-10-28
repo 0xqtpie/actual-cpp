@@ -548,6 +548,122 @@ template <ggml_type type, int J, bool fallback, bool has_fusion> static __device
     }
 }
 
+// Q8_0 SoA variant (see soa.cuh): identical smem tile and identical values as
+// ggml_cuda_mmq_load_tiles_q8_0, but the source bytes come from the per-row SoA layout.
+//
+// Every global block this loader touches is g = kbx0 + i*stride + b with b in [0, 8),
+// and floor((i*stride + kbx0)/stride) = i + floor(kbx0/stride) holds exactly, so the
+// div/mod against stride decompose once into q = kbx0/stride, e = kbx0 % stride and
+// g -> (row q+i, in-row block e+b). The repack guarantees stride % 8 == 0 (K % 256 == 0)
+// and the caller's kbx0 % 8 == 0 (offset_x is a whole number of rows and kb0 steps by
+// blocks_per_iter = 8), so e + 8 <= stride: all 8 blocks of a tile row sit in one SoA
+// row, qs word t of tile row i lives at x + (q+i)*stride*34 + 32*e + 4*t, and d of tile
+// slot b at x + (q+i)*stride*34 + 32*stride + 2*(e+b). That is the same per-load address
+// math as the AoS loader (one 64-bit row pointer per i, 4-byte coalesced loads), with
+// q/e hoisted out of the loops instead of a per-load division.
+template <ggml_type type, int J, bool fallback, bool has_fusion = false> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_q8_0_soa(
+        const char * __restrict__ x, const char * __restrict__ x_gate, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
+    constexpr int warp_size   = ggml_cuda_get_physical_warp_size();
+    constexpr int nwarps     = ggml_cuda_mmq_get_nthreads(type, J, fallback, GGML_MMQ_PREC_Q8) / warp_size;
+    constexpr int I          = ggml_cuda_mmq_get_I(type, J, fallback, GGML_MMQ_PREC_Q8);
+    constexpr int sram_stride = ggml_cuda_mmq_get_sram_stride(type, J, fallback, GGML_MMQ_PREC_Q8);
+
+#if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+    int   * x_qs = (int   *)  x_tile;
+    float * x_df = (float *) (x_tile + 2*MMQ_TILE_NE_K);
+#else
+    constexpr tile_x_sizes txs = mmq_get_dp4a_tile_x_sizes(GGML_TYPE_Q8_0, I);
+    int   * x_qs = (int   *)  x_tile;
+    float * x_df = (float *) (x_qs + txs.qs);
+#endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+
+    constexpr int threads_per_row = 32;
+    constexpr int nrows = warp_size / threads_per_row;
+    const int txi = warp_size > threads_per_row ? threadIdx.x % threads_per_row : threadIdx.x;
+
+    const int q = kbx0 / stride;
+    const int e = kbx0 % stride;
+    const size_t span = (size_t)stride * 34;
+    const char * row_q = x + (size_t)q * span + 32*e;
+    // x_gate is null without has_fusion; the arithmetic is never dereferenced then.
+    const char * row_gate_q = x_gate ? x_gate + (size_t)q * span + 32*e : nullptr;
+
+#pragma unroll
+    for (int i0 = 0; i0 < I; i0 += nrows*nwarps) {
+        int i = i0 + (nrows == 1 ? threadIdx.y : threadIdx.y*nrows + threadIdx.x/threads_per_row);
+
+        if (fallback) {
+            i = min(i, i_max);
+        }
+
+        // has_fusion row mapping mirrors ggml_cuda_mmq_x_row: tile row i alternates
+        // chunks of R up rows and R gate rows, so the up/gate row index within its own
+        // weight tensor is (i / (2*R))*R + i % R and the source base alternates.
+        const char * row_base_i;
+        if constexpr (has_fusion) {
+            constexpr int R = GGML_CUDA_MMQ_FUSION_ROWS;
+            row_base_i = ((i / R) % 2 == 0 ? row_q : row_gate_q) + (size_t)((i / (2*R))*R + i % R) * span;
+        } else {
+            row_base_i = row_q + (size_t)i * span;
+        }
+        const char * row_i = row_base_i;
+
+#if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+        x_qs[i*sram_stride + 0             + txi] = *(const int *)(row_i + 4*txi);
+        x_qs[i*sram_stride + MMQ_TILE_NE_K + txi] = *(const int *)(row_i + 4*(MMQ_TILE_NE_K + txi));
+#else
+        x_qs[i*(2*MMQ_TILE_NE_K + 1) + 0             + txi] = *(const int *)(row_i + 4*txi);
+        x_qs[i*(2*MMQ_TILE_NE_K + 1) + MMQ_TILE_NE_K + txi] = *(const int *)(row_i + 4*(MMQ_TILE_NE_K + txi));
+#endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+    }
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200
+    constexpr bool paired_scales = type == GGML_TYPE_Q8_0 && J == 128;
+#else
+    constexpr bool paired_scales = false;
+#endif
+    constexpr int blocks_per_tile_x_row = 2*MMQ_TILE_NE_K / QI8_0 / (paired_scales ? 2 : 1);
+    constexpr int rows_per_warp = warp_size / blocks_per_tile_x_row;
+    const int kbxd = (threadIdx.x % blocks_per_tile_x_row) * (paired_scales ? 2 : 1);
+
+    // d of tile slot kbxd is d array element e + kbxd of row q+i; for the paired
+    // (J == 128) slots kbxd and kbxd+1 are adjacent halves, so one 32-bit load
+    // replaces two 16-bit loads. 2*(e + kbxd) is 4-byte aligned (e, kbxd even).
+    const char * d_q = x + (size_t)q * span + 32*stride + 2*e;
+    const char * d_gate_q = x_gate ? x_gate + (size_t)q * span + 32*stride + 2*e : nullptr;
+
+#pragma unroll
+    for (int i0 = 0; i0 < I; i0 += nwarps * rows_per_warp) {
+        int i = i0 + threadIdx.y * rows_per_warp + threadIdx.x / blocks_per_tile_x_row;
+
+        if (fallback) {
+            i = min(i, i_max);
+        }
+
+        const char * d_base_i;
+        if constexpr (has_fusion) {
+            constexpr int R = GGML_CUDA_MMQ_FUSION_ROWS;
+            d_base_i = ((i / R) % 2 == 0 ? d_q : d_gate_q) + (size_t)((i / (2*R))*R + i % R) * span;
+        } else {
+            d_base_i = d_q + (size_t)i * span;
+        }
+        const char * d_i = d_base_i;
+
+#if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200
+        if constexpr (type == GGML_TYPE_Q8_0 && J == 128) {
+            reinterpret_cast<half2 *>(x_df)[i*sram_stride + kbxd/2] = *(const half2 *)(d_i + 2*kbxd);
+        } else
+#endif
+        {
+            x_df[i*sram_stride + kbxd] = *(const half *)(d_i + 2*kbxd);
+        }
+#else
+        x_df[i*(2*MMQ_TILE_NE_K/QI8_0) + i/(QI8_0/2) + kbxd] = *(const half *)(d_i + 2*kbxd);
+#endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 
 template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_q2_K(

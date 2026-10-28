@@ -30,6 +30,7 @@
 #include "ggml-cuda/im2col.cuh"
 #include "ggml-cuda/mmf.cuh"
 #include "ggml-cuda/mmq.cuh"
+#include "ggml-cuda/mmq-soa-gemm.cuh"
 #include "ggml-cuda/mmvf.cuh"
 #include "ggml-cuda/mmvq.cuh"
 #include "ggml-cuda/norm.cuh"
@@ -45,6 +46,7 @@
 #include "ggml-cuda/snake.cuh"
 #include "ggml-cuda/softcap.cuh"
 #include "ggml-cuda/softmax.cuh"
+#include "ggml-cuda/soa.cuh"
 #include "ggml-cuda/ssm-conv.cuh"
 #include "ggml-cuda/ssm-scan.cuh"
 #include "ggml-cuda/sum.cuh"
@@ -734,6 +736,15 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     }
     shared_f16_convert.retired.clear();
 
+    if (soa_x_quant.buffer != nullptr) {
+        CUDA_CHECK(cudaFree(soa_x_quant.buffer));
+        soa_x_quant.buffer = nullptr;
+    }
+    for (auto & b : soa_x_quant.retired) {
+        CUDA_CHECK(cudaFree(b.first));
+    }
+    soa_x_quant.retired.clear();
+
     if (copy_event != nullptr) {
         CUDA_CHECK(cudaEventDestroy(copy_event));
     }
@@ -775,6 +786,293 @@ static void ggml_backend_cuda_buffer_free_buffer(ggml_backend_buffer_t buffer) {
     delete ctx;
 }
 
+// ---------------------------------------------------------------------------
+// Q8_0 SoA weight repack (sm_120), see soa.cuh.
+
+static bool ggml_backend_buffer_is_cuda(ggml_backend_buffer_t buffer);
+
+static const char * const ggml_cuda_soa_counter_names[GGML_CUDA_SOA_COUNTER_COUNT] = {
+    "repack", "mmvq", "mmvq_gate", "mmq", "mmq_gate", "gemm", "gemm_pair", "gemm_swiglu", "get_rows",
+};
+
+// Process-wide totals of the per-context counters, printed at exit with GGML_CUDA_SOA_DEBUG=1.
+static struct ggml_cuda_soa_debug_totals_t {
+    std::atomic<int64_t> n[GGML_CUDA_SOA_COUNTER_COUNT];
+    ~ggml_cuda_soa_debug_totals_t() {
+        if (getenv("GGML_CUDA_SOA_DEBUG") == nullptr) {
+            return;
+        }
+        fprintf(stderr, "[soa-debug]");
+        for (int i = 0; i < GGML_CUDA_SOA_COUNTER_COUNT; ++i) {
+            fprintf(stderr, " %s=%lld", ggml_cuda_soa_counter_names[i], (long long) n[i].load());
+        }
+        fprintf(stderr, "\n");
+    }
+} ggml_cuda_soa_debug_totals;
+
+static std::atomic<uint64_t> ggml_cuda_soa_epoch{0};
+
+void ggml_cuda_soa_count(ggml_backend_cuda_context & ctx, ggml_cuda_soa_counter c, int64_t n) {
+    ctx.soa_counters[c] += n;
+    ggml_cuda_soa_debug_totals.n[c] += n;
+}
+
+uint64_t ggml_cuda_soa_layout_epoch() {
+    return ggml_cuda_soa_epoch.load(std::memory_order_relaxed);
+}
+
+bool ggml_cuda_q8_0_soa_enabled() {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA) || defined(GGML_CUDA_FORCE_CUBLAS)
+    return false;
+#else
+    static const bool cached = []() {
+        const char * env = getenv("GGML_CUDA_Q8_0_SOA");
+        if (env == nullptr || std::atoi(env) == 0) {
+            return false;
+        }
+        if (ggml_backend_cuda_get_device_count() != 1) {
+            return false;
+        }
+        const int cc = ggml_cuda_info().devices[0].cc;
+        return GGML_CUDA_CC_IS_NVIDIA(cc) && cc == GGML_CUDA_CC_BLACKWELL;
+    }();
+    return cached;
+#endif
+}
+
+static bool ggml_cuda_soa_stream_capturing(cudaStream_t stream) {
+#if defined(GGML_USE_MUSA)
+    GGML_UNUSED(stream);
+    return false; // SoA is never enabled on MUSA
+#else
+    cudaStreamCaptureStatus status;
+    CUDA_CHECK(cudaStreamIsCapturing(stream, &status));
+    return status != cudaStreamCaptureStatusNone;
+#endif
+}
+
+static bool ggml_cuda_soa_eligible(const ggml_tensor * t) {
+    if (!ggml_cuda_q8_0_soa_enabled()) {
+        return false;
+    }
+    if (t->type != GGML_TYPE_Q8_0 || t->view_src != nullptr || !ggml_is_contiguous(t)) {
+        return false;
+    }
+    if (t->buffer == nullptr || !ggml_backend_buffer_is_cuda(t->buffer) ||
+            ggml_backend_buffer_get_usage(t->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+        return false;
+    }
+    // 2-D matmul weight; K % 256 == 0 keeps every row base 16-byte aligned, KB <= 1024 keeps
+    // the per-row staging smem of the (un)pack kernels <= 34 KiB.
+    const int64_t k = t->ne[0];
+    if (t->ne[1] < 1 || t->ne[2] > 1 || t->ne[3] > 1 || k % 256 != 0 || k / 32 > 1024) {
+        return false;
+    }
+    return true;
+}
+
+#define GGML_CUDA_SOA_MARK ((void *) 1)
+
+bool ggml_cuda_soa_base_marked(const ggml_tensor * t) {
+    const ggml_tensor * base = t->view_src ? t->view_src : t;
+    return base->extra == GGML_CUDA_SOA_MARK;
+}
+
+bool ggml_cuda_tensor_is_soa(const ggml_tensor * t) {
+    if (!ggml_cuda_soa_base_marked(t)) {
+        return false;
+    }
+    const ggml_tensor * base = t->view_src;
+    if (base == nullptr) {
+        return true;
+    }
+    // The SoA readers address a row as its base pointer plus offsets within the row, so a
+    // view is readable only when it starts on a row boundary and keeps the row length and stride.
+    const size_t offs = (const char *) t->data - (const char *) base->data;
+    if (t->type != base->type || t->ne[0] != base->ne[0] || t->nb[1] != base->nb[1] || offs % base->nb[1] != 0) {
+        GGML_ABORT("%s: '%s' is a view of the Q8_0 SoA-repacked tensor '%s' that is not a whole-row view; "
+                   "no CUDA kernel can read it", __func__, t->name, base->name);
+    }
+    return true;
+}
+
+// One block per row: stage the row in shared memory, then write qs contiguous followed by
+// d contiguous. 34*kb bytes staged; kb <= 1024 -> <= 34816 B.
+static __global__ void repack_q8_0_soa_kernel(char * __restrict__ w, const int kb) {
+    const size_t span = (size_t)kb * 34;
+    char * row = w + (size_t)blockIdx.x * span;
+
+    extern __shared__ char smem[];
+    const int nthreads = blockDim.x;
+    for (int i = threadIdx.x; i < kb*34; i += nthreads) {
+        smem[i] = row[i];
+    }
+    __syncthreads();
+
+    // GGUF block i: d at 34*i, qs at 34*i + 2. SoA: qs at 32*b, d at 32*kb + 2*b.
+    const half * sm_h = (const half *) smem;
+    for (int b = threadIdx.x; b < kb; b += nthreads) {
+        const half d = sm_h[17*b];
+        char * qs_dst = row + 32*(size_t)b;
+        for (int j = 0; j < 32; ++j) {
+            qs_dst[j] = smem[34*b + 2 + j];
+        }
+        ((half *)(row + 32*(size_t)kb))[b] = d;
+    }
+}
+
+// Inverse of repack_q8_0_soa_kernel.
+static __global__ void unpack_q8_0_soa_kernel(char * __restrict__ w, const int kb) {
+    const size_t span = (size_t)kb * 34;
+    char * row = w + (size_t)blockIdx.x * span;
+
+    extern __shared__ char smem[];
+    const int nthreads = blockDim.x;
+    for (int i = threadIdx.x; i < kb*34; i += nthreads) {
+        smem[i] = row[i];
+    }
+    __syncthreads();
+
+    const half * sm_d = (const half *) (smem + 32*kb);
+    for (int b = threadIdx.x; b < kb; b += nthreads) {
+        char * blk = row + 34*(size_t)b;
+        *(half *) blk = sm_d[b];
+        for (int j = 0; j < 32; ++j) {
+            blk[2 + j] = smem[32*b + j];
+        }
+    }
+}
+
+bool ggml_cuda_soa_ensure(ggml_backend_cuda_context & ctx, const ggml_tensor * t) {
+    // Views are never repacked: repacking through a view would leave sibling rows of the
+    // base in the old layout.
+    if (t->view_src != nullptr) {
+        return ggml_cuda_tensor_is_soa(t);
+    }
+    if (t->extra == GGML_CUDA_SOA_MARK) {
+        return true;
+    }
+    if (!ggml_cuda_soa_eligible(t)) {
+        return false;
+    }
+    cudaStream_t stream = ctx.stream();
+    // A repack recorded into a CUDA graph would run again on every replay.
+    if (ggml_cuda_soa_stream_capturing(stream)) {
+        return false;
+    }
+    const int kb = (int)(t->ne[0] / 32);
+    repack_q8_0_soa_kernel<<<(unsigned) t->ne[1], 256, (size_t) kb * 34, stream>>>((char *) t->data, kb);
+    CUDA_CHECK(cudaGetLastError());
+    // Once per weight: other streams and contexts that share the weight read it only after
+    // the in-place permutation has finished.
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    const_cast<ggml_tensor *>(t)->extra = GGML_CUDA_SOA_MARK;
+    ggml_cuda_soa_epoch.fetch_add(1, std::memory_order_relaxed);
+    ggml_cuda_soa_count(ctx, GGML_CUDA_SOA_REPACK);
+    return true;
+}
+
+bool ggml_cuda_soa_ensure_same(ggml_backend_cuda_context & ctx, const ggml_tensor * a, const ggml_tensor * b) {
+    const bool ra = ggml_cuda_tensor_is_soa(a) || ggml_cuda_soa_eligible(a);
+    const bool rb = ggml_cuda_tensor_is_soa(b) || ggml_cuda_soa_eligible(b);
+    if (ra && rb) {
+        ggml_cuda_soa_ensure(ctx, a);
+        ggml_cuda_soa_ensure(ctx, b);
+    }
+    return ggml_cuda_soa_base_marked(a) == ggml_cuda_soa_base_marked(b);
+}
+
+int ggml_cuda_soa_prepare_reader(ggml_backend_cuda_context & ctx, const ggml_tensor * src0,
+        const ggml_tensor * gate, const ggml_tensor * ids) {
+    if (ids != nullptr) {
+        if (ggml_cuda_soa_base_marked(src0) || (gate && ggml_cuda_soa_base_marked(gate))) {
+            GGML_ABORT("%s: MUL_MAT_ID weight '%s' holds Q8_0 SoA-repacked bytes; MUL_MAT_ID reads only GGUF Q8_0",
+                       __func__, src0->name);
+        }
+        return 0;
+    }
+    if (gate) {
+        ggml_cuda_soa_ensure_same(ctx, src0, gate);
+    } else {
+        ggml_cuda_soa_ensure(ctx, src0);
+    }
+    const bool soa = ggml_cuda_tensor_is_soa(src0);
+    if (gate && ggml_cuda_tensor_is_soa(gate) != soa) {
+        GGML_ABORT("%s: fused weights '%s' and '%s' differ in Q8_0 SoA layout", __func__, src0->name, gate->name);
+    }
+    return soa ? (int) (src0->ne[0] / 32) : 0;
+}
+
+void ggml_cuda_soa_check_srcs(const ggml_tensor * node) {
+    if (ggml_cuda_soa_base_marked(node)) {
+        GGML_ABORT("%s: %s node '%s' writes into '%s', which holds Q8_0 SoA-repacked bytes",
+                   __func__, ggml_op_desc(node), node->name, (node->view_src ? node->view_src : node)->name);
+    }
+    for (int i = 0; i < GGML_MAX_SRC; ++i) {
+        const ggml_tensor * src = node->src[i];
+        if (src && ggml_cuda_soa_base_marked(src)) {
+            GGML_ABORT("%s: %s node '%s' reads '%s', which holds Q8_0 SoA-repacked bytes; "
+                       "only MUL_MAT and GET_ROWS read that layout", __func__, ggml_op_desc(node), node->name, src->name);
+        }
+    }
+}
+
+static void ggml_cuda_soa_to_gguf_host(const char * soa, char * gguf, int64_t rows, int64_t kb) {
+    const size_t span = (size_t)kb * 34;
+    for (int64_t r = 0; r < rows; ++r) {
+        const char * row_s = soa + (size_t)r * span;
+        char * row_g = gguf + (size_t)r * span;
+        for (int b = 0; b < kb; ++b) {
+            memcpy(row_g + 34*b, row_s + 32*kb + 2*b, 2);
+            memcpy(row_g + 34*b + 2, row_s + 32*b, 32);
+        }
+    }
+}
+
+void ggml_cuda_soa_get_tensor(cudaStream_t stream, const ggml_tensor * t, void * data,
+        size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
+    const ggml_tensor * base = t->view_src ? t->view_src : t;
+    GGML_ASSERT(base->extra == GGML_CUDA_SOA_MARK);
+    if (size == 0 || n_copies == 0) {
+        return;
+    }
+    const size_t row_bytes = base->nb[1];
+    const size_t begin = (size_t) ((const char *) t->data - (const char *) base->data) + offset;
+    const size_t end   = begin + (n_copies - 1)*stride_tensor + size;
+    GGML_ASSERT(end <= ggml_nbytes(base));
+    const size_t r0 = begin / row_bytes;
+    const size_t r1 = (end + row_bytes - 1) / row_bytes;
+    const size_t nbytes = (r1 - r0) * row_bytes;
+
+    std::vector<char> host_soa(nbytes), host_gguf(nbytes);
+    CUDA_CHECK(cudaMemcpyAsync(host_soa.data(), (const char *) base->data + r0*row_bytes, nbytes, cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    ggml_cuda_soa_to_gguf_host(host_soa.data(), host_gguf.data(), (int64_t) (r1 - r0), base->ne[0] / 32);
+    const char * src = host_gguf.data() + (begin - r0*row_bytes);
+    for (size_t i = 0; i < n_copies; ++i) {
+        memcpy((char *) data + i*stride_data, src + i*stride_tensor, size);
+    }
+}
+
+void ggml_cuda_soa_prepare_write(cudaStream_t stream, const ggml_tensor * t, size_t offset, size_t size) {
+    ggml_tensor * base = t->view_src ? t->view_src : const_cast<ggml_tensor *>(t);
+    if (base->extra != GGML_CUDA_SOA_MARK) {
+        return;
+    }
+    const size_t begin = (size_t) ((const char *) t->data - (const char *) base->data) + offset;
+    if (!(begin == 0 && size >= ggml_nbytes(base))) {
+        if (ggml_cuda_soa_stream_capturing(stream)) {
+            GGML_ABORT("%s: partial write to the Q8_0 SoA-repacked tensor '%s' during CUDA graph capture",
+                       __func__, base->name);
+        }
+        const int kb = (int) (base->ne[0] / 32);
+        unpack_q8_0_soa_kernel<<<(unsigned) base->ne[1], 256, (size_t) kb * 34, stream>>>((char *) base->data, kb);
+        CUDA_CHECK(cudaGetLastError());
+    }
+    base->extra = nullptr;
+    ggml_cuda_soa_epoch.fetch_add(1, std::memory_order_relaxed);
+}
+
 static bool ggml_backend_buffer_is_cuda(ggml_backend_buffer_t buffer) {
     return buffer->iface.free_buffer == ggml_backend_cuda_buffer_free_buffer;
 }
@@ -809,6 +1107,7 @@ static void ggml_backend_cuda_buffer_memset_tensor(ggml_backend_buffer_t buffer,
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
     ggml_cuda_set_device(ctx->device);
+    ggml_cuda_soa_prepare_write(cudaStreamPerThread, tensor, offset, size);
     CUDA_CHECK(cudaMemsetAsync((char *) tensor->data + offset, value, size, cudaStreamPerThread));
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
 }
@@ -817,6 +1116,7 @@ static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
     ggml_cuda_set_device(ctx->device);
+    ggml_cuda_soa_prepare_write(cudaStreamPerThread, tensor, offset, size);
     CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cudaStreamPerThread));
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
 }
@@ -825,6 +1125,10 @@ static void ggml_backend_cuda_buffer_get_tensor(ggml_backend_buffer_t buffer, co
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
     ggml_cuda_set_device(ctx->device);
+    if (ggml_cuda_soa_base_marked(tensor)) {
+        ggml_cuda_soa_get_tensor(cudaStreamPerThread, tensor, data, offset, size, 1, 0, 0);
+        return;
+    }
     CUDA_CHECK(cudaMemcpyAsync(data, (const char *) tensor->data + offset, size, cudaMemcpyDeviceToHost, cudaStreamPerThread));
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
 }
@@ -834,6 +1138,7 @@ static void ggml_backend_cuda_buffer_set_tensor_2d(ggml_backend_buffer_t buffer,
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
     ggml_cuda_set_device(ctx->device);
+    ggml_cuda_soa_prepare_write(cudaStreamPerThread, tensor, offset, size);
     CUDA_CHECK(cudaMemcpy2DAsync(
         (char *) tensor->data + offset, stride_tensor, data, stride_data, size, n_copies, cudaMemcpyHostToDevice, cudaStreamPerThread));
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
@@ -844,6 +1149,10 @@ static void ggml_backend_cuda_buffer_get_tensor_2d(ggml_backend_buffer_t buffer,
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
 
     ggml_cuda_set_device(ctx->device);
+    if (ggml_cuda_soa_base_marked(tensor)) {
+        ggml_cuda_soa_get_tensor(cudaStreamPerThread, tensor, data, offset, size, n_copies, stride_tensor, stride_data);
+        return;
+    }
     CUDA_CHECK(cudaMemcpy2DAsync(
         data, stride_data, (const char *) tensor->data + offset, stride_tensor, size, n_copies, cudaMemcpyDeviceToHost, cudaStreamPerThread));
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
@@ -851,6 +1160,10 @@ static void ggml_backend_cuda_buffer_get_tensor_2d(ggml_backend_buffer_t buffer,
 
 static bool ggml_backend_cuda_buffer_cpy_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * src, ggml_tensor * dst) {
     if (ggml_backend_buffer_is_cuda(src->buffer)) {
+        // Repacked tensors go through get_tensor/set_tensor, which convert the layout.
+        if (ggml_cuda_soa_base_marked(src) || ggml_cuda_soa_base_marked(dst)) {
+            return false;
+        }
         ggml_backend_cuda_buffer_context * src_ctx = (ggml_backend_cuda_buffer_context *)src->buffer->context;
         ggml_backend_cuda_buffer_context * dst_ctx = (ggml_backend_cuda_buffer_context *)dst->buffer->context;
         // compare the backing physical devices: distinct virtual devices may share one physical GPU,
@@ -2059,12 +2372,35 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     const bool bad_padding_clear = ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE
         && ggml_nbytes(src0) != ggml_backend_buffer_get_alloc_size(src0->buffer, src0) && src0->view_src;
     if (bad_padding_clear || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
+        if (ggml_cuda_soa_base_marked(src0)) {
+            GGML_ABORT("%s: '%s' holds Q8_0 SoA-repacked bytes, but %s/%s inputs need the cuBLAS path, which reads GGUF",
+                       __func__, src0->name, ggml_type_name(src1->type), ggml_type_name(dst->type));
+        }
         ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
         return;
     }
 
     const int cc        = ggml_cuda_info().devices[ctx.device].cc;
     const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
+
+    // Lazy Q8_0 SoA repack, only when an arm below that reads the SoA layout will run
+    // (MMVQ, MMQ, the SoA GEMM). The repack refuses everything but single-GPU sm_120
+    // contiguous 2-D Q8_0 weight tensors with K % 256 == 0.
+    const bool use_mmvq = ggml_cuda_should_use_mmvq(src0->type, cc, ne11);
+    const bool use_mmq  = ggml_cuda_should_use_mmq(src0->type, cc, ne11, /*n_experts =*/ 0);
+    if (use_mmvq || use_mmq) {
+        ggml_cuda_soa_ensure(ctx, src0);
+    }
+
+    // SoA GEMM (sm_120 prefill): Q8_0 SoA-repacked weight at prefill-size ubatches.
+    // Not bitwise (same int8 dots as MMQ, different fp32 rounding points); every
+    // other case keeps MMQ. Capture-safe exactly like the MMQ arm it replaces: the quantize,
+    // GEMM and reduce launches are pure functions of the input pointers, and the repack
+    // above is refused while the stream captures.
+    if (ggml_cuda_should_use_mmq_soa_gemm(src0, src1, dst, ne11)) {
+        ggml_cuda_mul_mat_soa_gemm(ctx, src0, src1, dst);
+        return;
+    }
 
     if (ggml_cuda_should_use_mmvf(src0->type, cc, src0->ne, src0->nb, ne11)) {
         // The custom F16 vector kernel can be used over batched cuBLAS GEMM.
@@ -2090,13 +2426,17 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         ggml_cuda_mul_mat_f(ctx, src0, src1, nullptr, dst);
         return;
     }
-    if (ggml_cuda_should_use_mmvq(src0->type, cc, ne11)) {
+    if (use_mmvq) {
         ggml_cuda_mul_mat_vec_q(ctx, src0, src1, nullptr, dst);
         return;
     }
-    if (ggml_cuda_should_use_mmq(src0->type, cc, ne11, /*n_experts =*/ 0)) {
+    if (use_mmq) {
         ggml_cuda_mul_mat_q(ctx, src0, src1, nullptr, dst);
         return;
+    }
+    if (ggml_cuda_soa_base_marked(src0)) {
+        GGML_ABORT("%s: '%s' holds Q8_0 SoA-repacked bytes, but this shape needs the cuBLAS path, which reads GGUF",
+                   __func__, src0->name);
     }
     ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
 }
@@ -2294,6 +2634,22 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
 }
 
 static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst) {
+    if (ggml_cuda_soa_layout_epoch() != 0) {
+        switch (dst->op) {
+            case GGML_OP_NONE:
+            case GGML_OP_RESHAPE:
+            case GGML_OP_VIEW:
+            case GGML_OP_PERMUTE:
+            case GGML_OP_TRANSPOSE:
+            case GGML_OP_MUL_MAT:
+            case GGML_OP_GET_ROWS:
+                break;
+            default:
+                ggml_cuda_soa_check_srcs(dst);
+                break;
+        }
+    }
+
     switch (dst->op) {
         case GGML_OP_ARGMAX:
             ggml_cuda_argmax(ctx, dst);
@@ -2671,6 +3027,7 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
 
+    ggml_cuda_soa_prepare_write(cuda_ctx->stream(), tensor, offset, size);
     CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cuda_ctx->stream()));
 }
 
@@ -2679,6 +3036,12 @@ static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggm
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
+
+    if (ggml_cuda_soa_base_marked(tensor)) {
+        // synchronous host conversion: data is valid on return
+        ggml_cuda_soa_get_tensor(cuda_ctx->stream(), tensor, data, offset, size, 1, 0, 0);
+        return;
+    }
 
     CUDA_CHECK(cudaMemcpyAsync(data, (const char *) tensor->data + offset, size, cudaMemcpyDeviceToHost, cuda_ctx->stream()));
 }
@@ -2690,6 +3053,7 @@ static void ggml_backend_cuda_set_tensor_2d_async(ggml_backend_t backend, struct
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
 
+    ggml_cuda_soa_prepare_write(cuda_ctx->stream(), tensor, offset, size);
     CUDA_CHECK(cudaMemcpy2DAsync(
         (char *) tensor->data + offset, stride_tensor, data, stride_data, size, n_copies, cudaMemcpyHostToDevice, cuda_ctx->stream()));
 }
@@ -2701,6 +3065,11 @@ static void ggml_backend_cuda_get_tensor_2d_async(ggml_backend_t backend, const 
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
 
+    if (ggml_cuda_soa_base_marked(tensor)) {
+        // synchronous host conversion: data is valid on return
+        ggml_cuda_soa_get_tensor(cuda_ctx->stream(), tensor, data, offset, size, n_copies, stride_tensor, stride_data);
+        return;
+    }
     CUDA_CHECK(cudaMemcpy2DAsync(
         data, stride_data, (const char *) tensor->data + offset, stride_tensor, size, n_copies, cudaMemcpyDeviceToHost, cuda_ctx->stream()));
 }
@@ -2714,6 +3083,11 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
     }
 
     if (!ggml_backend_buffer_is_cuda(buf_src) || !ggml_backend_buffer_is_cuda(buf_dst)) {
+        return false;
+    }
+
+    // a raw copy would move SoA bytes as GGUF; the synchronous fallback converts
+    if (ggml_cuda_soa_base_marked(src) || ggml_cuda_soa_base_marked(dst)) {
         return false;
     }
 
@@ -2816,12 +3190,15 @@ static const void * ggml_cuda_graph_get_key(ggml_cgraph * cgraph) {
 }
 
 static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph) {
-    bool res = false;
-
     const void * graph_key = ggml_cuda_graph_get_key(cgraph);
     ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
 
-    if (cgraph->uid != 0 &&
+    // a Q8_0 SoA repack or un-repack changes which kernels read a weight
+    const uint64_t soa_epoch = ggml_cuda_soa_layout_epoch();
+    bool res = graph->soa_epoch != soa_epoch;
+    graph->soa_epoch = soa_epoch;
+
+    if (!res && cgraph->uid != 0 &&
         cgraph->uid == graph->uid) {
         GGML_LOG_DEBUG("CUDA Graph id %zu reused\n", cgraph->uid);
         GGML_ASSERT((int)graph->node_props.size() == cgraph->n_nodes);
@@ -3923,6 +4300,16 @@ static bool ggml_cuda_can_fuse_add_rms_norm(const ggml_cgraph * cgraph, int i) {
 // try_fuse result: node i fully handled (by a launch or by elision) and no further nodes consumed
 static constexpr int GGML_CUDA_FUSE_NODE_ELIDED = -1;
 
+// Fused gate/up readers (MMVQ, MMQ) read both weights through one layout, and MUL_MAT_ID
+// never reads the Q8_0 SoA layout: fuse only when the two weights end up in the same layout.
+static bool ggml_cuda_soa_fusable(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * gate,
+        const ggml_tensor * ids) {
+    if (ids != nullptr) {
+        return !ggml_cuda_soa_base_marked(src0) && !ggml_cuda_soa_base_marked(gate);
+    }
+    return ggml_cuda_soa_ensure_same(ctx, src0, gate);
+}
+
 static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
 
     static bool disable_fusion = getenv("GGML_CUDA_DISABLE_FUSION") != nullptr && std::atoi(getenv("GGML_CUDA_DISABLE_FUSION"));
@@ -4022,16 +4409,45 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         if (ok && ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU }, { i + 2 }) &&
                 ggml_cuda_check_fusion_memory_ranges(cgraph, i, 3, glu_out, 1) &&
                 ggml_cuda_should_fuse_mul_mat_q(up, gate, glu)) {
+            // Routing precedence (SoA line): Q8_0 weights that pass the SoA GEMM
+            // gate run the SoA pair + GLU arms instead of the fused MMQ kernel, so the
+            // SoA line owns every qualifying Q8_0 prefill shape; the fused MMQ path (and
+            // everything else) is untouched when the SoA gate does not apply.
+            // same input-overlap guard as the MUL_MAT+MUL_MAT pair fusion below:
+            // the pair arm writes both MUL_MAT outputs, not just the GLU output
+            auto overlaps_input = [&](const ggml_tensor * output) {
+                const uintptr_t src_begin = (uintptr_t) up->src[1]->data;
+                const uintptr_t dst_begin = (uintptr_t) output->data;
+                return src_begin < dst_begin + ggml_nbytes(output) && dst_begin < src_begin + ggml_nbytes(up->src[1]);
+            };
+            // SoA pair arm constraints from the MUL_MAT+MUL_MAT fusion below: plain 2-D
+            // contiguous f32 input (the fixture-B X quantizer reads it row-major).
+            const ggml_tensor * soa_input = up->src[1];
+            const bool soa_input_ok = soa_input->type == GGML_TYPE_F32 && ggml_is_contiguous(soa_input) &&
+                soa_input->ne[2] == 1 && soa_input->ne[3] == 1 && soa_input->ne[0] % 32 == 0;
+            if (soa_input_ok && ggml_cuda_soa_gemm_shape_ok(gate->src[0], up->src[1]->ne[1]) &&
+                    ggml_cuda_soa_gemm_shape_ok(up->src[0], up->src[1]->ne[1]) &&
+                    !overlaps_input(up) && !overlaps_input(gate) &&
+                    ggml_cuda_soa_ensure_same(*cuda_ctx, gate->src[0], up->src[0]) &&
+                    ggml_cuda_tensor_is_soa(up->src[0])) {
+                // The SoA pair arm consumes the two MUL_MAT nodes; the GLU node at
+                // i + 2 still runs through the normal op path on the pair outputs.
+                ggml_cuda_mul_mat_soa_gemm_pair(*cuda_ctx, up->src[0], gate->src[0], up->src[1], up, gate);
+                return 1;
+            }
             const ggml_tensor * src0 = up->src[0];
             const ggml_tensor * src1 = up->src[1];
             const ggml_tensor * ids  = up->src[2];
-            ggml_cuda_mm_fusion_args_host fusion_data{};
-            fusion_data.gate      = gate->src[0];
-            fusion_data.glu_op    = ggml_get_glu_op(glu);
-            fusion_data.glu_limit = ggml_get_op_params_f32(glu, 3);
+            // the fused kernel reads both weights through one layout
+            if (ggml_cuda_soa_ensure_same(*cuda_ctx, src0, gate->src[0])) {
+                ggml_cuda_mm_fusion_args_host fusion_data{};
+                fusion_data.gate      = gate->src[0];
+                fusion_data.glu_op    = ggml_get_glu_op(glu);
+                fusion_data.glu_limit = ggml_get_op_params_f32(glu, 3);
 
-            ggml_cuda_mul_mat_q(*cuda_ctx, src0, src1, ids, glu, &fusion_data);
-            return 2;
+                ggml_cuda_mul_mat_q(*cuda_ctx, src0, src1, ids, glu, &fusion_data);
+                return 2;
+            }
         }
     }
 
@@ -4069,6 +4485,17 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 eligible(node) && eligible(second) && !overlaps_input(node) && !overlaps_input(second) &&
                 ggml_can_fuse_subgraph(cgraph, i, {GGML_OP_MUL_MAT, GGML_OP_MUL_MAT}, {i, i + 1}) &&
                 ggml_cuda_check_fusion_memory_ranges(cgraph, i, 2, out_nodes, 2)) {
+            // SoA-GEMM pair arm (sm_120 prefill): both weights shape-eligible for the
+            // fixture-B GEMM -> repack now (lazy repack has not run yet on the fusion
+            // path) and serve the pair from the SoA GEMM, X quantized once for the shared
+            // input. Otherwise the MMQ pair fusion keeps the pair (runnable twin).
+            if (ggml_cuda_soa_gemm_shape_ok(node->src[0], input->ne[1]) &&
+                    ggml_cuda_soa_gemm_shape_ok(second->src[0], input->ne[1]) &&
+                    ggml_cuda_soa_ensure_same(*cuda_ctx, node->src[0], second->src[0]) &&
+                    ggml_cuda_tensor_is_soa(node->src[0])) {
+                ggml_cuda_mul_mat_soa_gemm_pair(*cuda_ctx, node->src[0], second->src[0], input, node, second);
+                return 1;
+            }
             ggml_cuda_mul_mat_q_pair(*cuda_ctx, node, second);
             return 1;
         }
@@ -4105,6 +4532,15 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 !ggml_cuda_should_use_mmvq(weight->type, cc, node->ne[1]) &&
                 ggml_cuda_should_use_mmq(weight->type, cc, node->ne[1], 0) &&
                 ggml_cuda_check_fusion_memory_ranges(cgraph, i, 2, out_nodes, 1)) {
+            // SoA-GEMM swiglu arm (sm_120 prefill): ffn_down shape-eligible for the
+            // fixture-B GEMM -> repack now and serve GLU(swiglu) -> down from the SoA GEMM,
+            // silu(gate)*up folded into the X quantizer with the fused MMQ path's math.
+            // Otherwise the MMQ swiglu fusion keeps the pair (runnable twin).
+            if (ggml_cuda_soa_gemm_shape_ok(weight, node->ne[1]) &&
+                    ggml_cuda_soa_ensure(*cuda_ctx, weight)) {
+                ggml_cuda_mul_mat_soa_gemm_swiglu(*cuda_ctx, weight, node, mm);
+                return 1;
+            }
             ggml_cuda_mul_mat_q_swiglu(*cuda_ctx, weight, node, mm);
             return 1;
         }
@@ -4496,7 +4932,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 fusion_data.gate_scale = gate_scale;
                 fusion_data.glu_op     = ggml_get_glu_op(glu);
 
-                if (ggml_cuda_should_fuse_mul_mat_vec_q(up_n)) {
+                if (ggml_cuda_should_fuse_mul_mat_vec_q(up_n) && ggml_cuda_soa_fusable(*cuda_ctx, src0, gate_n->src[0], ids)) {
                     ggml_cuda_mul_mat_vec_q(*cuda_ctx, src0, src1, ids, cgraph->nodes[glu_idx], &fusion_data);
                     fused_mul_mat_vec = true;
                     fused_node_count  = n_ops;
@@ -4589,7 +5025,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 fusion_data.gate_scale = gate_scale;
                 fusion_data.glu_op     = ggml_get_glu_op(glu);
 
-                if (ggml_cuda_should_fuse_mul_mat_vec_q(up_n)) {
+                if (ggml_cuda_should_fuse_mul_mat_vec_q(up_n) && ggml_cuda_soa_fusable(*cuda_ctx, src0, gate_n->src[0], ids)) {
                     ggml_cuda_mul_mat_vec_q(*cuda_ctx, src0, src1, ids, cgraph->nodes[glu_idx], &fusion_data);
                     fused_mul_mat_vec = true;
                     fused_node_count  = n_ops;
@@ -4651,7 +5087,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 break;
             }
 
-            if (ggml_cuda_should_fuse_mul_mat_vec_q(up_n)) {
+            if (ggml_cuda_should_fuse_mul_mat_vec_q(up_n) && ggml_cuda_soa_fusable(*cuda_ctx, src0, gate_n->src[0], ids)) {
                 ggml_cuda_mm_fusion_args_host fusion_data{};
                 fusion_data.gate      = gate_n->src[0];
                 fusion_data.x_bias    = up_bias_tensor;
@@ -4690,7 +5126,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 break;
             }
 
-            if (ggml_cuda_should_fuse_mul_mat_vec_q(up)) {
+            if (ggml_cuda_should_fuse_mul_mat_vec_q(up) && ggml_cuda_soa_fusable(*cuda_ctx, src0, gate->src[0], ids)) {
                 ggml_cuda_mm_fusion_args_host fusion_data{};
                 fusion_data.gate   = gate->src[0];
                 fusion_data.glu_op = ggml_get_glu_op(glu);
@@ -4701,7 +5137,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 break;
             }
 
-            if (ggml_cuda_should_fuse_mul_mat_q(up, gate, glu)) {
+            if (ggml_cuda_should_fuse_mul_mat_q(up, gate, glu) && ggml_cuda_soa_fusable(*cuda_ctx, src0, gate->src[0], ids)) {
                 ggml_cuda_mm_fusion_args_host fusion_data{};
                 fusion_data.gate      = gate->src[0];
                 fusion_data.glu_op    = ggml_get_glu_op(glu);
@@ -5007,6 +5443,13 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 sf.ne11 = 0;
                 cuda_ctx->shared_f16_convert_generation++;
 
+                auto & sx = cuda_ctx->soa_x_quant;
+                sx.src1 = nullptr;
+                sx.src1_data = nullptr;
+                sx.ne10 = 0;
+                sx.ne11 = 0;
+                cuda_ctx->soa_x_quant_generation++;
+
                 // Record which src1 tensors feed two or more MUL_MATs (gate/up, q/k/v, ...);
                 // single-consumer inputs such as the ffn_down activation are converted per op
                 // and never occupy the cache. Only prefill-sized graphs are scanned: the first
@@ -5153,6 +5596,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 if (cuda_ctx->shared_f16_convert.invalidates(node)) {
                     cuda_ctx->shared_f16_convert.invalidate();
                 }
+                if (cuda_ctx->soa_x_quant.invalidates(node)) {
+                    cuda_ctx->soa_x_quant.invalidate();
+                }
 
                 int nodes_to_skip = ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
 
@@ -5187,6 +5633,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                         }
                         if (cuda_ctx->shared_f16_convert.invalidates(cgraph->nodes[j])) {
                             cuda_ctx->shared_f16_convert.invalidate();
+                        }
+                        if (cuda_ctx->soa_x_quant.invalidates(cgraph->nodes[j])) {
+                            cuda_ctx->soa_x_quant.invalidate();
                         }
                     }
                     i += nodes_to_skip;
@@ -6538,8 +6987,27 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t 
     GGML_UNUSED(reg);
 }
 
+// Test hook (test-backend-ops): how often the Q8_0 SoA path `name` (see
+// ggml_cuda_soa_counter_names) ran on this backend; -1 when the SoA path is disabled,
+// the backend is not CUDA or the name is unknown.
+static int64_t ggml_backend_cuda_soa_counter(ggml_backend_t backend, const char * name) {
+    if (!ggml_cuda_q8_0_soa_enabled() || !ggml_backend_is_cuda(backend)) {
+        return -1;
+    }
+    const ggml_backend_cuda_context * ctx = (const ggml_backend_cuda_context *) backend->context;
+    for (int i = 0; i < GGML_CUDA_SOA_COUNTER_COUNT; ++i) {
+        if (strcmp(name, ggml_cuda_soa_counter_names[i]) == 0) {
+            return ctx->soa_counters[i];
+        }
+    }
+    return -1;
+}
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
+    if (strcmp(name, "ggml_backend_cuda_soa_counter") == 0) {
+        return (void *)ggml_backend_cuda_soa_counter;
+    }
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
         return (void *)ggml_backend_cuda_comm_init;
     }

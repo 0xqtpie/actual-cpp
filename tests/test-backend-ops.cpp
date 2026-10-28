@@ -1125,6 +1125,19 @@ static void print_test_result_locked(printer * output_printer, const test_result
     output_printer->print_test_result(result);
 }
 
+// Count of runs of the CUDA Q8_0 SoA path `name` on backend, or -1 when the backend has
+// no enabled SoA path (not CUDA, not sm_120, GGML_CUDA_Q8_0_SOA unset).
+static int64_t soa_path_counter(ggml_backend_t backend, const char * name) {
+    ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    if (reg == nullptr) {
+        return -1;
+    }
+    using soa_counter_t = int64_t (*)(ggml_backend_t, const char *);
+    auto fn = (soa_counter_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_soa_counter");
+    return fn ? fn(backend, name) : -1;
+}
+
 struct test_case {
     virtual ~test_case() {}
 
@@ -1221,6 +1234,16 @@ struct test_case {
     // backend has warmed up and captured a CUDA graph, so the compared compute replays it on new inputs.
     virtual int graph_replay_reps() { return 0; }
     virtual bool use_weight_context() { return false; }
+    // CUDA Q8_0 SoA paths (counter names of ggml_backend_cuda_soa_counter) that must run on
+    // backend1 during this case. Without an enabled SoA path the case is not supported.
+    virtual std::vector<std::string> soa_paths() { return {}; }
+    // Runs after the backend comparison with the backend1 tensors (and gf) still allocated.
+    virtual bool post_compute_check(ggml_backend_t backend, ggml_context * ctx, ggml_context * ctx_weights) {
+        GGML_UNUSED(backend);
+        GGML_UNUSED(ctx);
+        GGML_UNUSED(ctx_weights);
+        return true;
+    }
 
     ggml_cgraph * gf = nullptr;
     ggml_cgraph * gb = nullptr;
@@ -1376,6 +1399,19 @@ struct test_case {
             return test_status_t::NOT_SUPPORTED;
         }
 
+        const std::vector<std::string> required_soa_paths = soa_paths();
+        std::vector<int64_t> soa_before;
+        for (const std::string & path : required_soa_paths) {
+            const int64_t count = soa_path_counter(backend1, path.c_str());
+            if (count < 0) {
+                test_result result(ggml_backend_name(backend1), current_op_name, vars(), "test", false, false,
+                                   "Q8_0 SoA path disabled: needs CUDA sm_120 and GGML_CUDA_Q8_0_SOA=1");
+                print_test_result_locked(output_printer, result);
+                return test_status_t::NOT_SUPPORTED;
+            }
+            soa_before.push_back(count);
+        }
+
         // post-graph sentinel
         add_sentinel(ctx.get());
         if (ctx_weights) {
@@ -1508,8 +1544,17 @@ struct test_case {
                                                                run_whole_graph() ? fused_nodes_to_verify.data() : nullptr,
                                                                fused_nodes_to_verify.size());
 
+        bool soa_ok = true;
+        for (size_t i = 0; i < required_soa_paths.size(); ++i) {
+            if (soa_path_counter(backend1, required_soa_paths[i].c_str()) <= soa_before[i]) {
+                printf("[Q8_0 SoA path '%s' did not run] ", required_soa_paths[i].c_str());
+                soa_ok = false;
+            }
+        }
+        const bool post_ok = post_compute_check(backend1, ctx.get(), ctx_weights.get());
+
         // Create test result
-        bool        test_passed = ud.ok && cmp_ok;
+        bool        test_passed = ud.ok && cmp_ok && soa_ok && post_ok;
         std::string error_msg   = test_passed ? "" : (!cmp_ok ? "compare failed" : "test failed");
         test_result result(ggml_backend_name(backend1), current_op_name, vars(), "test", supported, test_passed,
                            error_msg);
@@ -5084,7 +5129,478 @@ struct test_mul_mat_shared_input_replay : public test_case {
     }
 };
 
-// shared input across multiple consumers with different quantized weight types
+// Q8_0 SoA weight layout (CUDA, sm_120, GGML_CUDA_Q8_0_SOA=1; ggml-cuda/soa.cuh).
+//
+// The CUDA backend repacks a contiguous Q8_0 weight in a USAGE_WEIGHTS buffer into a per-row
+// SoA layout on the first MUL_MAT that reads it. Every case below names the SoA paths it
+// must exercise (soa_paths): it fails when one of them did not run, and it is reported as
+// not supported when the backend has no enabled SoA path, so it cannot pass vacuously.
+
+// Fills w with the Q8_0 quantization of a fixed pseudo-random n x k matrix (seed picks it).
+static std::vector<uint8_t> soa_test_q8_0_bytes(int64_t n, int64_t k, unsigned seed) {
+    std::vector<float> wf((size_t) n * k);
+    std::uniform_real_distribution<float> distribution(-1.0f, 1.0f);
+    std::default_random_engine gen(seed);
+    for (auto & v : wf) {
+        v = distribution(gen);
+    }
+    std::vector<uint8_t> wq(ggml_row_size(GGML_TYPE_Q8_0, k) * n);
+    ggml_quantize_chunk(GGML_TYPE_Q8_0, wf.data(), wq.data(), 0, n, k, nullptr);
+    return wq;
+}
+
+// Largest absolute difference: the bitwise cases compare an all-zero reference, whose
+// NMSE would be 0/0.
+static double soa_test_max_abs_diff(const float * a, const float * b, size_t n) {
+    double max_abs = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        max_abs = std::max(max_abs, fabs((double) a[i] - (double) b[i]));
+    }
+    return max_abs;
+}
+
+// SoA readers (MMVQ for t <= 8, MMQ otherwise) against the GGUF readers, bit for bit: the
+// same product through w_plain (repacked) and through a row view of a byte-identical
+// GGUF base (views are never repacked), subtracted.
+struct test_mul_mat_q8_0_soa_bitwise : public test_case {
+    const int64_t n; // output columns per weight
+    const int64_t k; // reduction dim (must be a multiple of 256 for the repack)
+    const int64_t t; // input rows (1..8 -> MMVQ, >=9 -> MMQ on sm_120)
+
+    std::string vars() override {
+        return VARS_TO_STR3(n, k, t);
+    }
+
+    double max_nmse_err() override {
+        return 0.0;
+    }
+
+    double err(const float * a, const float * b, size_t n) override {
+        return soa_test_max_abs_diff(a, b, n);
+    }
+
+    uint64_t op_flops(ggml_tensor * tensor) override {
+        GGML_UNUSED(tensor);
+        return 2 * 2 * n * k * t;
+    }
+
+    test_mul_mat_q8_0_soa_bitwise(int64_t n = 1024, int64_t k = 5120, int64_t t = 1)
+        : n(n), k(k), t(t) {}
+
+    bool use_weight_context() override { return true; }
+
+    std::vector<std::string> soa_paths() override {
+        return { "repack", t <= 8 ? "mmvq" : "mmq" };
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        const std::vector<uint8_t> wq = soa_test_q8_0_bytes(n, k, 1234);
+        if (ggml_tensor * a = ggml_get_tensor(ctx, "a")) {
+            init_tensor_uniform(a);
+        }
+        if (ggml_tensor * w_plain = ggml_get_tensor(ctx, "w_plain")) {
+            ggml_backend_tensor_set(w_plain, wq.data(), 0, wq.size());
+        }
+        // the view skips the last 32 rows of w_base, which never enter the product
+        if (ggml_tensor * w_base = ggml_get_tensor(ctx, "w_base")) {
+            std::vector<uint8_t> wbq(ggml_nbytes(w_base), 0);
+            memcpy(wbq.data(), wq.data(), wq.size());
+            ggml_backend_tensor_set(w_base, wbq.data(), 0, wbq.size());
+        }
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        GGML_UNUSED(ctx);
+        GGML_ABORT("needs the weight context");
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, t);
+        ggml_set_name(a, "a");
+
+        ggml_tensor * w_plain = ggml_new_tensor_2d(ctx_weights, GGML_TYPE_Q8_0, k, n);
+        ggml_set_name(w_plain, "w_plain");
+
+        ggml_tensor * w_base = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, k, n + 32);
+        ggml_set_name(w_base, "w_base");
+        ggml_tensor * w_view = ggml_view_2d(ctx, w_base, k, n, w_base->nb[1], 0);
+        ggml_set_name(w_view, "w_view");
+
+        ggml_tensor * y1 = ggml_mul_mat(ctx, w_plain, a);
+        ggml_set_name(y1, "y1");
+        ggml_tensor * y2 = ggml_mul_mat(ctx, w_view, a);
+        ggml_set_name(y2, "y2");
+
+        ggml_tensor * out = ggml_sub(ctx, y1, y2);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string op_desc(ggml_tensor * tensor) override {
+        GGML_UNUSED(tensor);
+        return ggml_op_name(GGML_OP_MUL_MAT);
+    }
+};
+
+// SoA GEMM (mmq-soa-gemm.cu) against the CPU reference. t >= 2048 with t % 128 == 0 selects
+// the GEMM (sliced in 2048-token pieces above 2048, split-K for narrow outputs such as
+// n = 1024); any other t reads the repacked weight through the SoA MMQ loader. The GEMM
+// computes MMQ's int32 per-32 dots and differs only in the fp32 accumulation order.
+struct test_mul_mat_q8_0_soa_gemm : public test_case {
+    const int64_t n; // weight rows (output columns); multiple of 256 for the GEMM
+    const int64_t k; // reduction dim; multiple of 512 for the GEMM
+    const int64_t t; // tokens
+
+    std::string vars() override {
+        return VARS_TO_STR3(n, k, t);
+    }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    uint64_t op_flops(ggml_tensor * tensor) override {
+        GGML_UNUSED(tensor);
+        return 2 * n * k * t;
+    }
+
+    test_mul_mat_q8_0_soa_gemm(int64_t n = 5120, int64_t k = 5120, int64_t t = 2048)
+        : n(n), k(k), t(t) {}
+
+    bool use_weight_context() override { return true; }
+
+    std::vector<std::string> soa_paths() override {
+        return { "repack", t >= 2048 && t % 128 == 0 ? "gemm" : "mmq" };
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        GGML_UNUSED(ctx);
+        GGML_ABORT("needs the weight context");
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, t);
+        ggml_set_name(a, "a");
+        ggml_tensor * w = ggml_new_tensor_2d(ctx_weights, GGML_TYPE_Q8_0, k, n);
+        ggml_set_name(w, "w");
+        ggml_tensor * out = ggml_mul_mat(ctx, w, a);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    std::string op_desc(ggml_tensor * tensor) override {
+        GGML_UNUSED(tensor);
+        return ggml_op_name(GGML_OP_MUL_MAT);
+    }
+};
+
+// SoA GEMM batch invariance: the last 3072 of 4096 tokens computed as a 3072-token batch
+// (a 2048 slice and a 1024 tail) must equal, bit for bit, the same rows of the 4096-token
+// batch (two 2048 slices). n = 1024, k = 5120 picks a split-K count that depends on the
+// slice size, so the tail must use the full slice's count.
+struct test_mul_mat_q8_0_soa_batch_invariance : public test_case {
+    const int64_t n;
+    const int64_t k;
+
+    std::string vars() override {
+        return VARS_TO_STR2(n, k);
+    }
+
+    double max_nmse_err() override {
+        return 0.0;
+    }
+
+    double err(const float * a, const float * b, size_t n) override {
+        return soa_test_max_abs_diff(a, b, n);
+    }
+
+    test_mul_mat_q8_0_soa_batch_invariance(int64_t n = 1024, int64_t k = 5120) : n(n), k(k) {}
+
+    bool use_weight_context() override { return true; }
+
+    std::vector<std::string> soa_paths() override {
+        return { "gemm" };
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        GGML_UNUSED(ctx);
+        GGML_ABORT("needs the weight context");
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        const int64_t t = 4096, skip = 1024;
+        ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, t);
+        ggml_set_name(a, "a");
+        ggml_tensor * w = ggml_new_tensor_2d(ctx_weights, GGML_TYPE_Q8_0, k, n);
+        ggml_set_name(w, "w");
+
+        ggml_tensor * y_full = ggml_mul_mat(ctx, w, a);
+        ggml_set_name(y_full, "y_full");
+        ggml_tensor * a_tail = ggml_view_2d(ctx, a, k, t - skip, a->nb[1], skip*a->nb[1]);
+        ggml_set_name(a_tail, "a_tail");
+        ggml_tensor * y_tail = ggml_mul_mat(ctx, w, a_tail);
+        ggml_set_name(y_tail, "y_tail");
+
+        ggml_tensor * y_full_tail = ggml_view_2d(ctx, y_full, n, t - skip, y_full->nb[1], skip*y_full->nb[1]);
+        ggml_set_name(y_full_tail, "y_full_tail");
+        ggml_tensor * out = ggml_sub(ctx, y_full_tail, y_tail);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string op_desc(ggml_tensor * tensor) override {
+        GGML_UNUSED(tensor);
+        return ggml_op_name(GGML_OP_MUL_MAT);
+    }
+};
+
+// FFN block on Q8_0 SoA weights: gate/up on one input, swiglu, down. On CUDA the gate/up
+// pair and the swiglu -> down pair fuse; t picks the readers: t == 1 the fused-gate MMVQ,
+// 2..8 plain MMVQ, t < 2048 the fused-gate MMQ (which needs a row count that fills the SMs,
+// e.g. n_ff = 12032 on 188 SMs), t >= 2048 the SoA GEMM pair and swiglu arms.
+struct test_mul_mat_q8_0_soa_ffn : public test_case {
+    const int64_t n_embd;
+    const int64_t n_ff;
+    const int64_t t;
+
+    std::string vars() override {
+        return VARS_TO_STR3(n_embd, n_ff, t);
+    }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    test_mul_mat_q8_0_soa_ffn(int64_t n_embd, int64_t n_ff, int64_t t) : n_embd(n_embd), n_ff(n_ff), t(t) {}
+
+    bool use_weight_context() override { return true; }
+
+    std::vector<std::string> soa_paths() override {
+        if (t == 1) {
+            return { "repack", "mmvq_gate", "mmvq" };
+        }
+        if (t <= 8) {
+            return { "repack", "mmvq" };
+        }
+        if (t < 2048) {
+            return { "repack", "mmq_gate", "mmq" };
+        }
+        return { "repack", "gemm_pair", "gemm_swiglu" };
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        GGML_UNUSED(ctx);
+        GGML_ABORT("needs the weight context");
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, t);
+        ggml_set_name(x, "x");
+        ggml_tensor * w_gate = ggml_new_tensor_2d(ctx_weights, GGML_TYPE_Q8_0, n_embd, n_ff);
+        ggml_set_name(w_gate, "w_gate");
+        ggml_tensor * w_up = ggml_new_tensor_2d(ctx_weights, GGML_TYPE_Q8_0, n_embd, n_ff);
+        ggml_set_name(w_up, "w_up");
+        ggml_tensor * w_down = ggml_new_tensor_2d(ctx_weights, GGML_TYPE_Q8_0, n_ff, n_embd);
+        ggml_set_name(w_down, "w_down");
+
+        ggml_tensor * gate = ggml_mul_mat(ctx, w_gate, x);
+        ggml_set_name(gate, "gate");
+        ggml_tensor * up = ggml_mul_mat(ctx, w_up, x);
+        ggml_set_name(up, "up");
+        ggml_tensor * h = ggml_swiglu_split(ctx, gate, up);
+        ggml_set_name(h, "h");
+        ggml_tensor * out = ggml_mul_mat(ctx, w_down, h);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string op_desc(ggml_tensor * tensor) override {
+        GGML_UNUSED(tensor);
+        return ggml_op_name(GGML_OP_MUL_MAT);
+    }
+};
+
+// GET_ROWS from a Q8_0 weight that a MUL_MAT earlier in the same graph repacked: the SoA
+// get_rows kernel must return the same rows as the CPU reads from the GGUF bytes.
+struct test_get_rows_q8_0_soa : public test_case {
+    const int64_t n;
+    const int64_t k;
+    const int64_t n_rows;
+
+    std::string vars() override {
+        return VARS_TO_STR3(n, k, n_rows);
+    }
+
+    test_get_rows_q8_0_soa(int64_t n = 512, int64_t k = 1024, int64_t n_rows = 7) : n(n), k(k), n_rows(n_rows) {}
+
+    bool use_weight_context() override { return true; }
+
+    std::vector<std::string> soa_paths() override {
+        return { "repack", "get_rows" };
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type == GGML_TYPE_I32) {
+                std::vector<int32_t> ids(ggml_nelements(t));
+                for (size_t i = 0; i < ids.size(); ++i) {
+                    ids[i] = (int32_t) ((i * 37 + 5) % n);
+                }
+                ggml_backend_tensor_set(t, ids.data(), 0, ids.size() * sizeof(int32_t));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        GGML_UNUSED(ctx);
+        GGML_ABORT("needs the weight context");
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        ggml_tensor * w = ggml_new_tensor_2d(ctx_weights, GGML_TYPE_Q8_0, k, n);
+        ggml_set_name(w, "w");
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, 1);
+        ggml_set_name(x, "x");
+        ggml_tensor * ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_rows);
+        ggml_set_name(ids, "ids");
+
+        // the MUL_MAT (which repacks w) runs before the GET_ROWS
+        ggml_tensor * y = ggml_mul_mat(ctx, w, x);
+        ggml_set_name(y, "y");
+        if (gf) {
+            ggml_build_forward_expand(gf, y);
+        }
+
+        ggml_tensor * rows = ggml_get_rows(ctx, w, ids);
+        ggml_set_name(rows, "rows");
+        ggml_tensor * out = ggml_add(ctx, rows, ggml_sum(ctx, y));
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string op_desc(ggml_tensor * tensor) override {
+        GGML_UNUSED(tensor);
+        return ggml_op_name(GGML_OP_GET_ROWS);
+    }
+};
+
+// Host byte paths on a repacked Q8_0 weight: after a MUL_MAT repacked it, get_tensor (full,
+// partial, through a row view, 2-D) must return the original GGUF bytes, and partial and
+// full set_tensor must leave a tensor that reads back as what was written.
+struct test_q8_0_soa_tensor_io : public test_case {
+    const int64_t n;
+    const int64_t k;
+
+    std::string vars() override {
+        return VARS_TO_STR2(n, k);
+    }
+
+    test_q8_0_soa_tensor_io(int64_t n = 64, int64_t k = 512) : n(n), k(k) {}
+
+    bool use_weight_context() override { return true; }
+
+    std::vector<std::string> soa_paths() override {
+        return { "repack" };
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "w") == 0) {
+                const std::vector<uint8_t> wq = soa_test_q8_0_bytes(n, k, 99);
+                ggml_backend_tensor_set(t, wq.data(), 0, wq.size());
+            } else if (t->view_src == nullptr) {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        GGML_UNUSED(ctx);
+        GGML_ABORT("needs the weight context");
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        ggml_tensor * w = ggml_new_tensor_2d(ctx_weights, GGML_TYPE_Q8_0, k, n);
+        ggml_set_name(w, "w");
+        ggml_tensor * w_rows = ggml_view_2d(ctx_weights, w, k, 4, w->nb[1], 7*w->nb[1]);
+        ggml_set_name(w_rows, "w_rows");
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, 1);
+        ggml_set_name(x, "x");
+        ggml_tensor * out = ggml_mul_mat(ctx, w, x);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    bool post_compute_check(ggml_backend_t backend, ggml_context * ctx, ggml_context * ctx_weights) override {
+        GGML_UNUSED(ctx);
+        ggml_tensor * w      = ggml_get_tensor(ctx_weights, "w");
+        ggml_tensor * w_rows = ggml_get_tensor(ctx_weights, "w_rows");
+        const std::vector<uint8_t> wq = soa_test_q8_0_bytes(n, k, 99);
+        const size_t row = w->nb[1];
+        bool ok = true;
+        auto check = [&](bool cond, const char * what) {
+            if (!cond) {
+                printf("[%s] ", what);
+                ok = false;
+            }
+        };
+
+        std::vector<uint8_t> got(wq.size());
+        ggml_backend_tensor_get(w, got.data(), 0, got.size());
+        check(got == wq, "full get_tensor differs from the GGUF bytes");
+
+        const size_t off = 3*row + 5, size = 2*row + 11;
+        std::vector<uint8_t> part(size);
+        ggml_backend_tensor_get(w, part.data(), off, size);
+        check(memcmp(part.data(), wq.data() + off, size) == 0, "partial get_tensor differs");
+
+        std::vector<uint8_t> view_bytes(ggml_nbytes(w_rows));
+        ggml_backend_tensor_get(w_rows, view_bytes.data(), 0, view_bytes.size());
+        check(memcmp(view_bytes.data(), wq.data() + 7*row, view_bytes.size()) == 0, "row-view get_tensor differs");
+
+        const size_t n_copies = 5, size_2d = 40, stride = 2*row + 3;
+        std::vector<uint8_t> got_2d(n_copies * size_2d);
+        ggml_backend_tensor_get_2d(w, got_2d.data(), 17, size_2d, n_copies, stride, size_2d);
+        for (size_t i = 0; i < n_copies; ++i) {
+            check(memcmp(got_2d.data() + i*size_2d, wq.data() + 17 + i*stride, size_2d) == 0, "get_tensor_2d differs");
+        }
+
+        // partial write: the rest of the tensor must keep its values
+        std::vector<uint8_t> expect = wq;
+        for (size_t i = 0; i < 100; ++i) {
+            expect[row + i] = (uint8_t) (expect[row + i] ^ 0x5a);
+        }
+        ggml_backend_tensor_set(w, expect.data() + row, row, 100);
+        ggml_backend_tensor_get(w, got.data(), 0, got.size());
+        check(got == expect, "partial set_tensor + get_tensor differs");
+
+        // full write of a repacked tensor: repack again, then overwrite everything
+        ggml_backend_tensor_set(w, wq.data(), 0, wq.size());
+        const int64_t repacks = soa_path_counter(backend, "repack");
+        check(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS, "recompute failed");
+        check(soa_path_counter(backend, "repack") > repacks, "recompute did not repack");
+        ggml_backend_tensor_set(w, expect.data(), 0, expect.size());
+        ggml_backend_tensor_get(w, got.data(), 0, got.size());
+        check(got == expect, "full set_tensor + get_tensor differs");
+        return ok;
+    }
+
+    std::string op_desc(ggml_tensor * tensor) override {
+        GGML_UNUSED(tensor);
+        return ggml_op_name(GGML_OP_MUL_MAT);
+    }
+};
+
 struct test_mul_mat_shared_input : public test_case {
     const int64_t n; // output columns per weight
     const int64_t k; // reduction dim
@@ -10242,6 +10758,35 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_mmvq_shared_inplace(GGML_TYPE_Q8_0, 1024, 5120));
     test_cases.emplace_back(new test_mul_mat_mmvq_shared_replay(GGML_TYPE_Q4_K, 1024, 5120));
     test_cases.emplace_back(new test_mul_mat_mmvq_shared_replay(GGML_TYPE_Q8_0, 1024, 5120));
+
+    // Q8_0 SoA layout (CUDA sm_120 + GGML_CUDA_Q8_0_SOA=1; not supported elsewhere): bitwise
+    // A/B of the SoA readers against the GGUF readers (t 1..8 MMVQ, 9/512 MMQ; K 256 is the
+    // smallest eligible K, 5120 a production shape).
+    for (int64_t t : {1, 2, 3, 4, 5, 6, 7, 8, 9, 512}) {
+        test_cases.emplace_back(new test_mul_mat_q8_0_soa_bitwise(1024, 256, t));
+        test_cases.emplace_back(new test_mul_mat_q8_0_soa_bitwise(1024, 5120, t));
+    }
+    // SoA GEMM at the Qwen3.8 Q8_0 shapes, the split-K shape n = 1024 and sliced batches
+    // (3072 = 2048 + a 1024 tail); t = 2049 is not a GEMM shape and reads through SoA MMQ.
+    // A planted-bug build (-DGGML_CUDA_SOA_GEMM_PLANT=1) must fail every GEMM case.
+    for (int64_t t : {2048, 4096}) {
+        for (int64_t nk : {5120, 17408}) {
+            test_cases.emplace_back(new test_mul_mat_q8_0_soa_gemm(nk, 5120, t));
+        }
+        test_cases.emplace_back(new test_mul_mat_q8_0_soa_gemm(5120, 6144, t));
+    }
+    for (int64_t t : {2048, 3072}) {
+        test_cases.emplace_back(new test_mul_mat_q8_0_soa_gemm(1024, 5120, t));
+    }
+    test_cases.emplace_back(new test_mul_mat_q8_0_soa_gemm(5120, 5120, 3072));
+    test_cases.emplace_back(new test_mul_mat_q8_0_soa_gemm(5120, 5120, 2049));
+    test_cases.emplace_back(new test_mul_mat_q8_0_soa_batch_invariance(1024, 5120));
+    for (int64_t t : {1, 4, 2048}) {
+        test_cases.emplace_back(new test_mul_mat_q8_0_soa_ffn(2048, 4096, t));
+    }
+    test_cases.emplace_back(new test_mul_mat_q8_0_soa_ffn(2048, 12032, 64));
+    test_cases.emplace_back(new test_get_rows_q8_0_soa());
+    test_cases.emplace_back(new test_q8_0_soa_tensor_io());
 
     // decode-stack mmvq regressions (Q4_K/Q6_K/Q8_0 mul_mat_vector_q, n <= 8):
     // - odd weight-row counts m in {33, 129} so the last CUDA block has

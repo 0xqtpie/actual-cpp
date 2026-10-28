@@ -1,6 +1,7 @@
 #include "getrows.cuh"
 #include "dequantize.cuh"
 #include "convert.cuh"
+#include "soa.cuh"
 
 template<int qk, int qr, dequantize_kernel_t dequantize_kernel, typename dst_t>
 static __global__ void k_get_rows(
@@ -154,6 +155,59 @@ static __global__ void k_get_rows_back_float(
 
         dst[dst_row*ncols + col] = sum;
     }
+}
+
+// Q8_0 SoA rows (soa.cuh): element i00 of a row is qs[i00] * d[i00/32], the same float
+// product as dequantize_q8_0 on the GGUF block.
+template<typename dst_t>
+static __global__ void k_get_rows_q8_0_soa(
+        const char * __restrict__ src0, const int32_t * __restrict__ src1, dst_t * __restrict__ dst,
+        const int64_t ne00, const int64_t ne11, const uint3 ne12_fdv,
+        const size_t s1, const size_t s2, const size_t s3,
+        const size_t nb01, const size_t nb02, const size_t nb03,
+        const size_t s10, const size_t s11, const size_t s12) {
+
+    ggml_cuda_pdl_sync();
+    for (int64_t z = blockIdx.z; z < ne11*(int64_t)ne12_fdv.z; z += gridDim.z) {
+        for (int64_t i00 = blockIdx.y*blockDim.x + threadIdx.x; i00 < ne00; i00 += gridDim.y*blockDim.x) {
+            const int i10 =  blockIdx.x;
+            const uint2 dm  = fast_div_modulo((uint32_t)z, ne12_fdv);
+            const int i11 =  dm.x;
+            const int i12 =  dm.y;
+
+            const int i01 = src1[i10*s10 + i11*s11 + i12*s12];
+
+            dst_t * dst_row = dst + i10*s1 + i11*s2 + i12*s3;
+            const char * src0_row = src0 + i01*nb01 + i11*nb02 + i12*nb03;
+
+            const float d = __half2float(((const half *) (src0_row + ne00))[i00/QK8_0]);
+            float v = ((const int8_t *) src0_row)[i00];
+            v *= d;
+            dst_row[i00] = ggml_cuda_cast<dst_t>(v);
+        }
+    }
+}
+
+template<typename dst_t>
+static void get_rows_cuda_q8_0_soa(
+        const void * src0_d, const int32_t * src1_d, dst_t * dst_d,
+        const int64_t ne00, const size_t nb01, const size_t nb02, const size_t nb03,
+        const int64_t ne10, const int64_t ne11, const int64_t ne12, const size_t nb10, const size_t nb11, const size_t nb12,
+        const size_t nb1, const size_t nb2, const size_t nb3,
+        cudaStream_t stream) {
+    const dim3 block_dims(CUDA_GET_ROWS_BLOCK_SIZE, 1, 1);
+    const int block_num_y = (ne00 + CUDA_GET_ROWS_BLOCK_SIZE - 1) / CUDA_GET_ROWS_BLOCK_SIZE;
+    const dim3 block_nums(ne10, MIN(block_num_y, UINT16_MAX), MIN(ne11*ne12, UINT16_MAX));
+
+    GGML_ASSERT(ne12 > 0);
+    GGML_ASSERT(ne11 <= std::numeric_limits<uint32_t>::max() / ne12);
+    const uint3 ne12_fdv = init_fastdiv_values(ne12);
+
+    k_get_rows_q8_0_soa<<<block_nums, block_dims, 0, stream>>>(
+        (const char *) src0_d, src1_d, dst_d, ne00, ne11, ne12_fdv,
+        nb1 / sizeof(dst_t), nb2 / sizeof(dst_t), nb3 / sizeof(dst_t),
+        nb01, nb02, nb03,
+        nb10 / sizeof(int32_t), nb11 / sizeof(int32_t), nb12 / sizeof(int32_t));
 }
 
 template<int qk, int qr, dequantize_kernel_t dq, typename dst_t>
@@ -453,6 +507,28 @@ void ggml_cuda_op_get_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     GGML_ASSERT(src0->nb[0] == ggml_type_size(src0->type));
     GGML_ASSERT(src1->nb[0] == ggml_type_size(src1->type));
     GGML_ASSERT(dst->nb[0]  == ggml_type_size(dst->type));
+
+    if (ggml_cuda_tensor_is_soa(src0)) {
+        ggml_cuda_soa_count(ctx, GGML_CUDA_SOA_GET_ROWS);
+        const int32_t * src1_d = (const int32_t *) src1->data;
+        switch (dst->type) {
+            case GGML_TYPE_F32:
+                get_rows_cuda_q8_0_soa(src0->data, src1_d, (float *) dst->data,
+                    ne00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb1, nb2, nb3, stream);
+                break;
+            case GGML_TYPE_F16:
+                get_rows_cuda_q8_0_soa(src0->data, src1_d, (half *) dst->data,
+                    ne00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb1, nb2, nb3, stream);
+                break;
+            case GGML_TYPE_BF16:
+                get_rows_cuda_q8_0_soa(src0->data, src1_d, (nv_bfloat16 *) dst->data,
+                    ne00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb1, nb2, nb3, stream);
+                break;
+            default:
+                GGML_ABORT("%s: unsupported dst type for a Q8_0 SoA source: %s\n", __func__, ggml_type_name(dst->type));
+        }
+        return;
+    }
 
     get_rows_cuda(src0->data, src0->type, (const int32_t *) src1->data, dst->data, dst->type,
         ne00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb1, nb2, nb3, stream);

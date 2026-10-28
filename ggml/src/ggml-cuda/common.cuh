@@ -1275,6 +1275,7 @@ struct ggml_cuda_graph {
     bool disable_due_to_gpu_arch = false;
     bool warmup_complete = false;
     uint64_t uid = 0;
+    uint64_t soa_epoch = 0; // ggml_cuda_soa_layout_epoch() at the last property check
     int64_t last_used_time = 0;
     struct node_properties {
         ggml_tensor node;
@@ -1440,6 +1441,20 @@ struct ggml_cuda_stream_context {
     void reset() {
         concurrent_events.clear();
     }
+};
+
+// Q8_0 SoA path counters (soa.cuh); names in ggml_cuda_soa_counter_name
+enum ggml_cuda_soa_counter {
+    GGML_CUDA_SOA_REPACK,
+    GGML_CUDA_SOA_MMVQ,
+    GGML_CUDA_SOA_MMVQ_GATE,
+    GGML_CUDA_SOA_MMQ,
+    GGML_CUDA_SOA_MMQ_GATE,
+    GGML_CUDA_SOA_GEMM,
+    GGML_CUDA_SOA_GEMM_PAIR,
+    GGML_CUDA_SOA_GEMM_SWIGLU,
+    GGML_CUDA_SOA_GET_ROWS,
+    GGML_CUDA_SOA_COUNTER_COUNT,
 };
 
 struct ggml_backend_cuda_context {
@@ -1692,6 +1707,48 @@ struct ggml_backend_cuda_context {
     // src1 tensors read by two or more MUL_MATs in the current graph evaluation (filled per
     // evaluation for prefill-sized graphs); only these are worth a cached conversion
     std::vector<const ggml_tensor *> shared_f16_multi_src1;
+
+    // Shared fixture-B X quantization for the SoA GEMM (mmq-soa-gemm.cu): within
+    // one graph evaluation, SoA-GEMM mul_mats whose f32 src1 is the same tensor
+    // (pair-fused gate/up, and any plain shapes sharing an input) quantize the
+    // activations once into the fixture-B layout (int8 Xq[M][K] + fp32 Xd[K/32][M])
+    // and reuse the bytes. The quantizer is a pure function of the input bytes
+    // (written exactly once, before the first consumer runs), so reused bytes are
+    // bitwise identical to a fresh quantization. Same dedicated-cudaMalloc /
+    // LIFO-pool / capture / retire reasoning as mmq_shared_quant above.
+    struct soa_x_quant_cache {
+        const ggml_tensor * src1       = nullptr;
+        const void       * src1_data   = nullptr;
+        uint64_t           generation = 0;
+        int64_t            ne10       = 0;  // row length in elements (K)
+        int64_t            ne11       = 0;  // number of rows (M)
+        void             * buffer      = nullptr;  // dedicated device buffer (cudaMalloc)
+        size_t            buffer_size = 0;         // capacity in bytes
+        std::vector<std::pair<void *, size_t>> retired;
+
+        // Same stale-bytes hazard and O(1) host-side test as
+        // mmq_shared_quant_cache::invalidates.
+        bool invalidates(const ggml_tensor * dst) const {
+            if (src1 == nullptr || dst == nullptr) {
+                return false;
+            }
+            const uintptr_t c_begin = (uintptr_t) src1->data;
+            const uintptr_t d_begin  = (uintptr_t) dst->data;
+            return d_begin < c_begin + (uintptr_t) ggml_nbytes(src1) &&
+                   c_begin < d_begin + (uintptr_t) ggml_nbytes(dst);
+        }
+        void invalidate() {
+            src1      = nullptr;
+            src1_data = nullptr;
+            ne10      = 0;
+            ne11      = 0;
+        }
+    } soa_x_quant;
+    // bumped together with the other shared-activation generations
+    uint64_t soa_x_quant_generation = 0;
+    // Q8_0 SoA path counters for this context (see soa.cuh), read by test-backend-ops
+    // through ggml_backend_cuda_soa_counter
+    int64_t soa_counters[GGML_CUDA_SOA_COUNTER_COUNT] = {};
     // true while ggml_cuda_mul_mat_id dispatches per-expert slices through
     // ggml_cuda_mul_mat: those src1 tensors are stack frames, not graph nodes,
     // so they must not publish (a later fallback's stack frame could land at
