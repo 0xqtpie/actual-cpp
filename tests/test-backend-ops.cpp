@@ -9883,6 +9883,72 @@ static const ggml_type other_types[] = {
 #endif
 
 // Test cases for evaluation: should try to cover edge cases while using small input sizes to keep the runtime low
+// GGML_OP_MUL_MAT with src0 q8_0 and src1 a row view of a wider f32 tensor (the row padding of the k_v cases of
+// test_mul_mat); mode 1 plants an all-zero block, a 1000.0 outlier in every third row and a tiny-magnitude block,
+// the edge cases of a per-32-block activation quantization (Metal int8 Q8_0 GEMM)
+struct test_mul_mat_q8_0_blocks : public test_case {
+    const int64_t m;
+    const int64_t n;
+    const int64_t k;
+    const int64_t pad;
+    const int     mode;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR5(m, n, k, pad, mode);
+    }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    test_mul_mat_q8_0_blocks(int64_t m, int64_t n, int64_t k, int64_t pad, int mode)
+        : m(m), n(n), k(k), pad(pad), mode(mode) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, k, m);
+        ggml_set_name(a, "a");
+
+        ggml_tensor * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k + pad, n);
+        ggml_set_name(b, "b");
+
+        ggml_tensor * bv = ggml_view_2d(ctx, b, k, n, b->nb[1], 0);
+        ggml_set_name(bv, "bv");
+
+        ggml_tensor * out = ggml_mul_mat(ctx, a, bv);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            init_tensor_uniform(t);
+            if (mode == 1 && strcmp(t->name, "b") == 0) {
+                std::vector<float> v(ggml_nelements(t));
+                ggml_backend_tensor_get(t, v.data(), 0, ggml_nbytes(t));
+                for (int64_t r = 0; r < t->ne[1]; r++) {
+                    float * row = v.data() + r*t->ne[0];
+                    for (int i = 0; i < 32; i++) {
+                        row[i] = 0.0f;
+                    }
+                    if (r % 3 == 0) {
+                        row[40] = 1000.0f;
+                    }
+                    for (int i = 64; i < 96; i++) {
+                        row[i] = 1e-30f*(i - 80);
+                    }
+                }
+                ggml_backend_tensor_set(t, v.data(), 0, ggml_nbytes(t));
+            }
+        }
+    }
+};
+
 static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     std::vector<std::unique_ptr<test_case>> test_cases;
     std::default_random_engine rng(0);
@@ -10983,6 +11049,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int n : {512, 2048}) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 48, n, 5120, {1, 1}, {1, 1}));
     }
+    // Metal int8 Q8_0 GEMM (GGML_METAL_Q8_0_INT8): token tails, long K, the 64-row granularity
+    for (int n : {64, 67, 200}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 192, n, 17408, {1, 1}, {1, 1}));
+    }
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 320, 2048, 1024, {1, 1}, {1, 1}));
+    // zero / outlier / tiny activation blocks in a row-padded src1, two mul_mats sharing inputs (concurrent
+    // encoding, scratch reuse), and a strided src1
+    for (int mode : {0, 1}) {
+        test_cases.emplace_back(new test_mul_mat_q8_0_blocks(128, 200, 1024, 256, mode));
+    }
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 128, 256, 1024, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 2));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 128, 256, 1024, {1, 1}, {1, 1}, {0, 1, 2, 3}, 1280, 1));
 
 
     // K not a multiple of 32
@@ -12140,6 +12218,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
             for (ggml_type type_b : {GGML_TYPE_F32}) {
                 test_cases.emplace_back(new test_mul_mat(type_a, type_b, 4096, bs, 14336, {1,  1}, {1, 1}));
             }
+        }
+    }
+
+    // Qwen3.8-27B Q8_0 prefill projections (gate/up, down, qkv, o)
+    for (int bs : {32, 64, 128, 256, 512, 2048}) {
+        for (auto [m, k] : std::vector<std::pair<int, int>>{{17408, 5120}, {5120, 17408}, {10240, 5120}, {5120, 6144}}) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, m, bs, k, {1, 1}, {1, 1}));
         }
     }
 

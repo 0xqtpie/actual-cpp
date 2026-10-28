@@ -946,6 +946,34 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
     return res;
 }
 
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_q8_0_i8(ggml_metal_library_t lib, bool fm) {
+    const char * name = fm ? "kernel_mul_mm_q8_0_i8_fm" : "kernel_mul_mm_q8_0_i8";
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
+    }
+
+    // double-buffered stage: int8 X [2][128][32] + int8 W [2][64][32] + f32 dx [2][128] + f32 dw [2][64]
+    res.nr0  = 64;
+    res.nr1  = 128;
+    res.nsg  = 8;
+    res.smem = 2*(128*32*2 + 64*32*2 + 2*128*4 + 2*64*4);
+
+    return res;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_quantize_q8_x(ggml_metal_library_t lib) {
+    const char * name = "kernel_quantize_q8_x";
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
+    }
+
+    return res;
+}
+
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_metal_library_t lib, const ggml_tensor * op) {
     GGML_TENSOR_LOCALS( int32_t, ne0, op->src[0], ne);
     GGML_TENSOR_LOCALS( int32_t, ne1, op->src[1], ne);

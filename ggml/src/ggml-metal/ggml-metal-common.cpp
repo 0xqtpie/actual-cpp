@@ -117,6 +117,14 @@ static int64_t ggml_metal_mul_mv_mma_rows_min(enum ggml_type type) {
 
 // the device rule of the few-row MMA kernels, with the GGML_METAL_FEWROW_MMA override:
 // "1" forces the kernels on, "0" forces them off, unset keeps the device rule
+int ggml_metal_q8i_mode(void) {
+    static const int mode = [] {
+        const char * e = getenv("GGML_METAL_Q8_0_INT8");
+        return e != nullptr ? atoi(e) : 0;
+    }();
+    return mode;
+}
+
 bool ggml_metal_op_mul_mat_use_mma(const struct ggml_tensor * op, bool has_simdgroup_mm) {
     const char * env = getenv("GGML_METAL_FEWROW_MMA");
     if (env != nullptr && env[0] != '\0') {

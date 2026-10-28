@@ -9,6 +9,7 @@
 #include "ggml-metal-device.h"
 #include "ggml-metal-tuning.h"
 
+#include <atomic>
 #include <cassert>
 #include <algorithm>
 #include <limits>
@@ -2398,6 +2399,116 @@ static int ggml_metal_op_mul_mat_mma(ggml_metal_op_t ctx, int idx) {
     return 1;
 }
 
+// Q8_0 weights x int8 activations on the int8 tensor ops, opt-in with GGML_METAL_Q8_0_INT8 (ggml_metal_q8i_mode).
+// Activations are quantized once per op into the dst allocation's tail (ggml_metal_op_mul_mat_extra_q8i).
+
+// below this many src1 rows the 128-token tile wastes more than the int8 path saves (measured on M5)
+#define GGML_METAL_Q8I_MIN_NE11 64
+
+// a pure function of type, shape, stride and view offset: allocation (scratch) and dispatch must agree
+static bool ggml_metal_op_mul_mat_q8i_eligible(const ggml_tensor * op) {
+    if (ggml_metal_q8i_mode() == 0 || op->op != GGML_OP_MUL_MAT || op->view_src != nullptr) {
+        return false;
+    }
+    const ggml_tensor * src0 = op->src[0];
+    const ggml_tensor * src1 = op->src[1];
+    return src0->type == GGML_TYPE_Q8_0 && src1->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
+        src0->ne[0] % 64 == 0 && src0->ne[1] % 64 == 0 &&
+        src0->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
+        src1->ne[1] >= GGML_METAL_Q8I_MIN_NE11 &&
+        src0->nb[0] == ggml_type_size(GGML_TYPE_Q8_0) && src0->nb[1] % 2 == 0 &&
+        src1->nb[0] == sizeof(float) && src1->nb[1] % 16 == 0 && src1->view_offs % 16 == 0 &&
+        ggml_is_contiguous(op);
+}
+
+bool ggml_metal_op_mul_mat_use_q8i(const ggml_metal_device_props * props, const ggml_tensor * op) {
+    return props->has_q8i && ggml_metal_op_mul_mat_q8i_eligible(op);
+}
+
+size_t ggml_metal_op_mul_mat_extra_q8i(const ggml_metal_device_props * props, const ggml_tensor * op) {
+    if (!ggml_metal_op_mul_mat_use_q8i(props, op)) {
+        return 0;
+    }
+    const int64_t K = op->src[0]->ne[0];
+    const int64_t M = op->src[1]->ne[1];
+    return GGML_PAD(M*K, 16) + M*(K/32)*sizeof(float);
+}
+
+static int ggml_metal_op_mul_mat_q8i(ggml_metal_op_t ctx, int idx) {
+    ggml_tensor * op = ctx->node(idx);
+
+    ggml_metal_library_t lib = ggml_metal_device_get_library_q8i(ctx->dev);
+    ggml_metal_encoder_t enc = ctx->enc;
+
+    const ggml_metal_device_props * props_dev = ggml_metal_device_get_props(ctx->dev);
+
+    const int32_t K = op->src[0]->ne[0];
+    const int32_t N = op->src[0]->ne[1];
+    const int32_t M = op->src[1]->ne[1];
+
+    // the scratch must have been reserved by get_alloc_size: an allocation path that bypassed it would
+    // overwrite whatever follows dst
+    {
+        const size_t extra = ggml_metal_op_mul_mat_extra_q8i(props_dev, op);
+        const size_t offs  = (const char *) op->data - (const char *) ggml_backend_buffer_get_base(op->buffer);
+        GGML_ASSERT(lib != nullptr && extra > 0);
+        GGML_ASSERT(offs + ggml_nbytes(op) + extra <= ggml_backend_buffer_get_size(op->buffer));
+    }
+
+    static std::atomic<bool> logged{false};
+    if (!logged.exchange(true)) {
+        GGML_LOG_INFO("%s: int8 Q8_0 GEMM dispatched (first op '%s', M = %d, N = %d, K = %d, %s element map)\n", __func__,
+                op->name, M, N, K, props_dev->q8i_fm ? "fixed" : "API");
+    }
+
+    ggml_metal_buffer_id bid_xq = ggml_metal_get_buffer_id(op);
+    bid_xq.offs += ggml_nbytes(op);
+    ggml_metal_buffer_id bid_xd = bid_xq;
+    bid_xd.offs += GGML_PAD((size_t) M*K, 16);
+
+    ggml_metal_kargs_mul_mm_q8i args = {
+        /*.ne00 =*/ K,
+        /*.ne01 =*/ N,
+        /*.ne11 =*/ M,
+        /*.ne0  =*/ (int32_t) op->ne[0],
+        /*.nb01 =*/ op->src[0]->nb[1],
+        /*.nb11 =*/ op->src[1]->nb[1],
+    };
+
+    {
+        auto pipeline = ggml_metal_library_get_pipeline_quantize_q8_x(lib);
+        const int n = M*(K/32);
+
+        ggml_metal_encoder_set_pipeline(enc, pipeline);
+        ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 1);
+        ggml_metal_encoder_set_buffer  (enc, bid_xq, 2);
+        ggml_metal_encoder_set_buffer  (enc, bid_xd, 3);
+
+        ggml_metal_encoder_dispatch_threadgroups(enc, (n + 255)/256, 1, 1, 256, 1, 1);
+    }
+
+    // the GEMM reads the quantized activations written above
+    ggml_metal_op_concurrency_reset(ctx);
+
+    {
+        auto pipeline = ggml_metal_library_get_pipeline_mul_mm_q8_0_i8(lib, props_dev->q8i_fm);
+
+        ggml_metal_encoder_set_pipeline(enc, pipeline);
+        ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), 1);
+        ggml_metal_encoder_set_buffer  (enc, bid_xq, 2);
+        ggml_metal_encoder_set_buffer  (enc, bid_xd, 3);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op), 4);
+
+        ggml_metal_encoder_set_threadgroup_memory_size(enc, pipeline.smem, 0);
+
+        ggml_metal_encoder_dispatch_threadgroups(enc, (M + pipeline.nr1 - 1)/pipeline.nr1, N/pipeline.nr0, 1, 32, pipeline.nsg, 1);
+    }
+
+    return 1;
+}
+
 int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
 
@@ -2420,6 +2531,18 @@ int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
 
     if (ggml_metal_op_mul_mat_use_mma(op, props_dev->has_simdgroup_mm)) {
         return ggml_metal_op_mul_mat_mma(ctx, idx);
+    }
+
+    if (ggml_metal_op_mul_mat_q8i_eligible(op)) {
+        // the view-offset gate keeps src1 16-byte aligned for the quantizer's float4 loads; check the real offset
+        // too (falling back here is safe: the reserved scratch just goes unused)
+        if (props_dev->has_q8i && ggml_metal_get_buffer_id(op->src[1]).offs % 16 == 0) {
+            return ggml_metal_op_mul_mat_q8i(ctx, idx);
+        }
+        if (ggml_metal_q8i_mode() == 2) {
+            GGML_ABORT("GGML_METAL_Q8_0_INT8=2: '%s' is eligible for the int8 Q8_0 GEMM but the %s - see the init log",
+                    op->name, props_dev->has_q8i ? "src1 offset is not 16-byte aligned" : "device has no int8 path");
+        }
     }
 
     GGML_TENSOR_LOCALS( int32_t, ne0, op->src[0], ne);

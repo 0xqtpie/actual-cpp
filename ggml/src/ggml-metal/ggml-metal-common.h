@@ -56,6 +56,10 @@ bool ggml_metal_op_mul_mat_id_use_mm(const struct ggml_tensor * op, bool has_sim
 
 bool ggml_metal_op_mul_mat_use_mma(const struct ggml_tensor * op, bool has_simdgroup_mm);
 
+// GGML_METAL_Q8_0_INT8: 0 = off, 1 = int8 Q8_0 GEMM where the device passed its self-test,
+// 2 = as 1, and abort when an eligible MUL_MAT does not take the int8 path
+int ggml_metal_q8i_mode(void);
+
 // the few-row MMA kernel for a src0 type and rt src1 tiles: per 32-weight block (q4_0, q8_0 with one tile), q5_K, or the generic 64-weight chunk kernel
 enum ggml_metal_mma_kind { GGML_METAL_MMA_KIND_BLK, GGML_METAL_MMA_KIND_Q5_K, GGML_METAL_MMA_KIND_GEN };
 enum ggml_metal_mma_kind ggml_metal_mul_mv_mma_kind(enum ggml_type type, int rt);

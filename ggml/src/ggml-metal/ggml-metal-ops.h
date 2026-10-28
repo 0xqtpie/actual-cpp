@@ -30,6 +30,10 @@ int ggml_metal_op_encode(ggml_metal_op_t ctx, int idx);
 // available ops:
 //
 
+// int8 Q8_0 GEMM (GGML_METAL_Q8_0_INT8): taken on this device, and its activation scratch after dst
+bool   ggml_metal_op_mul_mat_use_q8i  (const struct ggml_metal_device_props * props, const struct ggml_tensor * op);
+size_t ggml_metal_op_mul_mat_extra_q8i(const struct ggml_metal_device_props * props, const struct ggml_tensor * op);
+
 // tokens per expert
 size_t ggml_metal_op_mul_mat_id_extra_tpe(const struct ggml_tensor * op);
 

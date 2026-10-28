@@ -894,6 +894,7 @@ struct ggml_metal_device {
     ggml_metal_rsets_t rsets;
 
     ggml_metal_library_t library;
+    ggml_metal_library_t library_q8i; // compiled only when GGML_METAL_Q8_0_INT8 is set, see ggml_metal_device_init_q8i
 
     struct ggml_metal_device_props props;
 
@@ -1088,6 +1089,331 @@ const char * ggml_metal_device_id_token(enum ggml_metal_device_id id) {
     return "GGML_METAL_DEVICE_GENERIC";
 }
 
+//
+// int8 Q8_0 GEMM (GGML_METAL_Q8_0_INT8): compiled on request and enabled only after an on-device self-test
+//
+
+#define GGML_METAL_Q8I_SRC "mul_mm_q8i"
+
+#if GGML_METAL_EMBED_LIBRARY
+extern const char ggml_metallib_mul_mm_q8i_start[];
+extern const char ggml_metallib_mul_mm_q8i_end[];
+#endif
+
+static ggml_metal_library_t ggml_metal_library_init_q8i(ggml_metal_device_t dev) {
+    NSError * error = nil;
+
+#if GGML_METAL_EMBED_LIBRARY
+    NSString * src = [[NSString alloc] initWithBytes:ggml_metallib_mul_mm_q8i_start
+                                              length:(ggml_metallib_mul_mm_q8i_end - ggml_metallib_mul_mm_q8i_start)
+                                            encoding:NSUTF8StringEncoding];
+#else
+#ifdef SWIFT_PACKAGE
+    NSBundle * bundle = SWIFTPM_MODULE_BUNDLE;
+#else
+    NSBundle * bundle = [NSBundle bundleForClass:[GGMLMetalClass class]];
+#endif
+    NSString * path_resource = [[NSProcessInfo processInfo].environment objectForKey:@"GGML_METAL_PATH_RESOURCES"];
+    NSString * path_source = path_resource
+        ? [path_resource stringByAppendingPathComponent:@"kernels/" GGML_METAL_Q8I_SRC ".metal"]
+        : [bundle pathForResource:@"kernels/" GGML_METAL_Q8I_SRC ofType:@"metal"];
+    if (path_source == nil || ![[NSFileManager defaultManager] isReadableFileAtPath:path_source]) {
+        GGML_LOG_WARN("%s: kernels/" GGML_METAL_Q8I_SRC ".metal not found\n", __func__);
+        return NULL;
+    }
+    NSString * src = ggml_metal_library_flatten_source(path_source, &error);
+#endif
+    if (!src) {
+        GGML_LOG_WARN("%s: failed to read the source: %s\n", __func__, error ? [[error description] UTF8String] : "");
+        return NULL;
+    }
+
+    id<MTLLibrary> library = nil;
+    @autoreleasepool {
+        NSMutableDictionary * prep = [NSMutableDictionary dictionary];
+        [prep setObject:@"1" forKey:@"GGML_METAL_HAS_TENSOR"];
+        if (dev->props.has_bfloat) {
+            [prep setObject:@"1" forKey:@"GGML_METAL_HAS_BF16"];
+        }
+#if GGML_METAL_EMBED_LIBRARY
+        [prep setObject:@"1" forKey:@"GGML_METAL_EMBED_LIBRARY"];
+#endif
+        MTLCompileOptions * options = [MTLCompileOptions new];
+        options.preprocessorMacros = prep;
+        ggml_metal_compile_options_set_lang(options, true);
+
+        library = [dev->mtl_device newLibraryWithSource:src options:options error:&error];
+        if (!library) {
+            GGML_LOG_WARN("%s: compile failed: %s\n", __func__, [[error description] UTF8String]);
+        }
+        [options release];
+    }
+    [src release];
+
+    if (!library) {
+        return NULL;
+    }
+
+    ggml_metal_library_t res = calloc(1, sizeof(struct ggml_metal_library));
+    res->objs[0]        = library;
+    res->single_library = true;
+    res->dev            = dev;
+    res->pipelines      = ggml_metal_pipelines_init();
+    res->lock           = [NSLock new];
+
+    return res;
+}
+
+// The destination element map of the kernel's 32x32 int8 op as the API reports it on this device.
+// api_ok: every element in range and the 32x32 tile covered exactly once (the API-map kernel is correct).
+// fm_ok:  additionally exactly the fixed map of kernel_mul_mm_q8_0_i8_fm.
+static bool ggml_metal_q8i_check_map(ggml_metal_device_t dev, ggml_metal_library_t lib, bool * api_ok, bool * fm_ok) {
+    *api_ok = false;
+    *fm_ok  = false;
+
+    struct ggml_metal_pipeline_with_params ppl = ggml_metal_library_compile_pipeline(lib, "kernel_mul_mm_q8i_map", "kernel_mul_mm_q8i_map", nil);
+    if (!ppl.pipeline) {
+        return false;
+    }
+
+    enum { CAP = 32, N_OUT = 1 + 3*32*CAP };
+    id<MTLBuffer> buf = [dev->mtl_device newBufferWithLength:N_OUT*sizeof(int32_t) options:MTLResourceStorageModeShared];
+
+    @autoreleasepool {
+        id<MTLCommandBuffer> cmd = [dev->mtl_queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+        [enc setComputePipelineState:ppl.pipeline->obj];
+        [enc setBuffer:buf offset:0 atIndex:0];
+        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        [enc endEncoding];
+        [cmd commit];
+        [cmd waitUntilCompleted];
+        if (cmd.status != MTLCommandBufferStatusCompleted) {
+            [buf release];
+            return false;
+        }
+    }
+
+    const int32_t * out = (const int32_t *) buf.contents;
+    const int cap = out[0];
+
+    bool api = cap >= 1 && cap <= CAP;
+    bool fm  = cap == CAP;
+    int seen[32][32] = { { 0 } };
+    for (int lane = 0; lane < 32 && api; ++lane) {
+        const int32_t * e = out + 1 + 3*lane*CAP;
+        const int tn = e[1], tm = e[2];
+        fm = fm && e[0] && tn % 4 == 0;
+        for (int i = 0; i < cap && api; ++i) {
+            const int valid = e[3*i + 0], n = e[3*i + 1], m = e[3*i + 2];
+            if (!valid) {
+                fm = false;
+                continue;
+            }
+            if (n < 0 || n >= 32 || m < 0 || m >= 32 || seen[n][m]++) {
+                api = false;
+                break;
+            }
+            fm = fm && n == tn + (i & 3) + 16*((i >> 3) & 1) && m == tm + 8*(((i >> 2) & 1) + 2*(i >> 4));
+        }
+    }
+    for (int n = 0; n < 32 && api; ++n) {
+        for (int m = 0; m < 32; ++m) {
+            api = api && seen[n][m] == 1;
+        }
+    }
+
+    [buf release];
+
+    *api_ok = api;
+    *fm_ok  = api && fm;
+    return true;
+}
+
+// Run the quantizer and one GEMM variant on a small problem with a token tail, a zero block and an
+// outlier, and compare every output bitwise with the C oracle of the numerics contract.
+static bool ggml_metal_q8i_self_test(ggml_metal_device_t dev, ggml_metal_library_t lib, bool fm) {
+    struct ggml_metal_pipeline_with_params pq = ggml_metal_library_get_pipeline_quantize_q8_x(lib);
+    struct ggml_metal_pipeline_with_params pm = ggml_metal_library_get_pipeline_mul_mm_q8_0_i8(lib, fm);
+    if (!pq.pipeline || !pm.pipeline) {
+        return false;
+    }
+    if ((int) pm.pipeline->obj.maxTotalThreadsPerThreadgroup < 32*pm.nsg || (size_t) pm.smem > dev->props.max_theadgroup_memory_size) {
+        GGML_LOG_WARN("%s: pipeline limits too small (max threads %d, need %d)\n", __func__,
+                (int) pm.pipeline->obj.maxTotalThreadsPerThreadgroup, 32*pm.nsg);
+        return false;
+    }
+
+    enum { M = 200, N = 128, K = 256, KB = K/32, NB01 = 34*KB };
+
+    id<MTLBuffer> bw  = [dev->mtl_device newBufferWithLength:N*NB01            options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bx  = [dev->mtl_device newBufferWithLength:M*K*sizeof(float) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bxq = [dev->mtl_device newBufferWithLength:M*K               options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bxd = [dev->mtl_device newBufferWithLength:M*KB*sizeof(float) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> by  = [dev->mtl_device newBufferWithLength:M*N*sizeof(float) options:MTLResourceStorageModeShared];
+
+    uint8_t * w = (uint8_t *) bw.contents;
+    float   * x = (float   *) bx.contents;
+
+    uint32_t rng = 0x12345678u;
+#define Q8I_RND() (rng ^= rng << 13, rng ^= rng >> 17, rng ^= rng << 5, rng)
+    for (int n = 0; n < N; ++n) {
+        for (int b = 0; b < KB; ++b) {
+            uint8_t * blk = w + n*NB01 + 34*b;
+            const ggml_fp16_t d = ggml_fp32_to_fp16(0.001f + 0.02f*(Q8I_RND() % 1000)/1000.0f);
+            memcpy(blk, &d, 2);
+            for (int i = 0; i < 32; ++i) {
+                blk[2 + i] = (uint8_t) (int8_t) ((int) (Q8I_RND() % 255) - 127);
+            }
+        }
+    }
+    for (int i = 0; i < M*K; ++i) {
+        x[i] = 2.0f*(Q8I_RND() % 100000)/100000.0f - 1.0f;
+    }
+#undef Q8I_RND
+    for (int i = 0; i < 32; ++i) {
+        x[3*K + 32 + i] = 0.0f;
+    }
+    x[5*K + 70] = 1000.0f;
+
+    const ggml_metal_kargs_mul_mm_q8i args = {
+        /*.ne00 =*/ K,
+        /*.ne01 =*/ N,
+        /*.ne11 =*/ M,
+        /*.ne0  =*/ N,
+        /*.nb01 =*/ NB01,
+        /*.nb11 =*/ K*sizeof(float),
+    };
+
+    bool ok = false;
+    @autoreleasepool {
+        id<MTLCommandBuffer> cmd = [dev->mtl_queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+
+        [enc setComputePipelineState:pq.pipeline->obj];
+        [enc setBytes:&args length:sizeof(args) atIndex:0];
+        [enc setBuffer:bx  offset:0 atIndex:1];
+        [enc setBuffer:bxq offset:0 atIndex:2];
+        [enc setBuffer:bxd offset:0 atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake((M*KB + 255)/256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+        [enc setComputePipelineState:pm.pipeline->obj];
+        [enc setBytes:&args length:sizeof(args) atIndex:0];
+        [enc setBuffer:bw  offset:0 atIndex:1];
+        [enc setBuffer:bxq offset:0 atIndex:2];
+        [enc setBuffer:bxd offset:0 atIndex:3];
+        [enc setBuffer:by  offset:0 atIndex:4];
+        [enc setThreadgroupMemoryLength:pm.smem atIndex:0];
+        [enc dispatchThreadgroups:MTLSizeMake((M + pm.nr1 - 1)/pm.nr1, N/pm.nr0, 1) threadsPerThreadgroup:MTLSizeMake(32, pm.nsg, 1)];
+
+        [enc endEncoding];
+        [cmd commit];
+        [cmd waitUntilCompleted];
+
+        ok = cmd.status == MTLCommandBufferStatusCompleted;
+    }
+
+    // C oracle: q = round(x*(127/amax)), dx = 1/(127/amax); y = sequential fma over blocks of (float) dot * RN(dw*dx)
+    int n_bad = 0;
+    if (ok) {
+        int8_t * xq = malloc(M*K);
+        float  * xd = malloc(M*KB*sizeof(float));
+        for (int m = 0; m < M; ++m) {
+            for (int b = 0; b < KB; ++b) {
+                const float * xb = x + m*K + 32*b;
+                float amax = 0.0f;
+                for (int i = 0; i < 32; ++i) {
+                    amax = fmaxf(amax, fabsf(xb[i]));
+                }
+                const float dinv = 127.0f/amax;
+                for (int i = 0; i < 32; ++i) {
+                    xq[m*K + 32*b + i] = amax == 0.0f ? 0 : (int8_t) roundf(xb[i]*dinv);
+                }
+                xd[b*M + m] = amax == 0.0f ? 0.0f : 1.0f/dinv;
+            }
+        }
+        const float * y = (const float *) by.contents;
+        for (int m = 0; m < M; ++m) {
+            for (int n = 0; n < N; ++n) {
+                float acc = 0.0f;
+                for (int b = 0; b < KB; ++b) {
+                    const uint8_t * blk = w + n*NB01 + 34*b;
+                    ggml_fp16_t dh;
+                    memcpy(&dh, blk, 2);
+                    int32_t dot = 0;
+                    for (int i = 0; i < 32; ++i) {
+                        dot += (int32_t) (int8_t) blk[2 + i] * (int32_t) xq[m*K + 32*b + i];
+                    }
+                    const float p = ggml_fp16_to_fp32(dh) * xd[b*M + m];
+                    acc = fmaf((float) dot, p, acc);
+                }
+                n_bad += memcmp(&acc, &y[m*N + n], sizeof(float)) != 0;
+            }
+        }
+        free(xq);
+        free(xd);
+        ok = n_bad == 0;
+    }
+
+    GGML_LOG_INFO("%s: %s map: %d/%d outputs bitwise equal to the oracle\n", __func__, fm ? "fixed" : "API", M*N - n_bad, M*N);
+
+    [bw release];
+    [bx release];
+    [bxq release];
+    [bxd release];
+    [by release];
+
+    return ok;
+}
+
+static void ggml_metal_device_init_q8i(ggml_metal_device_t dev) {
+    dev->props.has_q8i = false;
+    dev->props.q8i_fm  = false;
+
+    const int64_t t_start = ggml_time_us();
+
+    ggml_metal_library_t lib = ggml_metal_library_init_q8i(dev);
+    if (!lib) {
+        GGML_LOG_WARN("%s: int8 Q8_0 GEMM unavailable (compile) - using the existing kernels\n", __func__);
+        return;
+    }
+
+    bool api_ok = false;
+    bool fm_ok  = false;
+    if (!ggml_metal_q8i_check_map(dev, lib, &api_ok, &fm_ok)) {
+        GGML_LOG_WARN("%s: int8 Q8_0 GEMM unavailable (map probe) - using the existing kernels\n", __func__);
+        ggml_metal_library_free(lib);
+        return;
+    }
+
+    const char * env_map = getenv("GGML_METAL_Q8_0_INT8_MAP");
+    if (env_map && strcmp(env_map, "api") == 0) {
+        fm_ok = false;
+    }
+
+    bool ok = false;
+    if (fm_ok) {
+        ok = ggml_metal_q8i_self_test(dev, lib, true);
+        dev->props.q8i_fm = ok;
+    }
+    if (!ok && api_ok) {
+        ok = ggml_metal_q8i_self_test(dev, lib, false);
+    }
+
+    if (!ok) {
+        GGML_LOG_WARN("%s: int8 Q8_0 GEMM failed its self-test (map: API %s, fixed %s) - using the existing kernels\n", __func__,
+                api_ok ? "ok" : "bad", fm_ok ? "ok" : "bad");
+        ggml_metal_library_free(lib);
+        return;
+    }
+
+    dev->library_q8i   = lib;
+    dev->props.has_q8i = true;
+
+    GGML_LOG_INFO("%s: int8 Q8_0 GEMM enabled (%s element map, self-test in %.3f sec)\n", __func__,
+            dev->props.q8i_fm ? "fixed" : "API", (ggml_time_us() - t_start)/1e6);
+}
+
 ggml_metal_device_t ggml_metal_device_init(int device) {
     ggml_metal_device_t dev = calloc(1, sizeof(struct ggml_metal_device));
 
@@ -1276,6 +1602,10 @@ ggml_metal_device_t ggml_metal_device_init(int device) {
                     GGML_LOG_ERROR("%s: error: failed to create library\n", __func__);
                 }
 
+                if (dev->library && dev->props.has_tensor && ggml_metal_q8i_mode() != 0) {
+                    ggml_metal_device_init_q8i(dev);
+                }
+
                 if (dev->props.use_residency_sets) {
                     dev->rsets = ggml_metal_rsets_init(dev);
                 } else {
@@ -1341,6 +1671,9 @@ void ggml_metal_device_free(ggml_metal_device_t dev) {
         ggml_metal_library_free(dev->library);
         dev->library = NULL;
 
+        ggml_metal_library_free(dev->library_q8i);
+        dev->library_q8i = NULL;
+
         if (dev->mtl_queue) {
             [dev->mtl_queue release];
             dev->mtl_queue = nil;
@@ -1365,6 +1698,10 @@ void * ggml_metal_device_get_queue(ggml_metal_device_t dev) {
 
 ggml_metal_library_t ggml_metal_device_get_library(ggml_metal_device_t dev) {
     return dev->library;
+}
+
+ggml_metal_library_t ggml_metal_device_get_library_q8i(ggml_metal_device_t dev) {
+    return dev->props.has_q8i ? dev->library_q8i : NULL;
 }
 
 void ggml_metal_device_rsets_add(ggml_metal_device_t dev, ggml_metal_rset_t rset) {

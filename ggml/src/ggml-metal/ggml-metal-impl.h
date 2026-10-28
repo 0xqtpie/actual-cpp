@@ -491,6 +491,15 @@ typedef struct {
 } ggml_metal_kargs_mul_mm;
 
 typedef struct {
+    int32_t  ne00;  // K
+    int32_t  ne01;  // weight rows
+    int32_t  ne11;  // tokens
+    int32_t  ne0;   // dst row length (floats)
+    uint64_t nb01;
+    uint64_t nb11;
+} ggml_metal_kargs_mul_mm_q8i;
+
+typedef struct {
     int32_t  ne00;
     int32_t  ne01;
     int32_t  ne02;

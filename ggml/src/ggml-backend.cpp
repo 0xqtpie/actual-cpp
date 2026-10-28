@@ -2112,6 +2112,16 @@ ggml_backend_t ggml_backend_sched_get_tensor_backend(ggml_backend_sched_t sched,
 // i.e. the backend's get_alloc_size may return more than ggml_nbytes for the output tensor
 bool ggml_backend_op_alloc_size_may_expand(enum ggml_op op) {
     switch (op) {
+        case GGML_OP_MUL_MAT:
+            {
+                // Metal int8 Q8_0 GEMM activation scratch, only with GGML_METAL_Q8_0_INT8 set in this process:
+                // otherwise every MUL_MAT would cost RPC a GET_ALLOC_SIZE round trip
+                static const bool metal_q8i = [] {
+                    const char * e = getenv("GGML_METAL_Q8_0_INT8");
+                    return e != nullptr && atoi(e) != 0;
+                }();
+                return metal_q8i;
+            }
         case GGML_OP_FLASH_ATTN_EXT:
         case GGML_OP_MUL_MAT_ID:
         case GGML_OP_CUMSUM:
