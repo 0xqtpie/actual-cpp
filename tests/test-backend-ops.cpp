@@ -5601,6 +5601,272 @@ struct test_q8_0_soa_tensor_io : public test_case {
     }
 };
 
+// Computes gf once on backend (a replay when a CUDA graph is active) and compares the
+// output node against a fresh CPU graph whose tensors hold the backend's CURRENT bytes
+// (a marked Q8_0 SoA weight is converted back to GGUF bytes by get_tensor). Returns
+// false and prints when the outputs differ.
+static bool soa_test_verify_vs_cpu(ggml_backend_t backend, ggml_cgraph * gf, ggml_context * ctx, const char * what) {
+    ggml_tensor * out = ggml_get_tensor(ctx, "out");
+    if (out == nullptr) {
+        return false;
+    }
+    ggml_backend_ptr cpu(ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, NULL));
+    if (cpu == nullptr) {
+        return false;
+    }
+    struct soa_verify_ud {
+        double       max_nmse;
+        bool         ok;
+        const char * what;
+    } ud = { 5e-4, true, what };
+    auto callback = [](int index, ggml_tensor * t1, ggml_tensor * t2, void * user_data) -> bool {
+        GGML_UNUSED(index);
+        soa_verify_ud * ud = (soa_verify_ud *) user_data;
+        std::vector<float> f1 = tensor_to_float(t1);
+        std::vector<float> f2 = tensor_to_float(t2);
+        double err = nmse(f1.data(), f2.data(), f1.size());
+        for (size_t i = 0; i < f1.size(); ++i) {
+            if (std::isnan(f1[i]) || std::isnan(f2[i])) {
+                err = 1e100;
+                break;
+            }
+        }
+        if (err > ud->max_nmse) {
+            printf("[%s: output differs from CPU, NMSE = %.3e > %.0e] ", ud->what, err, ud->max_nmse);
+            ud->ok = false;
+        }
+        return true;
+    };
+    const bool cmp = ggml_backend_compare_graph_backend(backend, cpu.get(), gf, callback, &ud, &out, 1);
+    return cmp && ud.ok;
+}
+
+// the layout-epoch term in ggml_cuda_graph_update_required is
+// the only guard against replaying a CUDA graph that was captured before a Q8_0 weight
+// changed layout. This case builds a decode-shape graph (ne11 = 1, the shape CUDA
+// graphs capture) over a repacked weight, runs it until the backend captures and replays,
+// then rewrites the weight with a partial and a full set_tensor. After each rewrite it
+// recomputes until the backend captures and replays the NEW layout, and every verified
+// compute is compared against a CPU reference built from the bytes written last, so a
+// stale replay of the pre-rewrite graph fails. Requires CUDA graphs to be enabled.
+struct test_q8_0_soa_graph_replay : public test_case {
+    const int64_t n; // weight rows (output features); > 5 so the partial write misses some
+    const int64_t k; // reduction dim; multiple of 256
+
+    std::string vars() override {
+        return "soa_replay," + VARS_TO_STR2(n, k);
+    }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    uint64_t op_flops(ggml_tensor * tensor) override {
+        GGML_UNUSED(tensor);
+        return 2 * 2 * n * k;
+    }
+
+    test_q8_0_soa_graph_replay(int64_t n = 256, int64_t k = 512) : n(n), k(k) {}
+
+    bool use_weight_context() override { return true; }
+
+    std::vector<std::string> soa_paths() override {
+        return { "repack", "mmvq" };
+    }
+
+    // 6 computes: direct (repack), direct (stable), capture, then three replays
+    int graph_replay_reps() override { return 6; }
+
+    bool run_whole_graph() override { return true; }
+
+    bool w_written = false;
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "w") == 0) {
+                // written once, before the first compute; later calls must not touch w,
+                // because every write to the marked tensor bumps the layout epoch and
+                // would itself force the rebuild this case is there to test
+                if (!w_written) {
+                    w_written = true;
+                    const std::vector<uint8_t> wq = soa_test_q8_0_bytes(n, k, 1234);
+                    ggml_backend_tensor_set(t, wq.data(), 0, wq.size());
+                }
+            } else if (t->view_src == nullptr) {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        GGML_UNUSED(ctx);
+        GGML_ABORT("needs the weight context");
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        ggml_tensor * w = ggml_new_tensor_2d(ctx_weights, GGML_TYPE_Q8_0, k, n);
+        ggml_set_name(w, "w");
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, 1);
+        ggml_set_name(x, "x");
+        ggml_tensor * out = ggml_mul_mat(ctx, w, x);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    bool post_compute_check(ggml_backend_t backend, ggml_context * ctx, ggml_context * ctx_weights) override {
+        GGML_UNUSED(ctx);
+        ggml_tensor * w = ggml_get_tensor(ctx_weights, "w");
+        const size_t row = w->nb[1];
+        bool ok = true;
+        auto check = [&](bool cond, const char * what) {
+            if (!cond) {
+                printf("[%s] ", what);
+                ok = false;
+            }
+        };
+        auto run_graph = [&]() {
+            return ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS;
+        };
+
+        const int64_t repacks = soa_path_counter(backend, "repack");
+        const int64_t refuses = soa_path_counter(backend, "refuse");
+
+        // partial rewrite between replays: prepare_write restores GGUF bytes on the
+        // device and bumps the epoch; the next compute must run directly and repack,
+        // and the capture after it must bake in the new layout
+        const std::vector<uint8_t> wq2 = soa_test_q8_0_bytes(n, k, 4242);
+        ggml_backend_tensor_set(w, wq2.data() + 2*row, 2*row, 3*row);
+        check(run_graph(), "compute after the partial write failed");
+        check(soa_path_counter(backend, "repack") == repacks + 1, "the partial write was not repacked");
+        check(run_graph(), "compute failed");
+        check(run_graph(), "compute failed");
+        check(run_graph(), "compute failed");
+        check(soa_test_verify_vs_cpu(backend, gf, ctx, "partial-write replay"), "replay after the partial write differs from the CPU reference");
+        check(soa_test_verify_vs_cpu(backend, gf, ctx, "partial-write replay 2"), "replay after the partial write differs from the CPU reference (2)");
+        check(soa_path_counter(backend, "repack") == repacks + 1, "unexpected extra repack after the partial write");
+        check(soa_path_counter(backend, "refuse") == refuses, "capture refused a repack of a marked weight");
+
+        // full rewrite: clears the mark without unpacking, same re-sequence
+        const std::vector<uint8_t> wq3 = soa_test_q8_0_bytes(n, k, 777);
+        ggml_backend_tensor_set(w, wq3.data(), 0, wq3.size());
+        check(run_graph(), "compute after the full write failed");
+        check(soa_path_counter(backend, "repack") == repacks + 2, "the full write was not repacked");
+        check(run_graph(), "compute failed");
+        check(run_graph(), "compute failed");
+        check(run_graph(), "compute failed");
+        check(soa_test_verify_vs_cpu(backend, gf, ctx, "full-write replay"), "replay after the full write differs from the CPU reference");
+        check(soa_test_verify_vs_cpu(backend, gf, ctx, "full-write replay 2"), "replay after the full write differs from the CPU reference (2)");
+        check(soa_path_counter(backend, "repack") == repacks + 2, "unexpected extra repack after the full write");
+        check(soa_path_counter(backend, "refuse") == refuses, "capture refused a repack of a marked weight (2)");
+        return ok;
+    }
+
+    std::string op_desc(ggml_tensor * tensor) override {
+        GGML_UNUSED(tensor);
+        return ggml_op_name(GGML_OP_MUL_MAT);
+    }
+};
+
+// a weight whose FIRST use happens while the stream is
+// capturing must not be repacked (a repack recorded into the graph would rerun on every
+// replay); the captured graph keeps the GGUF readers and the output must still match
+// the CPU reference, on the capturing call and on every later replay. The weight buffer
+// is held at USAGE_COMPUTE (ineligible) for the first compute and switched to
+// USAGE_WEIGHTS right before the capturing call, so ensure() meets an eligible,
+// unmarked weight exactly while capturing and refuses. Requires CUDA graphs enabled;
+// with graphs disabled the 'refuse' path cannot run and the case fails loudly.
+struct test_q8_0_soa_capture_refusal : public test_case {
+    const int64_t n;
+    const int64_t k;
+    int w_inits = 0;
+
+    std::string vars() override {
+        return "soa_refuse," + VARS_TO_STR2(n, k);
+    }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    uint64_t op_flops(ggml_tensor * tensor) override {
+        GGML_UNUSED(tensor);
+        return 2 * 2 * n * k;
+    }
+
+    test_q8_0_soa_capture_refusal(int64_t n = 512, int64_t k = 512) : n(n), k(k) {}
+
+    bool use_weight_context() override { return true; }
+
+    std::vector<std::string> soa_paths() override {
+        return { "refuse" };
+    }
+
+    // 4 computes: direct (GGUF readers, weight ineligible), capture (repack refused,
+    // GGUF kernel captured), then two replays of the refused-repack graph
+    int graph_replay_reps() override { return 4; }
+
+    bool run_whole_graph() override { return true; }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "w") == 0) {
+                // the first compute runs with the weight ineligible; the second (the
+                // capturing one, warmup needs two stable calls) meets it eligible and
+                // unmarked. Later calls must not write w: that would change the path.
+                if (++w_inits == 1) {
+                    ggml_backend_buffer_set_usage(t->buffer, GGML_BACKEND_BUFFER_USAGE_COMPUTE);
+                    const std::vector<uint8_t> wq = soa_test_q8_0_bytes(n, k, 555);
+                    ggml_backend_tensor_set(t, wq.data(), 0, wq.size());
+                } else if (w_inits == 2) {
+                    ggml_backend_buffer_set_usage(t->buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+                }
+            } else if (t->view_src == nullptr) {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        GGML_UNUSED(ctx);
+        GGML_ABORT("needs the weight context");
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        ggml_tensor * w = ggml_new_tensor_2d(ctx_weights, GGML_TYPE_Q8_0, k, n);
+        ggml_set_name(w, "w");
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, 1);
+        ggml_set_name(x, "x");
+        ggml_tensor * out = ggml_mul_mat(ctx, w, x);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    bool post_compute_check(ggml_backend_t backend, ggml_context * ctx, ggml_context * ctx_weights) override {
+        GGML_UNUSED(ctx_weights);
+        bool ok = true;
+        auto check = [&](bool cond, const char * what) {
+            if (!cond) {
+                printf("[%s] ", what);
+                ok = false;
+            }
+        };
+        const int64_t repacks = soa_path_counter(backend, "repack");
+        const int64_t refuses = soa_path_counter(backend, "refuse");
+        check(refuses > 0, "no repack was refused during capture");
+        // later replays of the graph captured at the refused repack
+        check(soa_test_verify_vs_cpu(backend, gf, ctx, "capture-refusal replay"), "replay after the refused repack differs from the CPU reference");
+        check(soa_test_verify_vs_cpu(backend, gf, ctx, "capture-refusal replay 2"), "replay after the refused repack differs from the CPU reference (2)");
+        check(soa_path_counter(backend, "repack") == repacks, "the weight was repacked despite the capture refusal");
+        check(soa_path_counter(backend, "refuse") == refuses, "the refusal count changed after capture");
+        return ok;
+    }
+
+    std::string op_desc(ggml_tensor * tensor) override {
+        GGML_UNUSED(tensor);
+        return ggml_op_name(GGML_OP_MUL_MAT);
+    }
+};
+
 struct test_mul_mat_shared_input : public test_case {
     const int64_t n; // output columns per weight
     const int64_t k; // reduction dim
@@ -10853,6 +11119,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_q8_0_soa_ffn(2048, 12032, 64));
     test_cases.emplace_back(new test_get_rows_q8_0_soa());
     test_cases.emplace_back(new test_q8_0_soa_tensor_io());
+    // CUDA-graph interactions of the SoA layout: replay across a weight layout change
+    // (partial and full rewrite) and a repack refused during capture. Both need
+    // GGML_CUDA_GRAPHS=ON builds; on the GPU host they run with the SoA subset.
+    test_cases.emplace_back(new test_q8_0_soa_graph_replay());
+    test_cases.emplace_back(new test_q8_0_soa_capture_refusal());
 
     // decode-stack mmvq regressions (Q4_K/Q6_K/Q8_0 mul_mat_vector_q, n <= 8):
     // - odd weight-row counts m in {33, 129} so the last CUDA block has

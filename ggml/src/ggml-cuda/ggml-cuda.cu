@@ -792,14 +792,15 @@ static void ggml_backend_cuda_buffer_free_buffer(ggml_backend_buffer_t buffer) {
 static bool ggml_backend_buffer_is_cuda(ggml_backend_buffer_t buffer);
 
 static const char * const ggml_cuda_soa_counter_names[GGML_CUDA_SOA_COUNTER_COUNT] = {
-    "repack", "mmvq", "mmvq_gate", "mmq", "mmq_gate", "gemm", "gemm_pair", "gemm_swiglu", "get_rows",
+    "repack", "mmvq", "mmvq_gate", "mmq", "mmq_gate", "gemm", "gemm_pair", "gemm_swiglu", "get_rows", "refuse",
 };
 
 // Process-wide totals of the per-context counters, printed at exit with GGML_CUDA_SOA_DEBUG=1.
 static struct ggml_cuda_soa_debug_totals_t {
     std::atomic<int64_t> n[GGML_CUDA_SOA_COUNTER_COUNT];
     ~ggml_cuda_soa_debug_totals_t() {
-        if (getenv("GGML_CUDA_SOA_DEBUG") == nullptr) {
+        const char * env = getenv("GGML_CUDA_SOA_DEBUG");
+        if (env == nullptr || std::atoi(env) == 0) {
             return;
         }
         fprintf(stderr, "[soa-debug]");
@@ -958,6 +959,7 @@ bool ggml_cuda_soa_ensure(ggml_backend_cuda_context & ctx, const ggml_tensor * t
     cudaStream_t stream = ctx.stream();
     // A repack recorded into a CUDA graph would run again on every replay.
     if (ggml_cuda_soa_stream_capturing(stream)) {
+        ggml_cuda_soa_count(ctx, GGML_CUDA_SOA_REFUSE);
         return false;
     }
     const int kb = (int)(t->ne[0] / 32);
