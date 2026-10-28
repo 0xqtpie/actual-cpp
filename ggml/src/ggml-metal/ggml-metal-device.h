@@ -80,6 +80,11 @@ void ggml_metal_encoder_debug_group_pop (ggml_metal_encoder_t encoder);
 
 void ggml_metal_encoder_set_pipeline(ggml_metal_encoder_t encoder, struct ggml_metal_pipeline_with_params pipeline);
 
+// GGML_METAL_PROF attribution: after record_pipelines, get_pipelines returns the '+'-joined names of the
+// pipelines set on this encoder; encoders that never enable it record nothing
+void         ggml_metal_encoder_record_pipelines(ggml_metal_encoder_t encoder);
+const char * ggml_metal_encoder_get_pipelines   (ggml_metal_encoder_t encoder);
+
 void ggml_metal_encoder_set_bytes (ggml_metal_encoder_t encoder, void * data, size_t size, int idx);
 void ggml_metal_encoder_set_buffer(ggml_metal_encoder_t encoder, struct ggml_metal_buffer_id buffer, int idx);
 

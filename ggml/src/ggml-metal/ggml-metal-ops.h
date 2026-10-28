@@ -26,6 +26,11 @@ int ggml_metal_op_n_nodes(ggml_metal_op_t ctx);
 
 int ggml_metal_op_encode(ggml_metal_op_t ctx, int idx);
 
+// GGML_METAL_PROF: graph index of non-empty node i, and the pipelines encoded since record_pipelines
+int          ggml_metal_op_graph_idx       (ggml_metal_op_t ctx, int i);
+void         ggml_metal_op_record_pipelines(ggml_metal_op_t ctx);
+const char * ggml_metal_op_pipelines       (ggml_metal_op_t ctx);
+
 //
 // available ops:
 //

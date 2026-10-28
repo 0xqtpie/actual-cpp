@@ -77,6 +77,7 @@ void ggml_metal_cv_set_bool(ggml_metal_cv_t cv, bool value, int32_t idx) {
 
 struct ggml_metal_pipeline {
     id<MTLComputePipelineState> obj;
+    char name[128];
 };
 
 ggml_metal_pipeline_t ggml_metal_pipeline_init(void) {
@@ -84,6 +85,7 @@ ggml_metal_pipeline_t ggml_metal_pipeline_init(void) {
 
     *res = (struct ggml_metal_pipeline) {
         /*.obj  =*/ nil,
+        /*.name =*/ { 0 },
     };
 
     return res;
@@ -800,6 +802,7 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_compile_pipeline(ggml_
 
         res.pipeline = ggml_metal_pipeline_init();
         res.pipeline->obj = obj;
+        snprintf(res.pipeline->name, sizeof(res.pipeline->name), "%s", name);
 
         ggml_metal_pipelines_add(lib->pipelines, name, res.pipeline);
     }
@@ -815,6 +818,8 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_compile_pipeline(ggml_
 
 struct ggml_metal_encoder {
     id<MTLComputeCommandEncoder> obj;
+    bool record;
+    char pipes[512];
 };
 
 ggml_metal_encoder_t ggml_metal_encoder_init(ggml_metal_cmd_buf_t cmd_buf_raw, bool concurrent) {
@@ -854,6 +859,23 @@ void ggml_metal_encoder_set_pipeline(ggml_metal_encoder_t encoder, struct ggml_m
     }
 
     [encoder->obj setComputePipelineState:pipeline.pipeline->obj];
+
+    if (!encoder->record) {
+        return;
+    }
+
+    const size_t n = strlen(encoder->pipes);
+    if (n + 2 < sizeof(encoder->pipes)) {
+        snprintf(encoder->pipes + n, sizeof(encoder->pipes) - n, "%s%s", n ? "+" : "", pipeline.pipeline->name);
+    }
+}
+
+void ggml_metal_encoder_record_pipelines(ggml_metal_encoder_t encoder) {
+    encoder->record = true;
+}
+
+const char * ggml_metal_encoder_get_pipelines(ggml_metal_encoder_t encoder) {
+    return encoder->pipes;
 }
 
 void ggml_metal_encoder_set_bytes(ggml_metal_encoder_t encoder, void * data, size_t size, int idx) {

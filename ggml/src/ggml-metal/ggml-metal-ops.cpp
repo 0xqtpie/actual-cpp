@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <limits>
 #include <cmath>
+#include <cstdlib>
 
 // threadgroups needed to fill the GPU
 // TODO: dedup
@@ -77,6 +78,10 @@ struct ggml_metal_op {
 
     int n_nodes() const {
         return idxs.size();
+    }
+
+    int graph_idx(int i) const {
+        return idxs[i];
     }
 
     ggml_tensor * node(int i) const {
@@ -145,6 +150,18 @@ ggml_metal_op_t ggml_metal_op_init(
 
 void ggml_metal_op_free(ggml_metal_op_t ctx) {
     delete ctx;
+}
+
+int ggml_metal_op_graph_idx(ggml_metal_op_t ctx, int i) {
+    return ctx->graph_idx(i);
+}
+
+void ggml_metal_op_record_pipelines(ggml_metal_op_t ctx) {
+    ggml_metal_encoder_record_pipelines(ctx->enc);
+}
+
+const char * ggml_metal_op_pipelines(ggml_metal_op_t ctx) {
+    return ggml_metal_encoder_get_pipelines(ctx->enc);
 }
 
 int ggml_metal_op_n_nodes(ggml_metal_op_t ctx) {

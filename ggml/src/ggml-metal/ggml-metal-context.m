@@ -11,6 +11,11 @@
 
 #import <Metal/Metal.h>
 
+#include <errno.h>
+#include <stdatomic.h>
+#include <string.h>
+#include <unistd.h>
+
 #undef MIN
 #undef MAX
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
@@ -45,6 +50,10 @@ struct ggml_metal {
 
     // how many times a given op was fused
     uint64_t fuse_cnt[GGML_OP_COUNT];
+
+    // GGML_METAL_PROF=<path>: per-op GPU time, one synchronous command buffer per encoded op
+    FILE * prof;
+    int    prof_graph;
 
     // capture state
     int capture_compute;
@@ -164,6 +173,25 @@ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
         GGML_LOG_INFO("%s: use concurrency    = %s\n", __func__, res->use_concurrency    ? "true" : "false");
         GGML_LOG_INFO("%s: use graph optimize = %s\n", __func__, res->use_graph_optimize ? "true" : "false");
 
+        res->prof       = NULL;
+        res->prof_graph = 0;
+        {
+            const char * val = getenv("GGML_METAL_PROF");
+            if (val) {
+                res->prof = fopen(val, "a");
+                if (res->prof) {
+                    // whole lines per write(), so processes and contexts appending to one file do not split rows
+                    setvbuf(res->prof, NULL, _IOLBF, 0);
+                    GGML_LOG_WARN("%s: GGML_METAL_PROF: serialized per-op timing to %s (not for throughput runs)\n", __func__, val);
+                } else {
+                    static atomic_bool warned = false;
+                    if (!atomic_exchange(&warned, true)) {
+                        GGML_LOG_WARN("%s: GGML_METAL_PROF: cannot open '%s': %s - profiling disabled\n", __func__, val, strerror(errno));
+                    }
+                }
+            }
+        }
+
         res->capture_compute = 0;
         res->capture_started = false;
         res->capture_scope = nil;
@@ -235,6 +263,10 @@ void ggml_metal_free(ggml_metal_t ctx) {
     }
 
     Block_release(ctx->encode_async);
+
+    if (ctx->prof) {
+        fclose(ctx->prof);
+    }
 
     //[ctx->queue release]; // [TAG_QUEUE_PER_BACKEND]
 
@@ -456,10 +488,97 @@ bool ggml_metal_cpy_tensor_async(ggml_metal_t ctx_src, ggml_metal_t ctx_dst, con
     }
 }
 
+static void ggml_metal_prof_shape(char * buf, size_t n, const struct ggml_tensor * t) {
+    if (!t) {
+        snprintf(buf, n, "-");
+        return;
+    }
+    snprintf(buf, n, "%s:%lldx%lldx%lldx%lld", ggml_type_name(t->type),
+            (long long) t->ne[0], (long long) t->ne[1], (long long) t->ne[2], (long long) t->ne[3]);
+}
+
+static enum ggml_status ggml_metal_graph_compute_prof(ggml_metal_t ctx, struct ggml_cgraph * gf) {
+    id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx->dev);
+
+    if (ctx->cmd_buf_last) {
+        [ctx->cmd_buf_last waitUntilCompleted];
+    }
+
+    const int g = ctx->prof_graph++;
+    double t_sum = 0.0;
+    const double t0 = ggml_time_us();
+
+    int idx = 0;
+    while (idx < gf->n_nodes) {
+        @autoreleasepool {
+            id<MTLCommandBuffer> cmd_buf = [queue commandBuffer];
+
+            ggml_metal_op_t ctx_op = ggml_metal_op_init(ctx->dev, cmd_buf, gf, idx, gf->n_nodes,
+                    ctx->use_fusion, false, false, 0, 0);
+            ggml_metal_op_record_pipelines(ctx_op);
+
+            if (ggml_metal_op_n_nodes(ctx_op) == 0) {
+                ggml_metal_op_free(ctx_op);
+                [cmd_buf commit];
+                break;
+            }
+
+            const int gi0 = ggml_metal_op_graph_idx(ctx_op, 0);
+            const int res = ggml_metal_op_encode(ctx_op, 0);
+            const int gi1 = ggml_metal_op_graph_idx(ctx_op, MAX(res, 1) - 1);
+
+            char pipes[512];
+            snprintf(pipes, sizeof(pipes), "%s", ggml_metal_op_pipelines(ctx_op));
+
+            ggml_metal_op_free(ctx_op);
+
+            [cmd_buf commit];
+            [cmd_buf waitUntilCompleted];
+
+            if ([cmd_buf status] != MTLCommandBufferStatusCompleted) {
+                GGML_LOG_ERROR("%s: command buffer failed at node %d\n", __func__, gi0);
+                ctx->has_error = true;
+                return GGML_STATUS_FAILED;
+            }
+
+            if (pipes[0]) {
+                const double us = ([cmd_buf GPUEndTime] - [cmd_buf GPUStartTime])*1e6;
+                t_sum += us;
+
+                const struct ggml_tensor * node = gf->nodes[gi0];
+                const struct ggml_tensor * last = gf->nodes[gi1];
+                char s0[96], s1[96], s2[96], d[96];
+                ggml_metal_prof_shape(s0, sizeof(s0), node->src[0]);
+                ggml_metal_prof_shape(s1, sizeof(s1), node->src[1]);
+                ggml_metal_prof_shape(s2, sizeof(s2), node->src[2]);
+                ggml_metal_prof_shape(d,  sizeof(d),  last);
+
+                fprintf(ctx->prof, "%d\t%d\t%d\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%.3f\t%d\t%p\n",
+                        g, gi0, gi1 - gi0 + 1, ggml_op_desc(node), node->name, last->name, pipes, s0, s1, s2, d, us,
+                        (int) getpid(), (void *) ctx);
+            }
+
+            idx = gi1 + 1;
+            ctx->cmd_buf_last = nil;
+        }
+    }
+
+    fprintf(ctx->prof, "#graph\t%d\tnodes=%d\tgpu_us=%.1f\twall_us=%.1f\tpid=%d\tctx=%p\n",
+            g, gf->n_nodes, t_sum, ggml_time_us() - t0, (int) getpid(), (void *) ctx);
+    fflush(ctx->prof);
+
+    return GGML_STATUS_SUCCESS;
+}
+
 enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph * gf) {
     if (ctx->has_error) {
         GGML_LOG_ERROR("%s: backend is in error state from a previous command buffer failure - recreate the backend to recover\n", __func__);
         return GGML_STATUS_FAILED;
+    }
+
+    if (ctx->prof) {
+        ggml_metal_device_rsets_keep_alive(ctx->dev);
+        return ggml_metal_graph_compute_prof(ctx, gf);
     }
 
     // number of nodes encoded by the main thread (empirically determined)
