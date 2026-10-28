@@ -296,10 +296,72 @@ static void dequantize_row_q4_1_cuda(const void * vx, dst_t * y, const int64_t k
     dequantize_block_q4_1<<<nb, 32, 0, stream>>>(vx, y, nb32);
 }
 
+// sm_120 Q4_K_M prefill dequant-to-f16 route: one 256-thread block per 8
+// superblocks with half2/float2 stores instead of one 32-thread block per superblock
+// with strided 2-byte stores. Identical per-element math (f32 d1*(q&0xF)-m1, then the
+// same cast), so the f16 output is bit-identical to dequantize_block_q4_K.
+template<typename dst_t>
+static __global__ void dequantize_row_q4_K_wide(const void * __restrict__ vx, dst_t * __restrict__ yy, const int64_t nb) {
+    const int64_t ib = (int64_t) blockIdx.x * 8 + threadIdx.x / 32;
+    if (ib >= nb) {
+        return;
+    }
+    const int tid = threadIdx.x % 32;
+
+    const block_q4_K * x = (const block_q4_K *) vx;
+
+    const int64_t il  = tid/8;
+    const int64_t ir  = tid%8;
+    const int64_t is  = 2*il;
+
+    dst_t * y = yy + ib*QK_K + 64*il + 4*ir;
+
+    const float dall = __low2half(x[ib].dm);
+    const float dmin = __high2half(x[ib].dm);
+
+    const uint8_t * q = x[ib].qs + 32*il + 4*ir;
+
+    uint8_t sc, m;
+    get_scale_min_k4(is + 0, x[ib].scales, sc, m);
+    const float d1 = dall * sc; const float m1 = dmin * m;
+    get_scale_min_k4(is + 1, x[ib].scales, sc, m);
+    const float d2 = dall * sc; const float m2 = dmin * m;
+    if constexpr (std::is_same_v<dst_t, half>) {
+        half2 * y2 = (half2 *) y;
+        #pragma unroll
+        for (int l = 0; l < 2; ++l) {
+            y2[l +  0] = __halves2half2(__float2half(d1 * (q[2*l+0] & 0xF) - m1),
+                                        __float2half(d1 * (q[2*l+1] & 0xF) - m1));
+            y2[l + 16] = __halves2half2(__float2half(d2 * (q[2*l+0] >>  4) - m2),
+                                        __float2half(d2 * (q[2*l+1] >>  4) - m2));
+        }
+    } else if constexpr (std::is_same_v<dst_t, float>) {
+        float2 * y2 = (float2 *) y;
+        #pragma unroll
+        for (int l = 0; l < 2; ++l) {
+            y2[l +  0] = make_float2(d1 * (q[2*l+0] & 0xF) - m1, d1 * (q[2*l+1] & 0xF) - m1);
+            y2[l + 16] = make_float2(d2 * (q[2*l+0] >>  4) - m2, d2 * (q[2*l+1] >>  4) - m2);
+        }
+    } else {
+        // other 2-byte dst_t (bf16): keep the scalar stores
+        #pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            y[l +  0] = ggml_cuda_cast<dst_t>(d1 * (q[l] & 0xF) - m1);
+            y[l + 32] = ggml_cuda_cast<dst_t>(d2 * (q[l] >>  4) - m2);
+        }
+    }
+}
+
 template<typename dst_t>
 static void dequantize_row_q4_K_cuda(const void * vx, dst_t * y, const int64_t k, cudaStream_t stream) {
     const int nb = k / QK_K;
+#if defined(GGML_USE_HIP) && defined(__HIP_PLATFORM_AMD__)
     dequantize_block_q4_K<<<nb, 32, 0, stream>>>(vx, y);
+#else
+    // 256-thread blocks over 8 superblocks: fully coalesced 2/4-byte-vector stores
+    // (the 32-thread variant writes 512 B per block as 256 strided 2-byte stores).
+    dequantize_row_q4_K_wide<<<(nb + 7)/8, 256, 0, stream>>>(vx, y, nb);
+#endif
 }
 
 template<typename dst_t>
@@ -308,10 +370,68 @@ static void dequantize_row_q5_K_cuda(const void * vx, dst_t * y, const int64_t k
     dequantize_block_q5_K<<<nb, 64, 0, stream>>>(vx, y);
 }
 
+// sm_120 Q4_K_M prefill dequant-to-f16 route: same wide-block treatment for
+// Q6_K. One 256-thread block covers 4 superblocks at 64 threads each; every thread
+// dequantizes the 4 elements that share its two ql bytes (columns c, c+1 use the low
+// nibbles, c+64, c+65 the high ones) and its two qh bytes, so all loads and the
+// half2/float2 stores are consecutive. Identical per-element math to
+// dequantize_q6_K (f32 d*sc*(q-32), same cast), so the output is bit-identical.
+template<typename dst_t>
+static __global__ void dequantize_row_q6_K_wide(const void * __restrict__ vx, dst_t * __restrict__ yy, const int64_t nb) {
+    const int64_t ib = (int64_t) blockIdx.x * 4 + threadIdx.x / 64;
+    if (ib >= nb) {
+        return;
+    }
+    const int t = threadIdx.x % 64;
+
+    const block_q6_K * x = (const block_q6_K *) vx;
+
+    const int h  = t/32;         // output half: elements 128*h + ...
+    const int c  = 2*(t%32);     // even column 0..62 within the half
+    const int cm = c % 32;       // this thread's qh byte pair starts at qh[32*h + cm]
+    const int sh = 2*(c/32);     // 2-bit qh field shift for columns c, c+1
+
+    dst_t * y = yy + ib*QK_K + 128*h + c;
+
+    const float d = x[ib].d;
+
+    const uint8_t q0 = x[ib].ql[64*h + c + 0];
+    const uint8_t q1 = x[ib].ql[64*h + c + 1];
+    const uint8_t b0 = x[ib].qh[32*h + cm + 0];
+    const uint8_t b1 = x[ib].qh[32*h + cm + 1];
+    const int8_t  s0 = x[ib].scales[8*h + c/16 + 0];
+    const int8_t  s1 = x[ib].scales[8*h + c/16 + 4];
+
+    if constexpr (std::is_same_v<dst_t, half>) {
+        half2 * y2 = (half2 *) y;
+        y2[0] = __halves2half2(__float2half(d * s0 * ((int8_t)(((q0 & 0xF) | (((b0 >> sh) & 3) << 4))) - 32)),
+                                __float2half(d * s0 * ((int8_t)(((q1 & 0xF) | (((b1 >> sh) & 3) << 4))) - 32)));
+        y2[32] = __halves2half2(__float2half(d * s1 * ((int8_t)(((q0 >>  4) | (((b0 >> (sh+4)) & 3) << 4))) - 32)),
+                                __float2half(d * s1 * ((int8_t)(((q1 >>  4) | (((b1 >> (sh+4)) & 3) << 4))) - 32)));
+    } else if constexpr (std::is_same_v<dst_t, float>) {
+        float2 * y2 = (float2 *) y;
+        y2[0] = make_float2(d * s0 * ((int8_t)(((q0 & 0xF) | (((b0 >> sh) & 3) << 4))) - 32),
+                            d * s0 * ((int8_t)(((q1 & 0xF) | (((b1 >> sh) & 3) << 4))) - 32));
+        y2[32] = make_float2(d * s1 * ((int8_t)(((q0 >>  4) | (((b0 >> (sh+4)) & 3) << 4))) - 32),
+                             d * s1 * ((int8_t)(((q1 >>  4) | (((b1 >> (sh+4)) & 3) << 4))) - 32));
+    } else {
+        // other 2-byte dst_t (bf16): keep the scalar stores
+        y[ 0] = ggml_cuda_cast<dst_t>(d * s0 * ((int8_t)(((q0 & 0xF) | (((b0 >> sh) & 3) << 4))) - 32));
+        y[ 1] = ggml_cuda_cast<dst_t>(d * s0 * ((int8_t)(((q1 & 0xF) | (((b1 >> sh) & 3) << 4))) - 32));
+        y[64] = ggml_cuda_cast<dst_t>(d * s1 * ((int8_t)(((q0 >>  4) | (((b0 >> (sh+4)) & 3) << 4))) - 32));
+        y[65] = ggml_cuda_cast<dst_t>(d * s1 * ((int8_t)(((q1 >>  4) | (((b1 >> (sh+4)) & 3) << 4))) - 32));
+    }
+}
+
 template<typename dst_t>
 static void dequantize_row_q6_K_cuda(const void * vx, dst_t * y, const int64_t k, cudaStream_t stream) {
     const int nb = k / QK_K;
+#if defined(GGML_USE_HIP) && defined(__HIP_PLATFORM_AMD__)
     dequantize_block_q6_K<<<nb, 64, 0, stream>>>(vx, y);
+#else
+    // 256-thread blocks over 4 superblocks: vectorized 2/4-byte stores
+    dequantize_row_q6_K_wide<<<(nb + 3)/4, 256, 0, stream>>>(vx, y, nb);
+#endif
 }
 
 template<typename dst_t>
