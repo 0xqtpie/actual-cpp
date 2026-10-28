@@ -3,8 +3,9 @@
 //
 // y[m][n] = sum_b fp32( dw[n][b] * dx[m][b] * dot_b ),  dot_b exact int32 over 32 K.
 // CTA 256 weight rows x 128 tokens x 64 K/stage, 8 warps (4 x 2), warp tile 64 x 64,
-// 3-stage cp.async.cg ring, ldmatrix.x4, magic-bias int->float (no I2F), MMQ's fp32 epilogue chain, 1 CTA/SM,
-// token-tile-fastest raster + deterministic split-K cut at 512-K boundaries.
+// 3-stage cp.async.cg ring, ldmatrix.x4, exact I2F of the block dot, MMQ's fp32 epilogue chain, 1 CTA/SM,
+// weight-tile-fastest raster for K <= 8192 (token-tile-fastest above) + deterministic split-K cut at 512-K
+// boundaries.
 //
 // Weight layout is the SoA repack (soa.cuh): row n (span 34*kb bytes, multiple of 16 B for
 // K % 256 == 0) = [ qs int8[K] | d fp16[kb] ], base = W + n*row_bytes. W qs chunk (16 B) of
@@ -52,6 +53,7 @@
 #define SOA_GEMM_DG_STAGES    (SOA_GEMM_DG_BLOCKS / SOA_GEMM_KB_STAGE) // 8 stages per group
 #define SOA_GEMM_DG_K         (SOA_GEMM_DG_BLOCKS * SOA_GEMM_QK)       // 512: split-K granularity
 #define SOA_GEMM_DG_SLOTS     2
+#define SOA_GEMM_WFAST_MAX_K  8192   // tile raster: weight tile fastest up to this K
 
 // smem map (bytes): stage slot s at s*STAGE_BYTES: [ sW 256x64 | sX 128x64 | sDX 2x128 fp32 ]
 // W-scale slots after the stages: [ slot0 256 rows x 32 B | slot1 ]
@@ -64,13 +66,11 @@
 #define SOA_GEMM_SDW_BASE       (SOA_GEMM_STAGES * SOA_GEMM_STAGE_BYTES)  // 76800
 #define SOA_GEMM_SMEM_BYTES     (SOA_GEMM_SDW_BASE + SOA_GEMM_DG_SLOTS * SOA_GEMM_SDW_SLOT_BYTES) // 93184
 
-// ---------------------------------------------------------------- int32 -> fp32 via the mma accumulator
-// mma adds C = MAGIC_I to the exact block dot x (|x| <= 32*128*128 = 2^19): the int32 result is
-// the bit pattern of the float 1.5*2^23 + x, so fb - 1.5*2^23 = float(x) exactly. No I2F.
-// The epilogue then repeats MMQ's chain acc = RN(float(x) * RN(dw*dx) + acc) so a block
+// ---------------------------------------------------------------- int32 -> fp32 of the block dot
+// mma runs with C = 0 and the exact block dot x (|x| <= 32*128*128 = 2^19) converts with I2F,
+// which is exact below 2^24. I2F issues outside the FMA pipe, which the epilogue below saturates.
+// The epilogue repeats MMQ's chain acc = RN(float(x) * RN(dw*dx) + acc) so a block
 // contributes the same fp32 value as in mul_mat_q.
-#define SOA_GEMM_MAGIC_I 0x4B400000u
-#define SOA_GEMM_MAGIC_F 12582912.0f
 
 // ---------------------------------------------------------------- PTX wrappers
 #ifdef SOA_GEMM_DEVICE_CODE
@@ -99,11 +99,11 @@ static __device__ __forceinline__ float2 soa_gemm_lds_f2(uint32_t addr) {
     asm volatile("ld.shared.v2.f32 {%0, %1}, [%2];\n" : "=f"(v.x), "=f"(v.y) : "r"(addr) : "memory");
     return v;
 }
-// D = A*B + (MAGIC_I in all four C registers)
-static __device__ __forceinline__ void soa_gemm_mma_s8_magic(uint32_t (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1, uint32_t c) {
-    asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
+// D = A*B (C = 0)
+static __device__ __forceinline__ void soa_gemm_mma_s8(int (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %10, %10, %10};\n"
         : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(c), "r"(c), "r"(c), "r"(c));
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(0));
 }
 static __device__ __forceinline__ float soa_gemm_half_lo(uint32_t w) { return __half2float(__ushort_as_half((unsigned short) (w & 0xffffu))); }
 static __device__ __forceinline__ float soa_gemm_half_hi(uint32_t w) { return __half2float(__ushort_as_half((unsigned short) (w >> 16))); }
@@ -158,7 +158,7 @@ static __device__ __forceinline__ int soa_gemm_split_g0(int z, int S, int G) { r
 #endif // SOA_GEMM_DEVICE_CODE
 
 // ---------------------------------------------------------------- the GEMM kernel
-// grid.x = tiles (token tile fastest), grid.y = K splits. Y: [S][M][N] fp32 (S == 1: dst itself).
+// grid.x = tiles (raster: see wfast), grid.y = K splits. Y: [S][M][N] fp32 (S == 1: dst itself).
 // PLANT: 1 skips K-block 1 (global index) -> the planted-bug build must fail every test.
 template <int PLANT>
 static __global__ void __launch_bounds__(SOA_GEMM_NTHREADS, 1)
@@ -171,8 +171,13 @@ mmq_soa_gemm_kernel(const char * __restrict__ W, const int8_t * __restrict__ Xq,
 
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int warp_n = warp % SOA_GEMM_WARPS_N, warp_m = warp / SOA_GEMM_WARPS_N;
-    const int tiles_m = M / SOA_GEMM_BM;
-    const int tm = blockIdx.x % tiles_m, tn = blockIdx.x / tiles_m;
+    const int tiles_m = M / SOA_GEMM_BM, tiles_n = N / SOA_GEMM_BN;
+    // Tile order only (each output's K chain is unchanged): weight tile fastest when K is short, token tile
+    // fastest otherwise. Measured at the 600 W cap on sm_120: weight-fastest is 1.5-3% faster for K = 5120
+    // and ~1% slower for K = 17408 (ffn_down).
+    const bool wfast = K <= SOA_GEMM_WFAST_MAX_K;
+    const int tm = wfast ? blockIdx.x / tiles_n : blockIdx.x % tiles_m;
+    const int tn = wfast ? blockIdx.x % tiles_n : blockIdx.x / tiles_m;
     const int z = blockIdx.y;
     const int n0 = tn * SOA_GEMM_BN, m0 = tm * SOA_GEMM_BM;
     const int G = K / SOA_GEMM_DG_K;
@@ -289,13 +294,13 @@ mmq_soa_gemm_kernel(const char * __restrict__ W, const int8_t * __restrict__ Xq,
                 }
 #pragma unroll
                 for (int ni = 0; ni < SOA_GEMM_NI; ni++) {
-                    uint32_t d[4];
-                    soa_gemm_mma_s8_magic(d, a, b[ni][0], b[ni][1], SOA_GEMM_MAGIC_I);
+                    int d[4];
+                    soa_gemm_mma_s8(d, a, b[ni][0], b[ni][1]);
 #pragma unroll
                     for (int r = 0; r < 4; r++) {
                         const int h = soa_gemm_acc_h(r);
                         // MMQ's per-block chain: acc = RN(float(dot) * RN(dw*dx) + acc); float(dot) is exact
-                        const float fdot = __fsub_rn(__uint_as_float(d[r]), SOA_GEMM_MAGIC_F);
+                        const float fdot = __int2float_rn(d[r]);
                         const float p    = __fmul_rn(dw[h], soa_gemm_acc_tk(r) ? dx[ni].y : dx[ni].x);
                         acc[mi][ni][r] = __fmaf_rn(fdot, p, acc[mi][ni][r]);
                     }
