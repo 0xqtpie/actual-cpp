@@ -910,9 +910,22 @@ static const char * ggml_backend_metal_tuning_device_token(ggml_backend_dev_t de
     return ggml_metal_device_id_token(ggml_metal_device_get_props(ctx_dev)->device_id);
 }
 
+// test hook: how many times the int8 Q8_0 path `name` (ggml_metal_op_q8i_counter) was encoded, or -1 when the
+// path is disabled on backend's device
+static int64_t ggml_backend_metal_q8i_counter(ggml_backend_t backend, const char * name) {
+    ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+    if (dev == nullptr || !ggml_backend_is_metal(backend)) {
+        return -1;
+    }
+    return ggml_metal_op_q8i_counter(ggml_metal_device_get_props((ggml_metal_device_t) dev->context), name);
+}
+
 static void * ggml_backend_metal_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *)ggml_backend_metal_get_features;
+    }
+    if (strcmp(name, "ggml_backend_metal_q8i_counter") == 0) {
+        return (void *)ggml_backend_metal_q8i_counter;
     }
     if (strcmp(name, "ggml_backend_metal_tuning_set_fa_vec_override") == 0) {
         return (void *)ggml_backend_metal_tuning_set_fa_vec_override;

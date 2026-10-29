@@ -133,6 +133,15 @@ int ggml_metal_q8i_mode(void) {
     return mode;
 }
 
+// GGML_METAL_Q8_0_INT8_GLU=0 turns off the fused gate/up + swiglu + ffn_down quantization of the int8 path
+bool ggml_metal_q8i_glu_enabled(void) {
+    static const bool on = [] {
+        const char * e = getenv("GGML_METAL_Q8_0_INT8_GLU");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    return on;
+}
+
 bool ggml_metal_op_mul_mat_use_mma(const struct ggml_tensor * op, bool has_simdgroup_mm) {
     const char * env = getenv("GGML_METAL_FEWROW_MMA");
     if (env != nullptr && env[0] != '\0') {

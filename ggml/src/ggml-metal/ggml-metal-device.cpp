@@ -986,11 +986,30 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_q8_0_i8(g
         res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
     }
 
-    // double-buffered stage: int8 X [2][128][32] + int8 W [2][64][32] + f32 dx [2][128] + f32 dw [2][64]
-    res.nr0  = 64;
+    // 128 tokens x 32 weight rows; double-buffered stage: int8 W [2][32][32] + f32 dx [2][128] + f32 dw [2][32]
+    // (activations are read from device)
+    res.nr0  = 32;
+    res.nr1  = 128;
+    res.nsg  = 4;
+    res.smem = 2*(32*32*2 + 2*128*4 + 2*32*4);
+
+    return res;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_q8_0_i8_swiglu(ggml_metal_library_t lib) {
+    const char * name = "kernel_mul_mm_q8_0_i8_fm_swiglu";
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
+    }
+
+    // the kernel_mul_mm_q8_0_i8_fm tile with 32 gate + 32 up rows; the epilogue reuses the stage memory as
+    // f32 h[128][36], which is larger than the stages
+    res.nr0  = 32;
     res.nr1  = 128;
     res.nsg  = 8;
-    res.smem = 2*(128*32*2 + 64*32*2 + 2*128*4 + 2*64*4);
+    res.smem = std::max(2*(64*32*2 + 2*128*4 + 2*64*4), 128*36*4);
 
     return res;
 }

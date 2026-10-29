@@ -1282,12 +1282,12 @@ static bool ggml_metal_q8i_self_test(ggml_metal_device_t dev, ggml_metal_library
         return false;
     }
 
-    enum { M = 200, N = 128, K = 256, KB = K/32, NB01 = 34*KB };
+    enum { M = 200, MP = 256, N = 128, K = 256, KB = K/32, NB01 = 34*KB };
 
     id<MTLBuffer> bw  = [dev->mtl_device newBufferWithLength:N*NB01            options:MTLResourceStorageModeShared];
     id<MTLBuffer> bx  = [dev->mtl_device newBufferWithLength:M*K*sizeof(float) options:MTLResourceStorageModeShared];
-    id<MTLBuffer> bxq = [dev->mtl_device newBufferWithLength:M*K               options:MTLResourceStorageModeShared];
-    id<MTLBuffer> bxd = [dev->mtl_device newBufferWithLength:M*KB*sizeof(float) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bxq = [dev->mtl_device newBufferWithLength:MP*K               options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bxd = [dev->mtl_device newBufferWithLength:MP*KB*sizeof(float) options:MTLResourceStorageModeShared];
     id<MTLBuffer> by  = [dev->mtl_device newBufferWithLength:M*N*sizeof(float) options:MTLResourceStorageModeShared];
 
     uint8_t * w = (uint8_t *) bw.contents;
@@ -1333,7 +1333,7 @@ static bool ggml_metal_q8i_self_test(ggml_metal_device_t dev, ggml_metal_library
         [enc setBuffer:bx  offset:0 atIndex:1];
         [enc setBuffer:bxq offset:0 atIndex:2];
         [enc setBuffer:bxd offset:0 atIndex:3];
-        [enc dispatchThreadgroups:MTLSizeMake((M*KB + 255)/256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake((MP*KB + 255)/256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
         [enc setComputePipelineState:pm.pipeline->obj];
         [enc setBytes:&args length:sizeof(args) atIndex:0];
@@ -1404,9 +1404,203 @@ static bool ggml_metal_q8i_self_test(ggml_metal_device_t dev, ggml_metal_library
     return ok;
 }
 
+// The fused FFN kernel (gate/up GEMMs + swiglu + quantize for ffn_down) against the unfused sequence it replaces,
+// run on this device: two plain GEMMs, the main library's kernel_swiglu_f32 and the quantizer. Both images (int8
+// and scales, pad rows included) must be bitwise equal. This also checks the pipeline limits of the fused kernel.
+static bool ggml_metal_q8i_self_test_glu(ggml_metal_device_t dev, ggml_metal_library_t lib) {
+    struct ggml_metal_pipeline_with_params pq = ggml_metal_library_get_pipeline_quantize_q8_x(lib);
+    struct ggml_metal_pipeline_with_params pm = ggml_metal_library_get_pipeline_mul_mm_q8_0_i8(lib, true);
+    struct ggml_metal_pipeline_with_params pf = ggml_metal_library_get_pipeline_mul_mm_q8_0_i8_swiglu(lib);
+    struct ggml_metal_pipeline_with_params ps = ggml_metal_library_get_pipeline(dev->library, "kernel_swiglu_f32");
+    if (!ps.pipeline) {
+        ps = ggml_metal_library_compile_pipeline(dev->library, "kernel_swiglu_f32", "kernel_swiglu_f32", nil);
+    }
+    if (!pq.pipeline || !pm.pipeline || !pf.pipeline || !ps.pipeline) {
+        GGML_LOG_WARN("%s: fused FFN pipelines unavailable\n", __func__);
+        return false;
+    }
+    if ((int) pf.pipeline->obj.maxTotalThreadsPerThreadgroup < 32*pf.nsg || (size_t) pf.smem > dev->props.max_theadgroup_memory_size) {
+        GGML_LOG_WARN("%s: fused FFN pipeline limits too small (max threads %d, need %d; smem %zu, max %zu)\n", __func__,
+                (int) pf.pipeline->obj.maxTotalThreadsPerThreadgroup, 32*pf.nsg, (size_t) pf.smem,
+                (size_t) dev->props.max_theadgroup_memory_size);
+        return false;
+    }
+
+    enum { M = 200, MP = 256, N = 128, K = 256, KB = K/32, NB01 = 34*KB, NBQ = MP*N, NBD = MP*(N/32)*4 };
+
+    id<MTLBuffer> bwg = [dev->mtl_device newBufferWithLength:N*NB01              options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bwu = [dev->mtl_device newBufferWithLength:N*NB01              options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bx  = [dev->mtl_device newBufferWithLength:M*K*sizeof(float)   options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bxq = [dev->mtl_device newBufferWithLength:MP*K                options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bxd = [dev->mtl_device newBufferWithLength:MP*KB*sizeof(float) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bg  = [dev->mtl_device newBufferWithLength:M*N*sizeof(float)   options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bu  = [dev->mtl_device newBufferWithLength:M*N*sizeof(float)   options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bh  = [dev->mtl_device newBufferWithLength:M*N*sizeof(float)   options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bq0 = [dev->mtl_device newBufferWithLength:NBQ options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bd0 = [dev->mtl_device newBufferWithLength:NBD options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bq1 = [dev->mtl_device newBufferWithLength:NBQ options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bd1 = [dev->mtl_device newBufferWithLength:NBD options:MTLResourceStorageModeShared];
+
+    uint32_t rng = 0x9e3779b9u;
+#define Q8I_RND() (rng ^= rng << 13, rng ^= rng >> 17, rng ^= rng << 5, rng)
+    for (int t = 0; t < 2; ++t) {
+        uint8_t * w = (uint8_t *) (t == 0 ? bwg : bwu).contents;
+        for (int n = 0; n < N; ++n) {
+            for (int b = 0; b < KB; ++b) {
+                uint8_t * blk = w + n*NB01 + 34*b;
+                const ggml_fp16_t d = ggml_fp32_to_fp16(0.001f + 0.02f*(Q8I_RND() % 1000)/1000.0f);
+                memcpy(blk, &d, 2);
+                for (int i = 0; i < 32; ++i) {
+                    blk[2 + i] = (uint8_t) (int8_t) ((int) (Q8I_RND() % 255) - 127);
+                }
+            }
+        }
+    }
+    float * x = (float *) bx.contents;
+    for (int i = 0; i < M*K; ++i) {
+        x[i] = 2.0f*(Q8I_RND() % 100000)/100000.0f - 1.0f;
+    }
+#undef Q8I_RND
+    // a zero token (h = 0, so amax == 0 in every block), a large token (silu saturates) and a zero block
+    memset(x + 7*K, 0, K*sizeof(float));
+    for (int i = 0; i < K; ++i) {
+        x[11*K + i] *= 400.0f;
+    }
+    for (int i = 0; i < 32; ++i) {
+        x[3*K + 32 + i] = 0.0f;
+    }
+    memset(bq0.contents, 0x5a, NBQ);
+    memset(bd0.contents, 0x5a, NBD);
+    memset(bq1.contents, 0xa5, NBQ);
+    memset(bd1.contents, 0xa5, NBD);
+
+    const ggml_metal_kargs_mul_mm_q8i args = {
+        /*.ne00 =*/ K,
+        /*.ne01 =*/ N,
+        /*.ne11 =*/ M,
+        /*.ne0  =*/ N,
+        /*.nb01 =*/ NB01,
+        /*.nb11 =*/ K*sizeof(float),
+    };
+    // the quantizer reads only ne00, ne11 and nb11
+    const ggml_metal_kargs_mul_mm_q8i hargs = {
+        /*.ne00 =*/ N,
+        /*.ne01 =*/ 0,
+        /*.ne11 =*/ M,
+        /*.ne0  =*/ 0,
+        /*.nb01 =*/ 0,
+        /*.nb11 =*/ N*sizeof(float),
+    };
+    const ggml_metal_kargs_glu gargs = {
+        /*.ne00 =*/ N,
+        /*.nb01 =*/ N*sizeof(float),
+        /*.ne10 =*/ N,
+        /*.nb11 =*/ N*sizeof(float),
+        /*.ne0  =*/ N,
+        /*.nb1  =*/ N*sizeof(float),
+        /*.i00  =*/ 0,
+        /*.i10  =*/ 0,
+        /*.alpha=*/ 0.0f,
+        /*.limit=*/ 0.0f,
+    };
+
+    bool ok = false;
+    @autoreleasepool {
+        id<MTLCommandBuffer> cmd = [dev->mtl_queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+
+        [enc setComputePipelineState:pq.pipeline->obj];
+        [enc setBytes:&args length:sizeof(args) atIndex:0];
+        [enc setBuffer:bx  offset:0 atIndex:1];
+        [enc setBuffer:bxq offset:0 atIndex:2];
+        [enc setBuffer:bxd offset:0 atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake((MP*KB + 255)/256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+        // unfused: gate, up, swiglu, quantize
+        for (int t = 0; t < 2; ++t) {
+            [enc setComputePipelineState:pm.pipeline->obj];
+            [enc setBytes:&args length:sizeof(args) atIndex:0];
+            [enc setBuffer:(t == 0 ? bwg : bwu) offset:0 atIndex:1];
+            [enc setBuffer:bxq offset:0 atIndex:2];
+            [enc setBuffer:bxd offset:0 atIndex:3];
+            [enc setBuffer:(t == 0 ? bg : bu) offset:0 atIndex:4];
+            [enc setThreadgroupMemoryLength:pm.smem atIndex:0];
+            [enc dispatchThreadgroups:MTLSizeMake((M + pm.nr1 - 1)/pm.nr1, N/pm.nr0, 1) threadsPerThreadgroup:MTLSizeMake(32, pm.nsg, 1)];
+        }
+
+        [enc setComputePipelineState:ps.pipeline->obj];
+        [enc setBytes:&gargs length:sizeof(gargs) atIndex:0];
+        [enc setBuffer:bg offset:0 atIndex:1];
+        [enc setBuffer:bu offset:0 atIndex:2];
+        [enc setBuffer:bh offset:0 atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(MIN((int) ps.pipeline->obj.maxTotalThreadsPerThreadgroup, N/2), 1, 1)];
+
+        [enc setComputePipelineState:pq.pipeline->obj];
+        [enc setBytes:&hargs length:sizeof(hargs) atIndex:0];
+        [enc setBuffer:bh  offset:0 atIndex:1];
+        [enc setBuffer:bq0 offset:0 atIndex:2];
+        [enc setBuffer:bd0 offset:0 atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake((MP*(N/32) + 255)/256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+        // fused
+        [enc setComputePipelineState:pf.pipeline->obj];
+        [enc setBytes:&args length:sizeof(args) atIndex:0];
+        [enc setBuffer:bwg offset:0 atIndex:1];
+        [enc setBuffer:bxq offset:0 atIndex:2];
+        [enc setBuffer:bxd offset:0 atIndex:3];
+        [enc setBuffer:bq1 offset:0 atIndex:4];
+        [enc setBuffer:bwu offset:0 atIndex:5];
+        [enc setBuffer:bd1 offset:0 atIndex:6];
+        [enc setThreadgroupMemoryLength:pf.smem atIndex:0];
+        [enc dispatchThreadgroups:MTLSizeMake((M + pf.nr1 - 1)/pf.nr1, N/pf.nr0, 1) threadsPerThreadgroup:MTLSizeMake(32, pf.nsg, 1)];
+
+        [enc endEncoding];
+        [cmd commit];
+        [cmd waitUntilCompleted];
+
+        ok = cmd.status == MTLCommandBufferStatusCompleted;
+    }
+
+    int n_bad = -1;
+    if (ok) {
+        const uint8_t * q0 = (const uint8_t *) bq0.contents;
+        const uint8_t * q1 = (const uint8_t *) bq1.contents;
+        const uint8_t * d0 = (const uint8_t *) bd0.contents;
+        const uint8_t * d1 = (const uint8_t *) bd1.contents;
+        n_bad = 0;
+        for (int i = 0; i < NBQ; ++i) {
+            n_bad += q0[i] != q1[i];
+        }
+        for (int i = 0; i < NBD; i += 4) {
+            n_bad += memcmp(d0 + i, d1 + i, 4) != 0;
+        }
+        ok = n_bad == 0;
+    }
+
+    GGML_LOG_INFO("%s: fused FFN: %d of %d int8 values and scales differ from the unfused sequence\n", __func__,
+            n_bad, NBQ + NBD/4);
+
+    [bwg release];
+    [bwu release];
+    [bx  release];
+    [bxq release];
+    [bxd release];
+    [bg  release];
+    [bu  release];
+    [bh  release];
+    [bq0 release];
+    [bd0 release];
+    [bq1 release];
+    [bd1 release];
+
+    return ok;
+}
+
 static void ggml_metal_device_init_q8i(ggml_metal_device_t dev) {
     dev->props.has_q8i = false;
     dev->props.q8i_fm  = false;
+    dev->props.q8i_glu = false;
 
     const int64_t t_start = ggml_time_us();
 
@@ -1448,8 +1642,16 @@ static void ggml_metal_device_init_q8i(ggml_metal_device_t dev) {
     dev->library_q8i   = lib;
     dev->props.has_q8i = true;
 
-    GGML_LOG_INFO("%s: int8 Q8_0 GEMM enabled (%s element map, self-test in %.3f sec)\n", __func__,
-            dev->props.q8i_fm ? "fixed" : "API", (ggml_time_us() - t_start)/1e6);
+    // a failure here disables only the fusion: the plain int8 GEMM runs gate, up and ffn_down
+    if (dev->props.q8i_fm && ggml_metal_q8i_glu_enabled()) {
+        dev->props.q8i_glu = ggml_metal_q8i_self_test_glu(dev, lib);
+        if (!dev->props.q8i_glu) {
+            GGML_LOG_WARN("%s: fused int8 FFN failed its self-test - gate/up/swiglu/down run unfused\n", __func__);
+        }
+    }
+
+    GGML_LOG_INFO("%s: int8 Q8_0 GEMM enabled (%s element map, fused FFN %s, self-test in %.3f sec)\n", __func__,
+            dev->props.q8i_fm ? "fixed" : "API", dev->props.q8i_glu ? "on" : "off", (ggml_time_us() - t_start)/1e6);
 }
 
 //

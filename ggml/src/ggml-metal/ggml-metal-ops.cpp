@@ -100,6 +100,28 @@ struct ggml_metal_op {
         return ggml_can_fuse_ext(gf, idxs.data() + i0, ops, n_ops);
     }
 
+    // nodes i0 .. i0 + n_ops - 1 with ops, whose results are used only inside the set except for outputs
+    bool can_fuse_subgraph(int i0, const ggml_op * ops, int n_ops, const ggml_tensor ** outputs, int n_outputs) const {
+        if (i0 + n_ops > n_nodes()) {
+            return false;
+        }
+
+        std::vector<int> outs(n_outputs);
+        for (int i = 0; i < n_outputs; i++) {
+            outs[i] = -1;
+            for (int j = 0; j < n_ops; j++) {
+                if (node(i0 + j) == outputs[i]) {
+                    outs[i] = idxs[i0 + j];
+                }
+            }
+            if (outs[i] < 0) {
+                return false;
+            }
+        }
+
+        return ggml_can_fuse_subgraph_ext(gf, idxs.data() + i0, n_ops, ops, outs.data(), n_outputs);
+    }
+
     ggml_metal_device_t  dev;
     ggml_metal_library_t lib;
     ggml_metal_encoder_t enc;
@@ -2470,13 +2492,46 @@ bool ggml_metal_op_mul_mat_use_q8i(const ggml_metal_device_props * props, const 
     return props->has_q8i && ggml_metal_op_mul_mat_q8i_eligible(op);
 }
 
+// bytes kernel_quantize_q8_x writes for M tokens of K values: tile-blocked int8 activations and their f32
+// scales, tokens padded to the 128-token tile
+static size_t ggml_metal_q8i_image_size(int64_t M, int64_t K) {
+    const size_t Mp = (size_t) GGML_PAD(M, 128);
+    return Mp*(size_t) K + Mp*(size_t) (K/32)*sizeof(float);
+}
+
 size_t ggml_metal_op_mul_mat_extra_q8i(const ggml_metal_device_props * props, const ggml_tensor * op) {
     if (!ggml_metal_op_mul_mat_use_q8i(props, op)) {
         return 0;
     }
-    const int64_t K = op->src[0]->ne[0];
-    const int64_t M = op->src[1]->ne[1];
-    return GGML_PAD(M*K, 16) + M*(K/32)*sizeof(float);
+    return ggml_metal_q8i_image_size(op->src[1]->ne[1], op->src[0]->ne[0]);
+}
+
+// encode counts of the int8 paths, for tests that must prove a path ran (ggml_backend_metal_q8i_counter)
+enum ggml_metal_q8i_counter_id {
+    GGML_METAL_Q8I_COUNT_GEMM,        // plain int8 GEMM
+    GGML_METAL_Q8I_COUNT_GLU,         // fused gate/up + swiglu + ffn_down sequence
+    GGML_METAL_Q8I_COUNT_GLU_SIZE,    // fusion refused: x's image does not fit the swiglu allocation
+    GGML_METAL_Q8I_COUNT_GLU_OVERLAP, // fusion refused: x's image or ffn_down's output overlaps a live input
+    GGML_METAL_Q8I_COUNT_N,
+};
+
+static const char * const ggml_metal_q8i_counter_names[GGML_METAL_Q8I_COUNT_N] = {
+    "gemm", "glu", "glu_size", "glu_overlap",
+};
+
+static std::atomic<int64_t> ggml_metal_q8i_counters[GGML_METAL_Q8I_COUNT_N];
+
+int64_t ggml_metal_op_q8i_counter(const ggml_metal_device_props * props, const char * name) {
+    for (int i = 0; i < GGML_METAL_Q8I_COUNT_N; ++i) {
+        if (strcmp(name, ggml_metal_q8i_counter_names[i]) != 0) {
+            continue;
+        }
+        if (!props->has_q8i || (i != GGML_METAL_Q8I_COUNT_GEMM && (!props->q8i_glu || !ggml_metal_q8i_glu_enabled()))) {
+            return -1;
+        }
+        return ggml_metal_q8i_counters[i].load();
+    }
+    return -1;
 }
 
 static int ggml_metal_op_mul_mat_q8i(ggml_metal_op_t ctx, int idx) {
@@ -2500,16 +2555,20 @@ static int ggml_metal_op_mul_mat_q8i(ggml_metal_op_t ctx, int idx) {
         GGML_ASSERT(offs + ggml_nbytes(op) + extra <= ggml_backend_buffer_get_size(op->buffer));
     }
 
+    ggml_metal_q8i_counters[GGML_METAL_Q8I_COUNT_GEMM]++;
+
     static std::atomic<bool> logged{false};
     if (!logged.exchange(true)) {
         GGML_LOG_INFO("%s: int8 Q8_0 GEMM dispatched (first op '%s', M = %d, N = %d, K = %d, %s element map)\n", __func__,
                 op->name, M, N, K, props_dev->q8i_fm ? "fixed" : "API");
     }
 
+    const int32_t Mp = GGML_PAD(M, 128);
+
     ggml_metal_buffer_id bid_xq = ggml_metal_get_buffer_id(op);
     bid_xq.offs += ggml_nbytes(op);
     ggml_metal_buffer_id bid_xd = bid_xq;
-    bid_xd.offs += GGML_PAD((size_t) M*K, 16);
+    bid_xd.offs += (size_t) Mp*K;
 
     ggml_metal_kargs_mul_mm_q8i args = {
         /*.ne00 =*/ K,
@@ -2522,7 +2581,7 @@ static int ggml_metal_op_mul_mat_q8i(ggml_metal_op_t ctx, int idx) {
 
     {
         auto pipeline = ggml_metal_library_get_pipeline_quantize_q8_x(lib);
-        const int n = M*(K/32);
+        const int n = Mp*(K/32);
 
         ggml_metal_encoder_set_pipeline(enc, pipeline);
         ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
@@ -2678,6 +2737,200 @@ static int ggml_metal_op_mul_mat_q4kt(ggml_metal_op_t ctx, int idx) {
     return 1;
 }
 
+// gate/up GEMMs + swiglu + ffn_down's activation quantization in one kernel: for the node sequence
+//   a = MUL_MAT(W_a, x), b = MUL_MAT(W_b, x), g = SWIGLU(gate, up) with {gate, up} = {a, b}, MUL_MAT(W_down, g)
+// whose a, b and g have no other users. x is quantized once into g's allocation (g itself is never written; the
+// image must fit there and must not overlap x or any weight), the fused kernel writes ffn_down's int8 activations
+// into ffn_down's scratch, then ffn_down runs on them. a and b are not written.
+// Returns 0 when the pattern does not apply; the unfused nodes then run, each with its own reserved scratch.
+static bool ggml_metal_q8i_overlap(const ggml_tensor * a, size_t na, const ggml_tensor * b, size_t nb) {
+    if (a->buffer == nullptr || a->buffer != b->buffer) {
+        return false;
+    }
+    const char * pa = (const char *) a->data;
+    const char * pb = (const char *) b->data;
+    return pa < pb + nb && pb < pa + na;
+}
+
+static int ggml_metal_op_mul_mat_q8i_swiglu(ggml_metal_op_t ctx, int idx) {
+    const ggml_metal_device_props * props_dev = ggml_metal_device_get_props(ctx->dev);
+    if (!ctx->use_fusion || !props_dev->has_q8i || !props_dev->q8i_glu || !ggml_metal_q8i_glu_enabled() ||
+        idx + 3 >= ctx->n_nodes()) {
+        return 0;
+    }
+
+    ggml_tensor * a    = ctx->node(idx);
+    ggml_tensor * b    = ctx->node(idx + 1);
+    ggml_tensor * glu  = ctx->node(idx + 2);
+    ggml_tensor * down = ctx->node(idx + 3);
+
+    if (b->op != GGML_OP_MUL_MAT || glu->op != GGML_OP_GLU || down->op != GGML_OP_MUL_MAT) {
+        return 0;
+    }
+    if (ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU || glu->src[1] == nullptr || ggml_get_op_params_i32(glu, 1) != 0) {
+        return 0;
+    }
+    ggml_tensor * gate = glu->src[0];
+    ggml_tensor * up   = glu->src[1];
+    if (!((gate == a && up == b) || (gate == b && up == a)) || down->src[1] != glu) {
+        return 0;
+    }
+    if (!ggml_metal_op_mul_mat_q8i_eligible(a) || !ggml_metal_op_mul_mat_q8i_eligible(b) || !ggml_metal_op_mul_mat_q8i_eligible(down)) {
+        return 0;
+    }
+    if (a->src[1] != b->src[1] || !ggml_are_same_shape(gate->src[0], up->src[0]) || gate->src[0]->nb[1] != up->src[0]->nb[1] ||
+        !ggml_are_same_shape(glu, gate) || !ggml_is_contiguous(glu) || down->src[0]->ne[0] != gate->ne[0]) {
+        return 0;
+    }
+    if (ggml_metal_get_buffer_id(a->src[1]).offs % 16 != 0 || glu->buffer == nullptr) {
+        return 0;
+    }
+    {
+        const ggml_op ops[4] = { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU, GGML_OP_MUL_MAT };
+        const ggml_tensor * outs[1] = { down };
+        if (!ctx->can_fuse_subgraph(idx, ops, 4, outs, 1)) {
+            return 0;
+        }
+    }
+    // x's image goes into the swiglu tensor's allocation, so it must fit there (n_ff/n_embd near 1/4, e.g. a
+    // 2048 -> 512 shared expert, leaves no room for the scales)
+    const size_t x_img = ggml_metal_q8i_image_size(a->src[1]->ne[1], a->src[0]->ne[0]);
+    if (x_img > ggml_backend_buffer_get_alloc_size(glu->buffer, glu)) {
+        ggml_metal_q8i_counters[GGML_METAL_Q8I_COUNT_GLU_SIZE]++;
+        return 0;
+    }
+    // the allocator may place g on memory of x (freed after up, before g is allocated): the quantizer would then
+    // overwrite its own input. Check every range the fused sequence reads against the ranges it writes.
+    {
+        const size_t y_img = ggml_nbytes(down) + ggml_metal_op_mul_mat_extra_q8i(props_dev, down);
+        if (ggml_metal_q8i_overlap(glu,  x_img, a->src[1],     ggml_nbytes(a->src[1]))     ||
+            ggml_metal_q8i_overlap(glu,  x_img, a->src[0],     ggml_nbytes(a->src[0]))     ||
+            ggml_metal_q8i_overlap(glu,  x_img, b->src[0],     ggml_nbytes(b->src[0]))     ||
+            ggml_metal_q8i_overlap(glu,  x_img, down->src[0],  ggml_nbytes(down->src[0]))  ||
+            ggml_metal_q8i_overlap(down, y_img, glu,           x_img)                      ||
+            ggml_metal_q8i_overlap(down, y_img, a->src[0],     ggml_nbytes(a->src[0]))     ||
+            ggml_metal_q8i_overlap(down, y_img, b->src[0],     ggml_nbytes(b->src[0]))) {
+            ggml_metal_q8i_counters[GGML_METAL_Q8I_COUNT_GLU_OVERLAP]++;
+            return 0;
+        }
+    }
+
+    ggml_metal_library_t lib = ggml_metal_device_get_library_q8i(ctx->dev);
+    ggml_metal_encoder_t enc = ctx->enc;
+
+    // compiled and checked by the device self-test (props.q8i_glu); a nil pipeline falls back instead of aborting
+    const auto pipeline_q = ggml_metal_library_get_pipeline_quantize_q8_x(lib);
+    const auto pipeline_f = ggml_metal_library_get_pipeline_mul_mm_q8_0_i8_swiglu(lib);
+    const auto pipeline_d = ggml_metal_library_get_pipeline_mul_mm_q8_0_i8(lib, true);
+    if (!pipeline_q.pipeline || !pipeline_f.pipeline || !pipeline_d.pipeline) {
+        return 0;
+    }
+
+    const int32_t K  = gate->src[0]->ne[0];
+    const int32_t N  = gate->src[0]->ne[1];
+    const int32_t M  = gate->src[1]->ne[1];
+    const int32_t ND = down->src[0]->ne[1];
+
+    // ffn_down's scratch tail was reserved by get_alloc_size (it is eligible)
+    {
+        const size_t extra = ggml_metal_op_mul_mat_extra_q8i(props_dev, down);
+        const size_t offs  = (const char *) down->data - (const char *) ggml_backend_buffer_get_base(down->buffer);
+        GGML_ASSERT(lib != nullptr && extra > 0);
+        GGML_ASSERT(offs + ggml_nbytes(down) + extra <= ggml_backend_buffer_get_size(down->buffer));
+    }
+
+    ggml_metal_q8i_counters[GGML_METAL_Q8I_COUNT_GLU]++;
+
+    static std::atomic<bool> logged{false};
+    if (!logged.exchange(true)) {
+        GGML_LOG_INFO("%s: fused int8 gate/up + swiglu + quantize dispatched (first '%s', M = %d, N = %d, K = %d)\n", __func__,
+                down->name, M, N, K);
+    }
+
+    const int32_t Mp = GGML_PAD(M, 128);
+
+    ggml_metal_buffer_id bid_xq = ggml_metal_get_buffer_id(glu);
+    ggml_metal_buffer_id bid_xd = bid_xq;
+    bid_xd.offs += (size_t) Mp*K;
+
+    ggml_metal_buffer_id bid_yq = ggml_metal_get_buffer_id(down);
+    bid_yq.offs += ggml_nbytes(down);
+    ggml_metal_buffer_id bid_yd = bid_yq;
+    bid_yd.offs += (size_t) Mp*N;
+
+    // the fused op writes ffn_down's dst and scratch, which earlier concurrent nodes are not checked against
+    ggml_metal_op_concurrency_reset(ctx);
+
+    ggml_metal_kargs_mul_mm_q8i args = {
+        /*.ne00 =*/ K,
+        /*.ne01 =*/ N,
+        /*.ne11 =*/ M,
+        /*.ne0  =*/ N,
+        /*.nb01 =*/ gate->src[0]->nb[1],
+        /*.nb11 =*/ gate->src[1]->nb[1],
+    };
+
+    {
+        const auto & pipeline = pipeline_q;
+        const int n = Mp*(K/32);
+
+        ggml_metal_encoder_set_pipeline(enc, pipeline);
+        ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(gate->src[1]), 1);
+        ggml_metal_encoder_set_buffer  (enc, bid_xq, 2);
+        ggml_metal_encoder_set_buffer  (enc, bid_xd, 3);
+
+        ggml_metal_encoder_dispatch_threadgroups(enc, (n + 255)/256, 1, 1, 256, 1, 1);
+    }
+
+    ggml_metal_op_concurrency_reset(ctx);
+
+    {
+        const auto & pipeline = pipeline_f;
+
+        ggml_metal_encoder_set_pipeline(enc, pipeline);
+        ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(gate->src[0]), 1);
+        ggml_metal_encoder_set_buffer  (enc, bid_xq, 2);
+        ggml_metal_encoder_set_buffer  (enc, bid_xd, 3);
+        ggml_metal_encoder_set_buffer  (enc, bid_yq, 4);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(up->src[0]), 5);
+        ggml_metal_encoder_set_buffer  (enc, bid_yd, 6);
+
+        ggml_metal_encoder_set_threadgroup_memory_size(enc, pipeline.smem, 0);
+
+        ggml_metal_encoder_dispatch_threadgroups(enc, (M + pipeline.nr1 - 1)/pipeline.nr1, N/pipeline.nr0, 1, 32, pipeline.nsg, 1);
+    }
+
+    ggml_metal_op_concurrency_reset(ctx);
+
+    {
+        ggml_metal_kargs_mul_mm_q8i dargs = {
+            /*.ne00 =*/ N,
+            /*.ne01 =*/ ND,
+            /*.ne11 =*/ M,
+            /*.ne0  =*/ (int32_t) down->ne[0],
+            /*.nb01 =*/ down->src[0]->nb[1],
+            /*.nb11 =*/ down->src[1]->nb[1],
+        };
+
+        const auto & pipeline = pipeline_d;
+
+        ggml_metal_encoder_set_pipeline(enc, pipeline);
+        ggml_metal_encoder_set_bytes   (enc, &dargs, sizeof(dargs), 0);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(down->src[0]), 1);
+        ggml_metal_encoder_set_buffer  (enc, bid_yq, 2);
+        ggml_metal_encoder_set_buffer  (enc, bid_yd, 3);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(down), 4);
+
+        ggml_metal_encoder_set_threadgroup_memory_size(enc, pipeline.smem, 0);
+
+        ggml_metal_encoder_dispatch_threadgroups(enc, (M + pipeline.nr1 - 1)/pipeline.nr1, ND/pipeline.nr0, 1, 32, pipeline.nsg, 1);
+    }
+
+    return 4;
+}
+
 int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
 
@@ -2700,6 +2953,10 @@ int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
 
     if (ggml_metal_op_mul_mat_use_mma(op, props_dev->has_simdgroup_mm)) {
         return ggml_metal_op_mul_mat_mma(ctx, idx);
+    }
+
+    if (const int n_fuse = ggml_metal_op_mul_mat_q8i_swiglu(ctx, idx); n_fuse > 0) {
+        return n_fuse;
     }
 
     if (ggml_metal_op_mul_mat_q8i_eligible(op)) {

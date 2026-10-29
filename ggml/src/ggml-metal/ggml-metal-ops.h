@@ -40,6 +40,8 @@ bool   ggml_metal_op_mul_mat_use_q8i  (const struct ggml_metal_device_props * pr
 size_t ggml_metal_op_mul_mat_extra_q8i(const struct ggml_metal_device_props * props, const struct ggml_tensor * op);
 bool   ggml_metal_op_mul_mat_use_q4kt  (const struct ggml_metal_device_props * props, const struct ggml_tensor * op);
 size_t ggml_metal_op_mul_mat_extra_q4kt(const struct ggml_metal_device_props * props, const struct ggml_tensor * op);
+// encode count of an int8 path ("gemm", "glu", "glu_size", "glu_overlap"); -1 when the path is disabled
+int64_t ggml_metal_op_q8i_counter(const struct ggml_metal_device_props * props, const char * name);
 
 // tokens per expert
 size_t ggml_metal_op_mul_mat_id_extra_tpe(const struct ggml_tensor * op);

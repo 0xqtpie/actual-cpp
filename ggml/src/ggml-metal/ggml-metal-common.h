@@ -59,6 +59,7 @@ bool ggml_metal_op_mul_mat_use_mma(const struct ggml_tensor * op, bool has_simdg
 // GGML_METAL_Q8_0_INT8: 0 = off, 1 = int8 Q8_0 GEMM where the device passed its self-test,
 // 2 = as 1, and abort when an eligible MUL_MAT does not take the int8 path
 int ggml_metal_q8i_mode(void);
+bool ggml_metal_q8i_glu_enabled(void);
 
 // GGML_METAL_Q4K_TENSOR: 0 = off, 1 = Q4_K/Q6_K f16 tensor-op GEMM where the device passed its self-test,
 // 2 = as 1, and abort when an eligible MUL_MAT does not take that path

@@ -1138,6 +1138,20 @@ static int64_t soa_path_counter(ggml_backend_t backend, const char * name) {
     return fn ? fn(backend, name) : -1;
 }
 
+// Encode count of the Metal int8 Q8_0 path `name` on backend (ggml_backend_metal_q8i_counter: "gemm", "glu",
+// "glu_size", "glu_overlap"), or -1 when the path is disabled (not Metal, GGML_METAL_Q8_0_INT8 unset, self-test
+// failed, or GGML_METAL_Q8_0_INT8_GLU=0 for the glu counters).
+static int64_t metal_q8i_counter(ggml_backend_t backend, const char * name) {
+    ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    if (reg == nullptr) {
+        return -1;
+    }
+    using q8i_counter_t = int64_t (*)(ggml_backend_t, const char *);
+    auto fn = (q8i_counter_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_metal_q8i_counter");
+    return fn ? fn(backend, name) : -1;
+}
+
 struct test_case {
     virtual ~test_case() {}
 
@@ -1237,6 +1251,9 @@ struct test_case {
     // CUDA Q8_0 SoA paths (counter names of ggml_backend_cuda_soa_counter) that must run on
     // backend1 during this case. Without an enabled SoA path the case is not supported.
     virtual std::vector<std::string> soa_paths() { return {}; }
+    // Metal int8 Q8_0 paths (metal_q8i_counter) that must run on backend1 during this case; not supported
+    // when one of them is disabled.
+    virtual std::vector<std::string> metal_q8i_paths() { return {}; }
     // Runs after the backend comparison with the backend1 tensors (and gf) still allocated.
     virtual bool post_compute_check(ggml_backend_t backend, ggml_context * ctx, ggml_context * ctx_weights) {
         GGML_UNUSED(backend);
@@ -1411,6 +1428,18 @@ struct test_case {
             }
             soa_before.push_back(count);
         }
+        const std::vector<std::string> required_q8i_paths = metal_q8i_paths();
+        std::vector<int64_t> q8i_before;
+        for (const std::string & path : required_q8i_paths) {
+            const int64_t count = metal_q8i_counter(backend1, path.c_str());
+            if (count < 0) {
+                test_result result(ggml_backend_name(backend1), current_op_name, vars(), "test", false, false,
+                                   "Metal int8 path '" + path + "' disabled: needs GGML_METAL_Q8_0_INT8 on a tensor-API device");
+                print_test_result_locked(output_printer, result);
+                return test_status_t::NOT_SUPPORTED;
+            }
+            q8i_before.push_back(count);
+        }
 
         // post-graph sentinel
         add_sentinel(ctx.get());
@@ -1548,6 +1577,12 @@ struct test_case {
         for (size_t i = 0; i < required_soa_paths.size(); ++i) {
             if (soa_path_counter(backend1, required_soa_paths[i].c_str()) <= soa_before[i]) {
                 printf("[Q8_0 SoA path '%s' did not run] ", required_soa_paths[i].c_str());
+                soa_ok = false;
+            }
+        }
+        for (size_t i = 0; i < required_q8i_paths.size(); ++i) {
+            if (metal_q8i_counter(backend1, required_q8i_paths[i].c_str()) <= q8i_before[i]) {
+                printf("[Metal int8 path '%s' did not run] ", required_q8i_paths[i].c_str());
                 soa_ok = false;
             }
         }
@@ -10377,6 +10412,214 @@ static const ggml_type other_types[] = {
 #endif
 
 // Test cases for evaluation: should try to cover edge cases while using small input sizes to keep the runtime low
+// Q8_0 FFN gate/up -> swiglu -> down: the Metal int8 path (GGML_METAL_Q8_0_INT8) fuses the four nodes.
+// mode 0: against the CPU.
+// mode 1: gate computed after up, fused minus unfused (below).
+// mode 2: the fused FFN minus the same FFN with the swiglu result kept as a graph output (not fusable), which must
+//         be exactly zero; the fused path must have run.
+// mode 3: as 2 with a sentinel right after the swiglu tensor, for an n_ff/n_embd at which x's int8 image and its
+//         scales do not fit the swiglu allocation: the fusion must be refused and nothing written past it.
+// mode 4: as 2, then the same FFN through ggml_gallocr in a graph where the allocator places the swiglu tensor on
+//         x (x is freed after up): the fusion must be refused and the result equal the unfused one exactly.
+struct test_q8_0_ffn_swiglu : public test_case {
+    const int64_t n_embd, n_ff, t;
+    const int mode;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT";
+    }
+
+    std::string vars() override {
+        return "q8_ffn," + VARS_TO_STR4(n_embd, n_ff, t, mode);
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::vector<std::string> metal_q8i_paths() override {
+        switch (mode) {
+            case 0:  return {};
+            case 3:  return { "glu_size" };
+            default: return { "glu" };
+        }
+    }
+
+    double max_nmse_err() override { return mode == 0 ? 5e-4 : 0.0; }
+
+    double err(const float * a, const float * b, size_t n) override {
+        if (mode == 0) {
+            return nmse(a, b, n);
+        }
+        double max_abs = 0.0;
+        for (size_t i = 0; i < n; i++) {
+            max_abs = std::max(max_abs, fabs((double) a[i] - (double) b[i]));
+        }
+        return max_abs;
+    }
+
+    test_q8_0_ffn_swiglu(int64_t n_embd, int64_t n_ff, int64_t t, int mode)
+        : n_embd(n_embd), n_ff(n_ff), t(t), mode(mode) {}
+
+    ggml_tensor * ffn(ggml_context * ctx, ggml_tensor * x, ggml_tensor * w_gate, ggml_tensor * w_up, ggml_tensor * w_down, bool fusable) {
+        ggml_tensor * gate;
+        ggml_tensor * up;
+        if (mode == 1) {
+            up   = ggml_mul_mat(ctx, w_up, x);
+            gate = ggml_mul_mat(ctx, w_gate, x);
+        } else {
+            gate = ggml_mul_mat(ctx, w_gate, x);
+            up   = ggml_mul_mat(ctx, w_up, x);
+        }
+        ggml_tensor * h = ggml_swiglu_split(ctx, gate, up);
+        if (mode == 3 && fusable) {
+            // whole-graph cases compare only the output node, so this guard is checked in post_compute_check
+            ggml_tensor * guard = ::ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1024);
+            ggml_set_name(guard, "h_guard");
+        }
+        if (!fusable) {
+            ggml_set_output(h);
+        }
+        return ggml_mul_mat(ctx, w_down, h);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, t);
+        ggml_set_name(x, "x");
+        ggml_tensor * w_gate = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, n_embd, n_ff);
+        ggml_tensor * w_up   = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, n_embd, n_ff);
+        ggml_tensor * w_down = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, n_ff, n_embd);
+
+        ggml_tensor * out = ffn(ctx, x, w_gate, w_up, w_down, true);
+        if (mode != 0) {
+            out = ggml_sub(ctx, out, ffn(ctx, x, w_gate, w_up, w_down, false));
+        }
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    static constexpr float guard_value = 1234.5f;
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * tt = ggml_get_first_tensor(ctx); tt != nullptr; tt = ggml_get_next_tensor(ctx, tt)) {
+            if (strcmp(tt->name, "h_guard") == 0) {
+                std::vector<float> v(ggml_nelements(tt), guard_value);
+                ggml_backend_tensor_set(tt, v.data(), 0, ggml_nbytes(tt));
+            } else {
+                init_tensor_uniform(tt);
+            }
+        }
+    }
+
+    // x = cont(in), P = cont(big), sum(P), gate, up, swiglu, down, with in and big kept live: P is freed before gate,
+    // gate and up do not fit its hole, x is freed after up, so swiglu is best-fit at x's address
+    // (pr/review-mac-q8x rv_alias). Returns false when the graph could not be allocated.
+    bool run_aliased(ggml_backend_t backend, ggml_tensor * const w[3], bool fusable, std::vector<float> & out, bool & aliased) {
+        ggml_init_params params = { 64*ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+        ggml_context_ptr ctx(ggml_init(params));
+        const int64_t np = (t*n_ff*4 - t*n_embd*4 + 4096)/4;
+        ggml_tensor * in  = ::ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, n_embd, t);
+        ggml_tensor * big = ::ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, np);
+        ggml_set_input(in);
+        ggml_set_input(big);
+        ggml_tensor * x = ggml_cont(ctx.get(), in);
+        ggml_tensor * p = ggml_cont(ctx.get(), big);
+        ggml_tensor * s = ggml_sum(ctx.get(), p);
+        ggml_tensor * h = ggml_swiglu_split(ctx.get(), ggml_mul_mat(ctx.get(), w[0], x), ggml_mul_mat(ctx.get(), w[1], x));
+        if (!fusable) {
+            ggml_set_output(h);
+        }
+        ggml_tensor * d = ggml_mul_mat(ctx.get(), w[2], h);
+        ggml_set_output(d);
+        ggml_set_output(s);
+
+        ggml_cgraph * gf = ggml_new_graph(ctx.get());
+        ggml_build_forward_expand(gf, x);
+        ggml_build_forward_expand(gf, s);
+        ggml_build_forward_expand(gf, d);
+        ggml_build_forward_expand(gf, ggml_sum(ctx.get(), in));
+        ggml_build_forward_expand(gf, ggml_sum(ctx.get(), big));
+
+        ggml_gallocr_ptr galloc(ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend)));
+        if (!ggml_gallocr_alloc_graph(galloc.get(), gf)) {
+            return false;
+        }
+        std::mt19937 rng(7);
+        std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+        std::vector<float> vin(ggml_nelements(in));
+        for (float & v : vin) {
+            v = dist(rng);
+        }
+        std::vector<float> vbig(np, 0.5f);
+        ggml_backend_tensor_set(in, vin.data(), 0, ggml_nbytes(in));
+        ggml_backend_tensor_set(big, vbig.data(), 0, ggml_nbytes(big));
+
+        const char * xb = (const char *) x->data;
+        const char * hb = (const char *) h->data;
+        aliased = x->buffer == h->buffer && xb < hb + ggml_nbytes(h) && hb < xb + ggml_nbytes(x);
+
+        if (ggml_backend_graph_compute(backend, gf) != GGML_STATUS_SUCCESS) {
+            return false;
+        }
+        out.resize(ggml_nelements(d));
+        ggml_backend_tensor_get(d, out.data(), 0, ggml_nbytes(d));
+        return true;
+    }
+
+    bool post_compute_check(ggml_backend_t backend, ggml_context * ctx, ggml_context * ctx_weights) override {
+        GGML_UNUSED(ctx_weights);
+        if (mode == 3) {
+            ggml_tensor * guard = ggml_get_tensor(ctx, "h_guard");
+            std::vector<float> v(ggml_nelements(guard));
+            ggml_backend_tensor_get(guard, v.data(), 0, ggml_nbytes(guard));
+            for (float f : v) {
+                if (f != guard_value) {
+                    printf("[write past the swiglu tensor] ");
+                    return false;
+                }
+            }
+            return true;
+        }
+        if (mode != 4) {
+            return true;
+        }
+        ggml_init_params params = { 4*ggml_tensor_overhead(), nullptr, true };
+        ggml_context_ptr wctx(ggml_init(params));
+        ggml_tensor * w[3] = {
+            ::ggml_new_tensor_2d(wctx.get(), GGML_TYPE_Q8_0, n_embd, n_ff),
+            ::ggml_new_tensor_2d(wctx.get(), GGML_TYPE_Q8_0, n_embd, n_ff),
+            ::ggml_new_tensor_2d(wctx.get(), GGML_TYPE_Q8_0, n_ff, n_embd),
+        };
+        ggml_backend_buffer_ptr wbuf(ggml_backend_alloc_ctx_tensors(wctx.get(), backend));
+        for (ggml_tensor * wt : w) {
+            init_tensor_uniform(wt);
+        }
+
+        const int64_t refused = metal_q8i_counter(backend, "glu_overlap");
+        std::vector<float> y_fused;
+        std::vector<float> y_ref;
+        bool aliased = false;
+        bool aliased_ref = false;
+        if (!run_aliased(backend, w, true, y_fused, aliased) || !run_aliased(backend, w, false, y_ref, aliased_ref)) {
+            printf("[aliased FFN graph failed] ");
+            return false;
+        }
+        bool ok = true;
+        if (!aliased) {
+            printf("[allocator did not place swiglu on x: the case tests nothing] ");
+            ok = false;
+        }
+        if (metal_q8i_counter(backend, "glu_overlap") <= refused) {
+            printf("[aliased fusion was not refused] ");
+            ok = false;
+        }
+        if (y_fused.size() != y_ref.size() || memcmp(y_fused.data(), y_ref.data(), y_ref.size()*sizeof(float)) != 0) {
+            printf("[aliased FFN differs from the unfused FFN] ");
+            ok = false;
+        }
+        return ok;
+    }
+};
+
 // GGML_OP_MUL_MAT with src0 q8_0 and src1 a row view of a wider f32 tensor (the row padding of the k_v cases of
 // test_mul_mat); mode 1 plants an all-zero block, a 1000.0 outlier in every third row and a tiny-magnitude block,
 // the edge cases of a per-32-block activation quantization (Metal int8 Q8_0 GEMM)
@@ -11567,6 +11810,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int n : {512, 2048}) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 48, n, 5120, {1, 1}, {1, 1}));
     }
+    // Metal int8 Q8_0 GEMM: fused gate/up + swiglu + ffn_down quantization (token tails, both node orders, exactness)
+    for (int t : {64, 200, 2048}) {
+        test_cases.emplace_back(new test_q8_0_ffn_swiglu(1024, 2048, t, 0));
+        test_cases.emplace_back(new test_q8_0_ffn_swiglu(1024, 2048, t, 2));
+    }
+    test_cases.emplace_back(new test_q8_0_ffn_swiglu(1024, 2048, 200, 1));
+    // n_ff = n_embd/4 (a 2048 -> 512 shared expert): the int8 image of x and its scales exceed the swiglu tensor
+    for (int t : {128, 2048}) {
+        test_cases.emplace_back(new test_q8_0_ffn_swiglu(2048, 512, t, 3));
+    }
+    test_cases.emplace_back(new test_q8_0_ffn_swiglu(1024, 2048, 200, 4));
+    test_cases.emplace_back(new test_q8_0_ffn_swiglu(5120, 17408, 128, 2));
     // Metal int8 Q8_0 GEMM (GGML_METAL_Q8_0_INT8): token tails, long K, the 64-row granularity
     for (int n : {64, 67, 200}) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 192, n, 17408, {1, 1}, {1, 1}));
