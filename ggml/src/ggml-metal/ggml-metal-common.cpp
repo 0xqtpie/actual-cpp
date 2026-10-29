@@ -544,10 +544,17 @@ void ggml_graph_optimize(ggml_cgraph * gf) {
     std::vector<node_info> nodes;
     nodes.reserve(gf->n_nodes);
 
+    // nodes already packed into a previous node_info (skip them in this loop)
+    std::vector<bool> consumed(n, false);
+
     // fuse nodes:
     // we don't want to make reorders that break fusing, so we first pack all fusable tensors
     //   and perform the reorder over the fused nodes. after the reorder is done, we unfuse
     for (int i = 0; i < n; i++) {
+        if (consumed[i]) {
+            continue;
+        }
+
         node_info node = {
             /*.node =*/ gf->nodes[i],
             /*.fused =*/ {},
@@ -587,6 +594,42 @@ void ggml_graph_optimize(ggml_cgraph * gf) {
 
                 // the .dst() becomes the last fused tensor
                 node.add_fused(gf->nodes[i]);
+            }
+        }
+
+        // SSM_CONV + silu and GATED_DELTA_NET + the trailing cache CPY: pack the pair so the
+        // reorder keeps it adjacent and the backend fusions can fire. The partner is not
+        // necessarily the immediately next node in the built graph; the op encoders re-check
+        // the structure before fusing.
+        if (node.op() == GGML_OP_SSM_CONV) {
+            for (int f = i + 1; f < n && f < i + 16 && node.fused.empty(); f++) {
+                const ggml_tensor * un = gf->nodes[f];
+
+                if (un->op == GGML_OP_UNARY && un->src[0] == node.node && !un->src[1] &&
+                    ggml_get_unary_op(un) == GGML_UNARY_OP_SILU &&
+                    node.node->type == GGML_TYPE_F32 && un->type == GGML_TYPE_F32 && ggml_is_contiguous_rows(un)) {
+                    node.add_fused(gf->nodes[f]);
+                    consumed[f] = true;
+                }
+            }
+        }
+
+        if (node.op() == GGML_OP_GATED_DELTA_NET) {
+            const int64_t S_v      = node.node->src[2]->ne[0];
+            const int64_t H        = node.node->src[2]->ne[1];
+            const int64_t n_tokens = node.node->src[2]->ne[2];
+            const int64_t n_seqs   = node.node->src[2]->ne[3];
+            const size_t  tail_off = ggml_row_size(GGML_TYPE_F32, S_v * H * n_tokens * n_seqs);
+
+            for (int f = i + 1; f < n && f < i + 16 && node.fused.empty(); f++) {
+                const ggml_tensor * cpy = gf->nodes[f];
+                const ggml_tensor * v   = cpy && cpy->op == GGML_OP_CPY ? cpy->src[0] : nullptr;
+
+                if (v && v->op == GGML_OP_VIEW && v->view_src == node.node &&
+                    v->view_offs == tail_off && ggml_is_contiguous(v)) {
+                    node.add_fused(gf->nodes[f]);
+                    consumed[f] = true;
+                }
             }
         }
 

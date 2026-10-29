@@ -1685,6 +1685,24 @@ int ggml_metal_op_ssm_conv(ggml_metal_op_t ctx, int idx) {
         /*.nb2  =*/ nb2,
     };
 
+    // SSM_CONV + UNARY (silu): the conv result feeds exactly one silu, so the fused kernel
+    // applies x/(1+exp(-x)) in place (same expression as the unary kernel) and the silu is elided.
+    int n_fuse = 1;
+    if (ctx->use_fusion) {
+        const ggml_op fops[2] = { GGML_OP_SSM_CONV, GGML_OP_UNARY };
+        const ggml_tensor * un = ctx->n_nodes() > idx + 1 ? ctx->node(idx + 1) : nullptr;
+
+        if (ctx->can_fuse(idx, fops, 2) && un && ggml_get_unary_op(un) == GGML_UNARY_OP_SILU &&
+            op->type == GGML_TYPE_F32 && un->type == GGML_TYPE_F32 && ggml_is_contiguous_rows(un)) {
+            n_fuse = 2;
+        }
+    }
+
+    const bool use_silu = n_fuse == 2;
+
+    // the fused kernel writes the silu node's buffer instead of the conv output
+    const ggml_metal_buffer_id bid_dst = ggml_metal_get_buffer_id(use_silu ? ctx->node(idx + 1) : op);
+
     // Use batched kernel for prefill (ne1 > 1) to reduce threadgroup dispatch overhead
     const bool use_batched = (ne1 > 1);
 
@@ -1699,32 +1717,32 @@ int ggml_metal_op_ssm_conv(ggml_metal_op_t ctx, int idx) {
         else if (ne1 > 4  ) BATCH_SIZE = 8;
         else                BATCH_SIZE = 2;
 
-        auto pipeline = ggml_metal_library_get_pipeline_ssm_conv_batched(lib, op, BATCH_SIZE);
+        auto pipeline = ggml_metal_library_get_pipeline_ssm_conv_batched(lib, op, BATCH_SIZE, (int32_t) ne10, use_silu);
 
         ggml_metal_encoder_set_pipeline(enc, pipeline);
         ggml_metal_encoder_set_bytes(enc, &args, sizeof(args), 0);
         ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op->src[0]), 1);
         ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op->src[1]), 2);
-        ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op),         3);
+        ggml_metal_encoder_set_buffer(enc, bid_dst,                              3);
 
         // Dispatch: ne01 rows, ceil(ne1/BATCH_SIZE) token batches, ne02 sequences
         // Each threadgroup has BATCH_SIZE threads, each handling one token
         const int n_token_batches = (ne1 + BATCH_SIZE - 1) / BATCH_SIZE;
         ggml_metal_encoder_dispatch_threadgroups(enc, ne01, n_token_batches, ne02, BATCH_SIZE, 1, 1);
     } else {
-        auto pipeline = ggml_metal_library_get_pipeline_ssm_conv(lib, op);
+        auto pipeline = ggml_metal_library_get_pipeline_ssm_conv(lib, op, (int32_t) ne10, use_silu);
 
         ggml_metal_encoder_set_pipeline(enc, pipeline);
         ggml_metal_encoder_set_bytes(enc, &args, sizeof(args), 0);
         ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op->src[0]), 1);
         ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op->src[1]), 2);
-        ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op),         3);
+        ggml_metal_encoder_set_buffer(enc, bid_dst,                              3);
 
         const int channels_per_group = 32;
         ggml_metal_encoder_dispatch_threadgroups(enc, (ne01 + channels_per_group - 1)/channels_per_group, ne1, ne02, channels_per_group, 1, 1);
     }
 
-    return 1;
+    return n_fuse;
 }
 
 int ggml_metal_op_ssm_scan(ggml_metal_op_t ctx, int idx) {
@@ -1907,7 +1925,6 @@ int ggml_metal_op_gated_delta_net(ggml_metal_op_t ctx, int idx) {
     ggml_metal_library_t lib = ctx->lib;
     ggml_metal_encoder_t enc = ctx->enc;
 
-
     GGML_TENSOR_LOCALS( int32_t, ne0, op->src[0], ne);
     GGML_TENSOR_LOCALS(uint64_t, nb0, op->src[0], nb);
     GGML_TENSOR_LOCALS( int32_t, ne1, op->src[1], ne);
@@ -1916,6 +1933,61 @@ int ggml_metal_op_gated_delta_net(ggml_metal_op_t ctx, int idx) {
     GGML_TENSOR_LOCALS(uint64_t, nb2, op->src[2], nb);
     GGML_TENSOR_LOCALS( int32_t, ne,  op,         ne);
     GGML_TENSOR_LOCALS(uint64_t, nb,  op,         nb);
+
+    // when fused with the trailing cache cpy, the snapshots are written straight into the
+    // recurrent cache and the cpy is elided (mirrors upstream's GGML_METAL_FUSION_GDN_CACHE)
+    ggml_metal_buffer_id bid_out = ggml_metal_get_buffer_id(op);
+    uint64_t nb_out = 0;
+    int n_fuse = 1;
+
+    if (ctx->use_fusion) {
+        // the cpy scatters the gdn state snapshots into the recurrent cache view; the gdn
+        // kernel writes them straight to that view instead. the gdn output has other consumers
+        // (the attn scores view), so this is not a plain elision chain: all checks live here.
+        const ggml_tensor * gdn = op;
+        const ggml_tensor * cpy = ctx->n_nodes() > idx + 1 ? ctx->node(idx + 1) : nullptr;
+
+        bool can_fuse = gdn->type == GGML_TYPE_F32 && !(gdn->flags & GGML_TENSOR_FLAG_OUTPUT) &&
+                        cpy && cpy->op == GGML_OP_CPY && !(cpy->flags & GGML_TENSOR_FLAG_OUTPUT);
+
+        if (can_fuse) {
+            const int64_t S_v      = gdn->src[2]->ne[0];
+            const int64_t H        = gdn->src[2]->ne[1];
+            const int64_t n_tokens = gdn->src[2]->ne[2];
+            const int64_t n_seqs   = gdn->src[2]->ne[3];
+            const int64_t K        = ggml_get_op_params_i32(gdn, 0);
+            const size_t  tail_off = ggml_row_size(GGML_TYPE_F32, S_v * H * n_tokens * n_seqs);
+
+            const int64_t D         = S_v * S_v * H;
+            const int64_t n_written = std::min<int64_t>(n_tokens, K);
+
+            const ggml_tensor * src = cpy->src[0]; // gdn snapshot tail view
+            const ggml_tensor * dst = cpy->src[1]; // cache view
+
+            // src must be this gdn's snapshot tail (contiguous, at the tail offset)
+            can_fuse = src->op == GGML_OP_VIEW && src->view_src == gdn &&
+                       src->view_offs == tail_off && ggml_is_contiguous(src);
+
+            if (can_fuse) {
+                const int64_t expected_ne[GGML_MAX_DIMS] = { D, n_seqs, n_written, 1 };
+                can_fuse = dst->type == GGML_TYPE_F32 &&
+                          std::equal(expected_ne, expected_ne + GGML_MAX_DIMS, dst->ne) &&
+                          dst->nb[0] == ggml_type_size(GGML_TYPE_F32) &&
+                          dst->nb[1] == ggml_row_size(GGML_TYPE_F32, D);
+            }
+
+            // the cache must be allocated so the kernel can write straight to its buffer
+            if (can_fuse && dst->data == nullptr) {
+                can_fuse = false;
+            }
+
+            if (can_fuse) {
+                bid_out = ggml_metal_get_buffer_id(dst);
+                nb_out  = dst->nb[2]/sizeof(float);
+                n_fuse  = 2;
+            }
+        }
+    }
 
     // head size 128 uses the row-blocked kernel unless GGML_METAL_GDN_RB is exactly "0"; any other value keeps it.
     // If its pipeline cannot be built for this device, every later call uses the per-row kernel.
@@ -1979,6 +2051,7 @@ int ggml_metal_op_gated_delta_net(ggml_metal_op_t ctx, int idx) {
         /*.nb1  =*/ nb1,
         /*.nb2  =*/ nb2,
         /*.nb3  =*/ nb3,
+        /*.nb_out =*/ nb_out,
     };
 
     ggml_metal_encoder_set_pipeline(enc, pipeline);
@@ -1989,18 +2062,19 @@ int ggml_metal_op_gated_delta_net(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[3]), ida++); // gate
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[4]), ida++); // beta
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[5]), ida++); // state
-    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         ida++); // dst
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         ida++); // dst (attn)
+    ggml_metal_encoder_set_buffer  (enc, bid_out,                              ida++); // state_out
 
     const int nsg = pipeline.nsg;
 
     if (use_rb) {
         ggml_metal_encoder_dispatch_threadgroups(enc, ne20/(OP_GATED_DELTA_NET_RB_NR*nsg), ne21, ne23, 32, nsg, 1);
-        return 1;
+        return n_fuse;
     }
 
     ggml_metal_encoder_dispatch_threadgroups(enc, op->src[2]->ne[0]/nsg, op->src[2]->ne[1], op->src[2]->ne[3], 32, nsg, 1);
 
-    return 1;
+    return n_fuse;
 }
 
 int ggml_metal_op_solve_tri(ggml_metal_op_t ctx, int idx) {
