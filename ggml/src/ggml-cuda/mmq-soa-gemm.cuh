@@ -29,6 +29,14 @@ void ggml_cuda_mul_mat_soa_gemm_pair(ggml_backend_cuda_context & ctx, const ggml
                                      const ggml_tensor * w_second, const ggml_tensor * input,
                                      ggml_tensor * first, ggml_tensor * second);
 
+// FFN arm (gate/up pair + GLU(swiglu) + ffn_down in one call): a dual-tile GEMM computes gate and
+// up together and emits ffn_down's X image directly. ggml_cuda_soa_gemm_ffn_ok: the dual tile
+// is bitwise to the separate gate / up GEMMs at this batch (they would run unsplit).
+bool ggml_cuda_soa_gemm_ffn_ok(const ggml_tensor * w_gate, const ggml_tensor * w_up, int64_t ne11);
+void ggml_cuda_mul_mat_soa_gemm_ffn(ggml_backend_cuda_context & ctx, const ggml_tensor * w_gate,
+                                    const ggml_tensor * w_up, const ggml_tensor * input,
+                                    const ggml_tensor * w_down, ggml_tensor * dst);
+
 // Swiglu arm (fused GLU(swiglu) -> ffn_down): the X quantizer folds silu(gate)*up with the
 // same math as the fused MMQ path's quantize_mmq_q8_1<..., true>.
 void ggml_cuda_mul_mat_soa_gemm_swiglu(ggml_backend_cuda_context & ctx, const ggml_tensor * src0,

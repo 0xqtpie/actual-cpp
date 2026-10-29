@@ -5790,21 +5790,25 @@ struct test_mul_mat_q8_0_soa_batch_invariance : public test_case {
 // FFN block on Q8_0 SoA weights: gate/up on one input, swiglu, down. On CUDA the gate/up
 // pair and the swiglu -> down pair fuse; t picks the readers: t == 1 the fused-gate MMVQ,
 // 2..8 plain MMVQ, t < 2048 the fused-gate MMQ (which needs a row count that fills the SMs,
-// e.g. n_ff = 12032 on 188 SMs), t >= 2048 the SoA GEMM pair and swiglu arms.
+// e.g. n_ff = 12032 on 188 SMs), t >= 2048 the SoA FFN arm (dual gate/up tile emitting the
+// down projection's X), or with gate_out (gate also a graph output, so the four nodes cannot
+// fuse) the SoA GEMM pair and swiglu arms.
 struct test_mul_mat_q8_0_soa_ffn : public test_case {
     const int64_t n_embd;
     const int64_t n_ff;
     const int64_t t;
+    const bool gate_out;
 
     std::string vars() override {
-        return VARS_TO_STR3(n_embd, n_ff, t);
+        return VARS_TO_STR4(n_embd, n_ff, t, gate_out);
     }
 
     double max_nmse_err() override {
         return 5e-4;
     }
 
-    test_mul_mat_q8_0_soa_ffn(int64_t n_embd, int64_t n_ff, int64_t t) : n_embd(n_embd), n_ff(n_ff), t(t) {}
+    test_mul_mat_q8_0_soa_ffn(int64_t n_embd, int64_t n_ff, int64_t t, bool gate_out = false)
+        : n_embd(n_embd), n_ff(n_ff), t(t), gate_out(gate_out) {}
 
     bool use_weight_context() override { return true; }
 
@@ -5818,7 +5822,10 @@ struct test_mul_mat_q8_0_soa_ffn : public test_case {
         if (t < 2048) {
             return { "repack", "mmq_gate", "mmq" };
         }
-        return { "repack", "gemm_pair", "gemm_swiglu" };
+        if (gate_out) {
+            return { "repack", "gemm_pair", "gemm_swiglu" };
+        }
+        return { "repack", "gemm_ffn" };
     }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
@@ -5838,6 +5845,9 @@ struct test_mul_mat_q8_0_soa_ffn : public test_case {
 
         ggml_tensor * gate = ggml_mul_mat(ctx, w_gate, x);
         ggml_set_name(gate, "gate");
+        if (gate_out) {
+            ggml_set_output(gate);
+        }
         ggml_tensor * up = ggml_mul_mat(ctx, w_up, x);
         ggml_set_name(up, "up");
         ggml_tensor * h = ggml_swiglu_split(ctx, gate, up);
@@ -5848,6 +5858,116 @@ struct test_mul_mat_q8_0_soa_ffn : public test_case {
     }
 
     bool run_whole_graph() override { return true; }
+
+    std::string op_desc(ggml_tensor * tensor) override {
+        GGML_UNUSED(tensor);
+        return ggml_op_name(GGML_OP_MUL_MAT);
+    }
+};
+
+// SoA FFN arm against the unfused arms, bit for bit: two copies of the FFN block on the same
+// x and weights. Copy 1 (gate, up, swiglu, down) fuses into the dual gate/up tile that emits
+// down's X; copy 2 marks its gate as a graph output, which forces the GEMM pair, the swiglu
+// quantizer and a plain down GEMM. out = y1 - y2 must be exactly 0. t = 3072 is a 2048
+// slice plus a 1024 tail. post_compute_check then puts an Inf into a few rows of x, which
+// makes those rows of gate/up all NaN (Xd = inf, q = 0, 0 * inf), and requires the two
+// copies to agree there too (the swiglu quantizer maps an all-NaN 32-block to d = 0).
+struct test_mul_mat_q8_0_soa_ffn_exact : public test_case {
+    const int64_t n_embd;
+    const int64_t n_ff;
+    const int64_t t;
+
+    std::string vars() override {
+        return "soa_ffn_exact," + VARS_TO_STR3(n_embd, n_ff, t);
+    }
+
+    double max_nmse_err() override {
+        return 0.0;
+    }
+
+    double err(const float * a, const float * b, size_t n) override {
+        return soa_test_max_abs_diff(a, b, n);
+    }
+
+    test_mul_mat_q8_0_soa_ffn_exact(int64_t n_embd, int64_t n_ff, int64_t t)
+        : n_embd(n_embd), n_ff(n_ff), t(t) {}
+
+    bool use_weight_context() override { return true; }
+
+    std::vector<std::string> soa_paths() override {
+        return { "repack", "gemm_ffn", "gemm_pair", "gemm_swiglu" };
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        GGML_UNUSED(ctx);
+        GGML_ABORT("needs the weight context");
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, t);
+        ggml_set_name(x, "x");
+        ggml_tensor * w_gate = ggml_new_tensor_2d(ctx_weights, GGML_TYPE_Q8_0, n_embd, n_ff);
+        ggml_set_name(w_gate, "w_gate");
+        ggml_tensor * w_up = ggml_new_tensor_2d(ctx_weights, GGML_TYPE_Q8_0, n_embd, n_ff);
+        ggml_set_name(w_up, "w_up");
+        ggml_tensor * w_down = ggml_new_tensor_2d(ctx_weights, GGML_TYPE_Q8_0, n_ff, n_embd);
+        ggml_set_name(w_down, "w_down");
+
+        ggml_tensor * y[2];
+        for (int c = 0; c < 2; ++c) {
+            ggml_tensor * gate = ggml_mul_mat(ctx, w_gate, x);
+            ggml_set_name(gate, c == 0 ? "gate1" : "gate2");
+            if (c == 1) {
+                ggml_set_output(gate);
+            }
+            ggml_tensor * up = ggml_mul_mat(ctx, w_up, x);
+            ggml_tensor * h = ggml_swiglu_split(ctx, gate, up);
+            y[c] = ggml_mul_mat(ctx, w_down, h);
+        }
+        ggml_tensor * out = ggml_sub(ctx, y[0], y[1]);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    bool post_compute_check(ggml_backend_t backend, ggml_context * ctx, ggml_context * ctx_weights) override {
+        GGML_UNUSED(ctx_weights);
+        ggml_tensor * x     = ggml_get_tensor(ctx, "x");
+        ggml_tensor * gate2 = ggml_get_tensor(ctx, "gate2");
+        ggml_tensor * out   = ggml_get_tensor(ctx, "out");
+        const std::vector<int64_t> rows = { 5, std::min<int64_t>(2047, t - 1), t - 1 };
+        for (int64_t r : rows) {
+            const float inf = INFINITY;
+            ggml_backend_tensor_set(x, &inf, r * x->nb[1] + 37 * sizeof(float), sizeof(float));
+        }
+        const int64_t ffn_before = soa_path_counter(backend, "gemm_ffn");
+        if (ggml_backend_graph_compute(backend, gf) != GGML_STATUS_SUCCESS) {
+            printf("[Inf rows: compute failed] ");
+            return false;
+        }
+        if (soa_path_counter(backend, "gemm_ffn") <= ffn_before) {
+            printf("[Inf rows: gemm_ffn did not run] ");
+            return false;
+        }
+        const std::vector<float> g = tensor_to_float(gate2);
+        for (int64_t r : rows) {
+            for (int64_t i = 0; i < n_ff; ++i) {
+                if (!std::isnan(g[r * n_ff + i])) {
+                    printf("[Inf rows: gate row %" PRId64 " is not all NaN] ", r);
+                    return false;
+                }
+            }
+        }
+        const std::vector<float> o = tensor_to_float(out);
+        for (size_t i = 0; i < o.size(); ++i) {
+            if (!(o[i] == 0.0f)) {
+                printf("[Inf rows: fused and unfused differ at %zu (%f)] ", i, o[i]);
+                return false;
+            }
+        }
+        return true;
+    }
 
     std::string op_desc(ggml_tensor * tensor) override {
         GGML_UNUSED(tensor);
@@ -11750,8 +11870,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_q8_0_soa_gemm(5120, 5120, 3072));
     test_cases.emplace_back(new test_mul_mat_q8_0_soa_gemm(5120, 5120, 2049));
     test_cases.emplace_back(new test_mul_mat_q8_0_soa_batch_invariance(1024, 5120));
-    for (int64_t t : {1, 4, 2048}) {
+    for (int64_t t : {1, 4, 2048, 3072, 4096}) {
         test_cases.emplace_back(new test_mul_mat_q8_0_soa_ffn(2048, 4096, t));
+    }
+    for (int64_t t : {2048, 3072, 4096}) {
+        test_cases.emplace_back(new test_mul_mat_q8_0_soa_ffn(2048, 4096, t, true));
+        test_cases.emplace_back(new test_mul_mat_q8_0_soa_ffn_exact(2048, 4096, t));
     }
     test_cases.emplace_back(new test_mul_mat_q8_0_soa_ffn(2048, 12032, 64));
     test_cases.emplace_back(new test_get_rows_q8_0_soa());

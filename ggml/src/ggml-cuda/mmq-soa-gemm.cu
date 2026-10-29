@@ -66,6 +66,17 @@
 #define SOA_GEMM_SDW_BASE       (SOA_GEMM_STAGES * SOA_GEMM_STAGE_BYTES)  // 76800
 #define SOA_GEMM_SMEM_BYTES     (SOA_GEMM_SDW_BASE + SOA_GEMM_DG_SLOTS * SOA_GEMM_SDW_SLOT_BYTES) // 93184
 
+// gate/up dual tile (DUAL): 128 gate + 128 up rows per CTA. Epilogue smem reuses the stage ring:
+// sU fp32 [128 tok][132] (stride 132: the 4 token lanes t of a store hit distinct bank groups),
+// then sQ int8 [128 tok][144] (stride 144 = 9 x 16 B keeps 16-B rows aligned, t lanes 32 words apart).
+#define SOA_DUAL_BN             (SOA_GEMM_BN / 2)                          // 128 columns per weight
+#define SOA_DUAL_SU_STRIDE      (SOA_DUAL_BN + 4)
+#define SOA_DUAL_SU_BYTES       (SOA_GEMM_BM * SOA_DUAL_SU_STRIDE * 4)    // 67584
+#define SOA_DUAL_SQ_STRIDE      (SOA_DUAL_BN + 16)
+#define SOA_DUAL_SQ_BYTES       (SOA_GEMM_BM * SOA_DUAL_SQ_STRIDE)        // 18432
+static_assert(SOA_DUAL_SU_BYTES + SOA_DUAL_SQ_BYTES <= SOA_GEMM_SMEM_BYTES, "dual epilogue smem");
+static_assert(SOA_GEMM_WARPS_N == 4 && SOA_GEMM_WN * 2 == SOA_DUAL_BN, "dual tile: warp_n 0-1 gate, 2-3 up");
+
 // ---------------------------------------------------------------- int32 -> fp32 of the block dot
 // mma runs with C = 0 and the exact block dot x (|x| <= 32*128*128 = 2^19) converts with I2F,
 // which is exact below 2^24. I2F issues outside the FMA pipe, which the epilogue below saturates.
@@ -160,26 +171,41 @@ static __device__ __forceinline__ int soa_gemm_split_g0(int z, int S, int G) { r
 // ---------------------------------------------------------------- the GEMM kernel
 // grid.x = tiles (raster: see wfast), grid.y = K splits. Y: [S][M][N] fp32 (S == 1: dst itself).
 // PLANT: 1 skips K-block 1 (global index) -> the planted-bug build must fail every test.
-template <int PLANT>
+// DUAL: gate/up dual tile with the swiglu X emit for ffn_down (W = gate, W2 = up, N = FFN width,
+// S == 1; Y unused, emit_xq/emit_xd receive the fixture-B image of silu(gate)*up).
+template <int PLANT, bool DUAL = false>
 static __global__ void __launch_bounds__(SOA_GEMM_NTHREADS, 1)
 mmq_soa_gemm_kernel(const char * __restrict__ W, const int8_t * __restrict__ Xq,
                     const float * __restrict__ Xd, float * __restrict__ Y, int M, int N, int K, int S,
-                    size_t row_bytes) {
+                    size_t row_bytes,
+                    const char * __restrict__ W2 = nullptr, int8_t * __restrict__ emit_xq = nullptr,
+                    float * __restrict__ emit_xd = nullptr) {
 #ifdef SOA_GEMM_DEVICE_CODE
     extern __shared__ __align__(128) uint8_t smem[];
     const uint32_t sbase = (uint32_t) __cvta_generic_to_shared(smem);
 
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int warp_n = warp % SOA_GEMM_WARPS_N, warp_m = warp / SOA_GEMM_WARPS_N;
-    const int tiles_m = M / SOA_GEMM_BM, tiles_n = N / SOA_GEMM_BN;
+    const int tiles_m = M / SOA_GEMM_BM, tiles_n = N / (DUAL ? SOA_DUAL_BN : SOA_GEMM_BN);
     // Tile order only (each output's K chain is unchanged): weight tile fastest when K is short, token tile
     // fastest otherwise. Measured at the 600 W cap on sm_120: weight-fastest is 1.5-3% faster for K = 5120
     // and ~1% slower for K = 17408 (ffn_down).
     const bool wfast = K <= SOA_GEMM_WFAST_MAX_K;
-    const int tm = wfast ? blockIdx.x / tiles_n : blockIdx.x % tiles_m;
-    const int tn = wfast ? blockIdx.x % tiles_n : blockIdx.x / tiles_m;
+    int tm = wfast ? blockIdx.x / tiles_n : blockIdx.x % tiles_m;
+    int tn = wfast ? blockIdx.x % tiles_n : blockIdx.x / tiles_m;
+    if constexpr (DUAL) {
+        // Weight tile fastest inside two column halves, each spanning the weight bytes of one
+        // plain gate GEMM: across the full dual width a wave would stream twice the weight bytes
+        // per token tile and miss L2 (measured 1.41x slower than the two GEMMs at F = 17408).
+        const int raster_g = (tiles_n + 1) / 2;
+        const int grp = blockIdx.x / (raster_g * tiles_m);
+        const int gw  = min(raster_g, tiles_n - grp * raster_g);
+        const int r   = blockIdx.x - grp * raster_g * tiles_m;
+        tm = r / gw;
+        tn = grp * raster_g + r % gw;
+    }
     const int z = blockIdx.y;
-    const int n0 = tn * SOA_GEMM_BN, m0 = tm * SOA_GEMM_BM;
+    const int n0 = tn * (DUAL ? SOA_DUAL_BN : SOA_GEMM_BN), m0 = tm * SOA_GEMM_BM;
     const int G = K / SOA_GEMM_DG_K;
     const int g0 = soa_gemm_split_g0(z, S, G), g1 = soa_gemm_split_g0(z + 1, S, G);
     const int s_begin = g0 * SOA_GEMM_DG_STAGES;           // global stage index of local stage 0
@@ -187,14 +213,22 @@ mmq_soa_gemm_kernel(const char * __restrict__ W, const int8_t * __restrict__ Xq,
 
     // SoA W: qs of tile-local row r at W + (n0 + r)*row_bytes, d section at + K bytes.
     // row_bytes % 16 == 0 and K % 16 == 0, so every 16-B cp.async chunk is aligned.
+    // DUAL: tile-local rows [0, 128) are gate rows n0.., rows [128, 256) the same up rows (W2).
     const char * Wt = W + (size_t) n0 * row_bytes;
+    const char * Wt2 = DUAL ? W2 + (size_t) n0 * row_bytes : Wt;
     const int8_t * Xt = Xq + (size_t) m0 * K;
     const float * Xdt = Xd + m0;
 
-    const int W_CHUNKS_PER_THREAD  = SOA_GEMM_SW_BYTES / 16 / SOA_GEMM_NTHREADS;         // 4
-    const int X_CHUNKS_PER_THREAD  = SOA_GEMM_SX_BYTES / 16 / SOA_GEMM_NTHREADS;          // 2
-    const int DX_CHUNK_THREADS     = SOA_GEMM_SDX_BYTES / 16;                             // 64
-    const int DW_CHUNKS_PER_THREAD = SOA_GEMM_SDW_SLOT_BYTES / 16 / SOA_GEMM_NTHREADS;    // 2
+    constexpr int W_CHUNKS_PER_THREAD  = SOA_GEMM_SW_BYTES / 16 / SOA_GEMM_NTHREADS;         // 4
+    constexpr int X_CHUNKS_PER_THREAD  = SOA_GEMM_SX_BYTES / 16 / SOA_GEMM_NTHREADS;          // 2
+    constexpr int DX_CHUNK_THREADS     = SOA_GEMM_SDX_BYTES / 16;                             // 64
+    constexpr int DW_CHUNKS_PER_THREAD = SOA_GEMM_SDW_SLOT_BYTES / 16 / SOA_GEMM_NTHREADS;    // 2
+    // DUAL picks the gate (Wt) or up (Wt2) base from the chunk iteration alone, so the first
+    // half of the iterations must cover exactly the 128 gate rows (row = c >> 2 / c >> 1 below)
+    static_assert(SOA_GEMM_BK / 16 == 4 && W_CHUNKS_PER_THREAD % 2 == 0 &&
+                  SOA_GEMM_NTHREADS * (W_CHUNKS_PER_THREAD / 2) / 4 == SOA_DUAL_BN, "dual W loader: gate/up row split");
+    static_assert(SOA_GEMM_SDW_ROW_BYTES / 16 == 2 && DW_CHUNKS_PER_THREAD % 2 == 0 &&
+                  SOA_GEMM_NTHREADS * (DW_CHUNKS_PER_THREAD / 2) / 2 == SOA_DUAL_BN, "dual W d loader: gate/up row split");
 
     auto load_stage = [&](int ls) {
         const int s = s_begin + ls;
@@ -204,7 +238,10 @@ mmq_soa_gemm_kernel(const char * __restrict__ W, const int8_t * __restrict__ Xq,
         for (int i = 0; i < W_CHUNKS_PER_THREAD; i++) {
             const int c = tid + SOA_GEMM_NTHREADS * i;        // chunk index
             const int row = c >> 2, kc = c & 3;                // row segment 64 B = 4 consecutive tids
-            soa_gemm_cp_async16(st + soa_gemm_sw_off(row, kc), Wt + (size_t) row * row_bytes + k0 + 16 * kc);
+            // DUAL: chunks i < 2 cover rows 0..127 (gate), i >= 2 rows 128..255 (up)
+            const char * wsrc = DUAL ? (i < W_CHUNKS_PER_THREAD / 2 ? Wt : Wt2) + (size_t) (row & (SOA_DUAL_BN - 1)) * row_bytes
+                                     : Wt + (size_t) row * row_bytes;
+            soa_gemm_cp_async16(st + soa_gemm_sw_off(row, kc), wsrc + k0 + 16 * kc);
         }
 #pragma unroll
         for (int i = 0; i < X_CHUNKS_PER_THREAD; i++) {
@@ -226,8 +263,10 @@ mmq_soa_gemm_kernel(const char * __restrict__ W, const int8_t * __restrict__ Xq,
             for (int i = 0; i < DW_CHUNKS_PER_THREAD; i++) {
                 const int c = tid + SOA_GEMM_NTHREADS * i;
                 const int row = c >> 1, hc = c & 1;
-                soa_gemm_cp_async16(sbase + soa_gemm_sdw_off(dslot, row, 4 * hc),
-                                    Wt + (size_t) row * row_bytes + K + 32 * g + 16 * hc);
+                // DUAL: chunk i == 0 covers rows 0..127 (gate), i == 1 rows 128..255 (up)
+                const char * wsrc = DUAL ? (i < DW_CHUNKS_PER_THREAD / 2 ? Wt : Wt2) + (size_t) (row & (SOA_DUAL_BN - 1)) * row_bytes
+                                         : Wt + (size_t) row * row_bytes;
+                soa_gemm_cp_async16(sbase + soa_gemm_sdw_off(dslot, row, 4 * hc), wsrc + K + 32 * g + 16 * hc);
             }
         }
     };
@@ -310,19 +349,99 @@ mmq_soa_gemm_kernel(const char * __restrict__ W, const int8_t * __restrict__ Xq,
     }
     soa_gemm_cp_async_wait<0>();
 
-    float * Yz = Y + (size_t) z * M * N;
+    if constexpr (DUAL) {
+        // Gate/up dual tile + swiglu emit. The CTA's 256 weight rows are 128 gate rows (warps
+        // warp_n 0-1) and the same 128 up rows (warp_n 2-3), so S == 1 and every accumulator is
+        // the value the separate gate / up GEMMs would store. The up warps hand their values to
+        // the gate warps through smem; the gate warps apply quantize_row_q8_x_fxb<true>'s math
+        // (v = silu(gate)*up, amax fmaxf tree, d_inv = 127/amax, q = roundf(v*d_inv),
+        // d = 1/d_inv, amax == 0 -> q = 0, d = 0) per 32-column block, so Xq/Xd are bitwise the
+        // swiglu quantizer's output. Neither f32 gate nor up is written.
+        // Lane mapping (m16n8k32 accumulators): lane = 4*g + t; g owns columns 16*mi + 8*h + g of
+        // the warp's 64 columns, t owns tokens 8*ni + 2*t + tk; r = 2*h + tk. A 32-column block
+        // (mi = 2b, 2b+1) lives in the 8 lanes sharing t, so the amax butterfly is xor 4, 8, 16.
+        float  * sU = (float *) smem;                                   // [BM][SOA_DUAL_SU_STRIDE]
+        int8_t * sQ = (int8_t *) (smem + SOA_DUAL_SU_BYTES);            // [BM][SOA_DUAL_SQ_STRIDE]
+        const int t2 = lane & 3, g4 = lane >> 2;
+        const int wcol = (warp_n & 1) * SOA_GEMM_WN;                     // column base of this warp
+        __syncthreads();  // every warp is done reading the stage ring
+        if (warp_n >= 2) {
 #pragma unroll
-    for (int mi = 0; mi < SOA_GEMM_MI; mi++)
+            for (int mi = 0; mi < SOA_GEMM_MI; mi++)
 #pragma unroll
-        for (int ni = 0; ni < SOA_GEMM_NI; ni++)
+                for (int ni = 0; ni < SOA_GEMM_NI; ni++)
 #pragma unroll
-            for (int r = 0; r < 4; r++) {
-                const int n = n0 + soa_gemm_out_row(warp_n, mi, r, lane);
-                const int m = m0 + soa_gemm_out_tok(warp_m, ni, r, lane);
-                Yz[(size_t) m * N + n] = acc[mi][ni][r];
+                    for (int r = 0; r < 4; r++) {
+                        const int col = wcol + 16 * mi + 8 * soa_gemm_acc_h(r) + g4;
+                        const int tok = soa_gemm_out_tok(warp_m, ni, r, lane);
+                        sU[tok * SOA_DUAL_SU_STRIDE + col] = acc[mi][ni][r];
+                    }
+        }
+        __syncthreads();
+        if (warp_n < 2) {
+#pragma unroll
+            for (int ni = 0; ni < SOA_GEMM_NI; ni++) {
+#pragma unroll
+                for (int tk = 0; tk < 2; tk++) {
+                    const int tok = warp_m * SOA_GEMM_WM + 8 * ni + 2 * t2 + tk;
+                    float vals[SOA_GEMM_MI][2];
+#pragma unroll
+                    for (int mi = 0; mi < SOA_GEMM_MI; mi++)
+#pragma unroll
+                        for (int h = 0; h < 2; h++) {
+                            const int col = wcol + 16 * mi + 8 * h + g4;
+                            vals[mi][h] = ggml_cuda_op_silu_single(acc[mi][ni][2 * h + tk]) * sU[tok * SOA_DUAL_SU_STRIDE + col];
+                        }
+#pragma unroll
+                    for (int b = 0; b < SOA_GEMM_MI / 2; b++) {
+                        // seeded with 0 like the quantizer: fmaxf drops NaN, so an all-NaN block gives amax = 0
+                        float amax = fmaxf(0.0f, fmaxf(fmaxf(fabsf(vals[2 * b][0]), fabsf(vals[2 * b][1])),
+                                                       fmaxf(fabsf(vals[2 * b + 1][0]), fabsf(vals[2 * b + 1][1]))));
+#pragma unroll
+                        for (int off = 4; off <= 16; off <<= 1) {
+                            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+                        }
+                        const float d_inv = 127.0f / amax;
+#pragma unroll
+                        for (int mi = 2 * b; mi < 2 * b + 2; mi++)
+#pragma unroll
+                            for (int h = 0; h < 2; h++) {
+                                const int col = wcol + 16 * mi + 8 * h + g4;
+                                sQ[tok * SOA_DUAL_SQ_STRIDE + col] =
+                                    amax == 0.0f ? (int8_t) 0 : (int8_t) roundf(vals[mi][h] * d_inv);
+                            }
+                        if (g4 == 0) {
+                            emit_xd[(size_t) ((n0 + wcol) / SOA_GEMM_QK + b) * M + m0 + tok] =
+                                amax == 0.0f ? 0.0f : 1.0f / d_inv;
+                        }
+                    }
+                }
             }
+        }
+        __syncthreads();
+        // Xq rows of this tile: 128 tokens x 128 contiguous bytes, 16-B vector stores
+#pragma unroll
+        for (int i = 0; i < SOA_GEMM_BM * SOA_DUAL_BN / 16 / SOA_GEMM_NTHREADS; i++) {
+            const int c = tid + SOA_GEMM_NTHREADS * i;
+            const int tok = c / (SOA_DUAL_BN / 16), ch = c % (SOA_DUAL_BN / 16);
+            *(int4 *) (emit_xq + (size_t) (m0 + tok) * N + n0 + 16 * ch) =
+                *(const int4 *) (sQ + tok * SOA_DUAL_SQ_STRIDE + 16 * ch);
+        }
+    } else {
+        float * Yz = Y + (size_t) z * M * N;
+#pragma unroll
+        for (int mi = 0; mi < SOA_GEMM_MI; mi++)
+#pragma unroll
+            for (int ni = 0; ni < SOA_GEMM_NI; ni++)
+#pragma unroll
+                for (int r = 0; r < 4; r++) {
+                    const int n = n0 + soa_gemm_out_row(warp_n, mi, r, lane);
+                    const int m = m0 + soa_gemm_out_tok(warp_m, ni, r, lane);
+                    Yz[(size_t) m * N + n] = acc[mi][ni][r];
+                }
+    }
 #else
-    GGML_UNUSED_VARS(W, Xq, Xd, Y, M, N, K, S, row_bytes);
+    GGML_UNUSED_VARS(W, Xq, Xd, Y, M, N, K, S, row_bytes, W2, emit_xq, emit_xd);
     NO_DEVICE_CODE;
 #endif // SOA_GEMM_DEVICE_CODE
 }
@@ -657,6 +776,72 @@ void ggml_cuda_mul_mat_soa_gemm_pair(ggml_backend_cuda_context & ctx, const ggml
                                        soa_gemm_split_m(M), (int) N1, (int) K, (size_t) K / 32 * 34, nsm, stream);
         ggml_cuda_mul_mat_soa_gemm_run(ctx, w_second, (float *) second->data + (size_t) m0 * N2, xq, xd, (int) Ms,
                                        soa_gemm_split_m(M), (int) N2, (int) K, (size_t) K / 32 * 34, nsm, stream);
+    }
+}
+
+bool ggml_cuda_soa_gemm_ffn_ok(const ggml_tensor * w_gate, const ggml_tensor * w_up, int64_t ne11) {
+    if (w_gate->ne[0] != w_up->ne[0] || w_gate->ne[1] != w_up->ne[1] || w_gate->ne[1] % SOA_DUAL_BN != 0) {
+        return false;
+    }
+    // The dual tile accumulates the whole K in one CTA, which equals the separate gate / up
+    // GEMMs only where those run unsplit (S == 1) at this batch's split row count.
+    const int nsm = ggml_cuda_info().devices[ggml_cuda_get_device()].nsm;
+    return mmq_soa_gemm_choose_split(soa_gemm_split_m(ne11), (int) w_gate->ne[1], (int) w_gate->ne[0], nsm) == 1;
+}
+
+// FFN arm (gate/up pair + GLU(swiglu) + ffn_down): one dual-tile GEMM computes gate and up for
+// the same columns and emits the swiglu fixture-B X image, then ffn_down runs on it. Bitwise to
+// the pair + swiglu arms: same X bytes, same per-output K chains (S == 1), same swiglu quantizer
+// math, same ffn_down launch. The f32 gate / up / GLU tensors are never written (the caller has
+// checked that the subgraph is their only reader).
+void ggml_cuda_mul_mat_soa_gemm_ffn(ggml_backend_cuda_context & ctx, const ggml_tensor * w_gate,
+                                    const ggml_tensor * w_up, const ggml_tensor * input,
+                                    const ggml_tensor * w_down, ggml_tensor * dst) {
+    ggml_cuda_soa_count(ctx, GGML_CUDA_SOA_GEMM_FFN);
+    const int64_t K = input->ne[0], M = input->ne[1];
+    const int64_t F = w_gate->ne[1];             // FFN width (ffn_down K)
+    const int64_t N = w_down->ne[1];
+    GGML_ASSERT(w_gate->ne[0] == K && w_up->ne[0] == K && w_up->ne[1] == F && w_down->ne[0] == F);
+    GGML_ASSERT(F % SOA_DUAL_BN == 0 && M % SOA_GEMM_BM == 0);
+
+    cudaStream_t stream = ctx.stream();
+    const int nsm = ggml_cuda_info().devices[ctx.device].nsm;
+    const size_t row_bytes = (size_t) K / 32 * 34;
+
+    // The whole input is quantized (one fixture-B image per slice) before any ffn_down write:
+    // the allocator may place ffn_down's output over the input, which the down GEMM of an
+    // earlier slice would otherwise overwrite before a later slice reads it.
+    const int64_t Mslice = std::min<int64_t>(M, SOA_GEMM_SLICE_M);
+    const size_t x_slice_bytes = (size_t) Mslice * K + (size_t) Mslice * (K / 32) * sizeof(float);
+    const int64_t n_slices = (M + SOA_GEMM_SLICE_M - 1) / SOA_GEMM_SLICE_M;
+    ggml_cuda_pool_alloc<int8_t> xq_a(ctx.pool(), x_slice_bytes * n_slices);
+    GGML_ASSERT(xq_a.ptr != nullptr);
+    ggml_cuda_pool_alloc<int8_t> hq_a(ctx.pool(), (size_t) Mslice * F + (size_t) Mslice * (F / 32) * sizeof(float));
+    GGML_ASSERT(hq_a.ptr != nullptr);
+    for (int64_t m0 = 0; m0 < M; m0 += SOA_GEMM_SLICE_M) {
+        const int64_t Ms = std::min<int64_t>(SOA_GEMM_SLICE_M, M - m0);
+        int8_t * xq = xq_a.ptr + (m0 / SOA_GEMM_SLICE_M) * x_slice_bytes;
+        quantize_row_q8_x_fxb<false><<<dim3((unsigned) Ms, (unsigned) ((K / 32 + 31) / 32)), 256, 0, stream>>>(
+            (const float *) input->data + (size_t) m0 * K, xq, (float *) (xq + (size_t) Ms * K), (int) K, (int) Ms);
+        CUDA_CHECK(cudaGetLastError());
+    }
+
+    CUDA_SET_SHARED_MEMORY_LIMIT((mmq_soa_gemm_kernel<GGML_CUDA_SOA_GEMM_PLANT, true>), SOA_GEMM_SMEM_BYTES);
+    for (int64_t m0 = 0; m0 < M; m0 += SOA_GEMM_SLICE_M) {
+        const int64_t Ms = std::min<int64_t>(SOA_GEMM_SLICE_M, M - m0);
+        const int8_t * xq = xq_a.ptr + (m0 / SOA_GEMM_SLICE_M) * x_slice_bytes;
+        const float  * xd = (const float *) (xq + (size_t) Ms * K);
+        int8_t * hq = hq_a.ptr;
+        float  * hd = (float *) (hq + (size_t) Ms * F);
+
+        dim3 grid((unsigned) ((Ms / SOA_GEMM_BM) * (F / SOA_DUAL_BN)), 1);
+        mmq_soa_gemm_kernel<GGML_CUDA_SOA_GEMM_PLANT, true><<<grid, SOA_GEMM_NTHREADS, SOA_GEMM_SMEM_BYTES, stream>>>(
+            (const char *) w_gate->data, xq, xd, nullptr, (int) Ms, (int) F, (int) K, 1, row_bytes,
+            (const char *) w_up->data, hq, hd);
+        CUDA_CHECK(cudaGetLastError());
+
+        ggml_cuda_mul_mat_soa_gemm_run(ctx, w_down, (float *) dst->data + (size_t) m0 * N, hq, hd, (int) Ms,
+                                       soa_gemm_split_m(M), (int) N, (int) F, (size_t) F / 32 * 34, nsm, stream);
     }
 }
 
