@@ -513,7 +513,7 @@ if (GGML_RPC)
     target_link_libraries(test-rpc-set-tensor-bounds PRIVATE ggml)
     llama_test(test-rpc-set-tensor-bounds)
 endif()
-# the K-quant MUL_MAT cases again with the opt-in Metal Q4_K/Q6_K tensor GEMM enabled (env read once per process).
+# the K-quant MUL_MAT cases with the Metal Q4_K/Q6_K tensor GEMM explicitly enabled (env read once per process).
 # The kq_exact/kq_paths cases read the path's encode counter and fail when the device has the tensor API but the
 # path did not run (a failed self-test included). Without the tensor API they repeat the default route.
 if (GGML_METAL)
@@ -524,6 +524,10 @@ if (GGML_METAL)
     llama_test(test-backend-ops NAME test-backend-ops-metal-q8t
                ARGS test -b MTL0 -o MUL_MAT -p "type_a=q8_0")
     set_tests_properties(test-backend-ops-metal-q8t PROPERTIES ENVIRONMENT GGML_METAL_Q8_0_TENSOR=1)
+    # the tensor GEMM is on by default; keep kernel_mul_mm covered for these types on tensor-API devices
+    llama_test(test-backend-ops NAME test-backend-ops-metal-kq-off
+               ARGS test -b MTL0 -o MUL_MAT -p "type_a=q(4_K|6_K|8_0)")
+    set_tests_properties(test-backend-ops-metal-kq-off PROPERTIES ENVIRONMENT "GGML_METAL_Q4K_TENSOR=0;GGML_METAL_Q8_0_TENSOR=0")
 endif()
 
 # the tensor API kernels come from a separate metallib - check they produce correct results

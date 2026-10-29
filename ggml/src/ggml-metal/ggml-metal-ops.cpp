@@ -3039,8 +3039,8 @@ static int ggml_metal_op_mul_mat_q8i(ggml_metal_op_t ctx, int idx) {
     return 1;
 }
 
-// Q4_K/Q6_K/Q8_0 weights x f32 activations on the f16 tensor ops, opt-in with GGML_METAL_Q4K_TENSOR
-// (Q4_K/Q6_K, ggml_metal_q4kt_mode) and GGML_METAL_Q8_0_TENSOR (Q8_0, ggml_metal_q8t_mode). Bitwise equal to
+// Q4_K/Q6_K/Q8_0 weights x f32 activations on the f16 tensor ops, on by default; GGML_METAL_Q4K_TENSOR=0
+// (Q4_K/Q6_K, ggml_metal_q4kt_mode) and GGML_METAL_Q8_0_TENSOR=0 (Q8_0, ggml_metal_q8t_mode) turn it off. Bitwise equal to
 // kernel_mul_mm's tensor path (kernels/mul_mm_q4kt.metal; the device self-test checks it): the activations are
 // converted once per op into scaled halves, per-token scales and per-token fallback flags in the dst allocation's
 // tail (ggml_metal_op_mul_mat_extra_q4kt), and the GEMM reads them from there.

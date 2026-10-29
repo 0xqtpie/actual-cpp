@@ -61,11 +61,11 @@ bool ggml_metal_op_mul_mat_use_mma(const struct ggml_tensor * op, bool has_simdg
 int ggml_metal_q8i_mode(void);
 bool ggml_metal_q8i_glu_enabled(void);
 
-// GGML_METAL_Q4K_TENSOR: 0 = off, 1 = Q4_K/Q6_K f16 tensor-op GEMM where the device passed its self-test,
+// GGML_METAL_Q4K_TENSOR: 0 = off, 1 (default when unset) = Q4_K/Q6_K f16 tensor-op GEMM where the device passed its self-test,
 // 2 = as 1, and abort when an eligible MUL_MAT does not take that path
 int ggml_metal_q4kt_mode(void);
 
-// GGML_METAL_Q8_0_TENSOR: 0 = off, 1 = Q8_0 f16 tensor-op GEMM (the Q4_K/Q6_K one with a Q8_0 decoder) where the
+// GGML_METAL_Q8_0_TENSOR: 0 = off, 1 (default when unset) = Q8_0 f16 tensor-op GEMM (the Q4_K/Q6_K one with a Q8_0 decoder) where the
 // device passed its self-test, 2 = as 1, and abort when an eligible MUL_MAT does not take that path. An op the int8
 // Q8_0 GEMM takes (GGML_METAL_Q8_0_INT8) stays there.
 int ggml_metal_q8t_mode(void);

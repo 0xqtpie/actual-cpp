@@ -917,7 +917,7 @@ struct ggml_metal_device {
 
     ggml_metal_library_t library;
     ggml_metal_library_t library_q8i; // compiled only when GGML_METAL_Q8_0_INT8 is set, see ggml_metal_device_init_q8i
-    ggml_metal_library_t library_q4kt; // compiled only when GGML_METAL_Q4K_TENSOR or GGML_METAL_Q8_0_TENSOR is set, see ggml_metal_device_init_q4kt
+    ggml_metal_library_t library_q4kt; // compiled unless GGML_METAL_Q4K_TENSOR=0 and GGML_METAL_Q8_0_TENSOR=0, see ggml_metal_device_init_q4kt
 
     struct ggml_metal_device_props props;
 
@@ -1882,7 +1882,7 @@ static bool ggml_metal_q4kt_self_test(ggml_metal_device_t dev, ggml_metal_librar
     return ok;
 }
 
-// GGML_METAL_Q4K_TENSOR enables Q4_K/Q6_K and GGML_METAL_Q8_0_TENSOR enables Q8_0, each after its own self-test;
+// Q4_K/Q6_K (GGML_METAL_Q4K_TENSOR) and Q8_0 (GGML_METAL_Q8_0_TENSOR) are on unless set to 0, each after its own self-test;
 // the two share the library
 static void ggml_metal_device_init_q4kt(ggml_metal_device_t dev) {
     dev->props.has_q4kt = false;

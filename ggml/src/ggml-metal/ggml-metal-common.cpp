@@ -117,10 +117,12 @@ static int64_t ggml_metal_mul_mv_mma_rows_min(enum ggml_type type) {
 
 // the device rule of the few-row MMA kernels, with the GGML_METAL_FEWROW_MMA override:
 // "1" forces the kernels on, "0" forces them off, unset keeps the device rule
+// the bitwise tensor GEMM modes: unset = 1 (on where the tensor API and the per-type self-test pass), 0 = off,
+// 2 = strict (abort when an eligible op misses the path)
 int ggml_metal_q4kt_mode(void) {
     static const int mode = [] {
         const char * e = getenv("GGML_METAL_Q4K_TENSOR");
-        return e != nullptr ? atoi(e) : 0;
+        return e != nullptr && e[0] != '\0' ? atoi(e) : 1;
     }();
     return mode;
 }
@@ -128,7 +130,7 @@ int ggml_metal_q4kt_mode(void) {
 int ggml_metal_q8t_mode(void) {
     static const int mode = [] {
         const char * e = getenv("GGML_METAL_Q8_0_TENSOR");
-        return e != nullptr ? atoi(e) : 0;
+        return e != nullptr && e[0] != '\0' ? atoi(e) : 1;
     }();
     return mode;
 }

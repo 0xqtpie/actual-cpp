@@ -2114,14 +2114,19 @@ bool ggml_backend_op_alloc_size_may_expand(enum ggml_op op) {
     switch (op) {
         case GGML_OP_MUL_MAT:
             {
-                // Metal activation scratch of the int8 Q8_0 GEMM and the Q4_K/Q6_K/Q8_0 tensor GEMM, only with
-                // GGML_METAL_Q8_0_INT8, GGML_METAL_Q4K_TENSOR or GGML_METAL_Q8_0_TENSOR set in this process:
-                // otherwise every MUL_MAT would cost RPC a GET_ALLOC_SIZE round trip
+                // Metal activation scratch of the int8 Q8_0 GEMM (GGML_METAL_Q8_0_INT8 set) and of the Q4_K/Q6_K/Q8_0
+                // tensor GEMM (Apple builds, on unless GGML_METAL_Q4K_TENSOR=0 and GGML_METAL_Q8_0_TENSOR=0); elsewhere
+                // false, so that RPC does not pay a GET_ALLOC_SIZE round trip for every MUL_MAT
                 static const bool metal_scratch = [] {
-                    const char * e8 = getenv("GGML_METAL_Q8_0_INT8");
-                    const char * e4 = getenv("GGML_METAL_Q4K_TENSOR");
-                    const char * et = getenv("GGML_METAL_Q8_0_TENSOR");
-                    return (e8 != nullptr && atoi(e8) != 0) || (e4 != nullptr && atoi(e4) != 0) || (et != nullptr && atoi(et) != 0);
+                    const auto on = [](const char * e) { return e != nullptr && e[0] != '\0' && atoi(e) != 0; };
+                    bool tensor_gemm = false;
+#if defined(__APPLE__)
+                    const auto default_on = [](const char * e) { return e == nullptr || e[0] == '\0' || atoi(e) != 0; };
+                    tensor_gemm = default_on(getenv("GGML_METAL_Q4K_TENSOR")) || default_on(getenv("GGML_METAL_Q8_0_TENSOR"));
+#else
+                    tensor_gemm = on(getenv("GGML_METAL_Q4K_TENSOR")) || on(getenv("GGML_METAL_Q8_0_TENSOR"));
+#endif
+                    return on(getenv("GGML_METAL_Q8_0_INT8")) || tensor_gemm;
                 }();
                 return metal_scratch;
             }

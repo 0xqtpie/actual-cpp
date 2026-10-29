@@ -1153,7 +1153,7 @@ static int64_t metal_q8i_counter(ggml_backend_t backend, const char * name) {
 }
 
 // Encode count of the Metal Q4_K/Q6_K/Q8_0 tensor GEMM for weight type on backend (ggml_backend_metal_q4kt_counter),
-// or -1 when that path is off (not Metal, no tensor API, or GGML_METAL_Q4K_TENSOR / GGML_METAL_Q8_0_TENSOR unset).
+// or -1 when that path is off (not Metal, no tensor API, or GGML_METAL_Q4K_TENSOR / GGML_METAL_Q8_0_TENSOR = 0).
 static int64_t metal_q4kt_counter(ggml_backend_t backend, ggml_type type) {
     ggml_backend_dev_t dev = ggml_backend_get_device(backend);
     ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;

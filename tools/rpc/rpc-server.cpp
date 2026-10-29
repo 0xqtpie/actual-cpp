@@ -312,6 +312,14 @@ static std::vector<ggml_backend_dev_t> get_devices(const rpc_server_params & par
 int main(int argc, char * argv[]) {
     std::setlocale(LC_NUMERIC, "C");
 
+#if defined(__APPLE__)
+    // The Metal tensor GEMM keeps activation scratch past MUL_MAT outputs, but an RPC client asks the server for
+    // MUL_MAT alloc sizes only when its own build and env say so (ggml_backend_op_alloc_size_may_expand), so a
+    // non-Apple client would under-allocate. Keep the path off here unless the operator sets the flags explicitly.
+    setenv("GGML_METAL_Q4K_TENSOR", "0", 0);
+    setenv("GGML_METAL_Q8_0_TENSOR", "0", 0);
+#endif
+
     ggml_backend_load_all();
 
     rpc_server_params params;

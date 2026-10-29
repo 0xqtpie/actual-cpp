@@ -137,6 +137,8 @@ To disable the Metal build at compile time use the `-DGGML_METAL=OFF` cmake opti
 
 When built with Metal support, you can explicitly disable GPU inference with the `--n-gpu-layers 0` command-line argument.
 
+On GPUs with the Metal 4 tensor API (M5 and later), Q4_K, Q6_K and Q8_0 prefill matmuls use a tensor-op GEMM whose results are bit-identical to the default kernel. It runs only after an on-device self-test passes. Set `GGML_METAL_Q4K_TENSOR=0` (Q4_K/Q6_K) or `GGML_METAL_Q8_0_TENSOR=0` (Q8_0) to turn it off. `rpc-server` keeps it off unless these variables are set explicitly, because RPC clients on other platforms do not ask the server for its larger MUL_MAT allocation sizes. `GGML_METAL_Q8_0_INT8=1` selects a faster int8 Q8_0 GEMM that is less accurate; it is off by default.
+
 ## SYCL
 
 SYCL is a higher-level programming model to improve programming productivity on various hardware accelerators.
