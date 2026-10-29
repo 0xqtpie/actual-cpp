@@ -212,7 +212,9 @@ kernel void kernel_mul_mm_q4kt(
         use_f32 = use_f32 || sflag[i] != 0;
     }
 
-    auto tD = tensor(dst, dextents<int32_t, 2>(args.ne0, M), array<int, 2>({1, args.ne0}));
+    // the tile origin in 64-bit and a tile-sized tensor: a slice's byte offset is int32 and wraps past 2 GiB of output
+    // (the Qwen3.8 output head at ubatch 4096: 248320 x 4096 f32), as in kernel_mul_mm
+    auto tD = tensor(dst + (uint64_t) rb*args.ne0 + ra, dextents<int32_t, 2>(NRA, min(NRB, M - rb)), array<int, 2>({1, args.ne0}));
     const int S = K/32;
 
     if (!use_f32) {
@@ -237,7 +239,7 @@ kernel void kernel_mul_mm_q4kt(
                 cT[i] *= xs[min(rb + (int) ix[1], M - 1)];
             }
         }
-        cT.store(tD.slice(ra, rb));
+        cT.store(tD);
     } else {
         // kernel_mul_mm's operand: f32 activations straight from src1
         auto cT = mm.template get_destination_cooperative_tensor<q4kt_tbf_t, q4kt_ta_t, float>();
@@ -252,7 +254,7 @@ kernel void kernel_mul_mm_q4kt(
             mm.run(tB, tA, cT);
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
-        cT.store(tD.slice(ra, rb));
+        cT.store(tD);
     }
 }
 
