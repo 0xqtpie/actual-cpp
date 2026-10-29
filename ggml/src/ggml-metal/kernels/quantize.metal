@@ -35,6 +35,32 @@ kernel void kernel_cpy_t_t(
     }
 }
 
+// f32 -> contiguous f32 copy of a source whose rows are contiguous and 16-byte aligned, 4 elements per thread
+kernel void kernel_cpy_f32_f32_4(
+        constant ggml_metal_kargs_cpy & args,
+        device  const char * src0,
+        device        char * dst,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    const int32_t i03 = tgpig[2];
+    const int32_t i02 = tgpig[1];
+    const int32_t i01 = tgpig[0]*ntg[1] + tpitg.y;
+
+    if (i01 >= args.ne01) {
+        return;
+    }
+
+    const int32_t nk = args.ne00/4;
+
+    device const float4 * src = (device const float4 *) (src0 + i03*args.nb03 + i02*args.nb02 + i01*args.nb01);
+    device       float4 * out = (device       float4 *) dst + (((int64_t) i03*args.ne02 + i02)*args.ne01 + i01)*nk;
+
+    for (int32_t i = tpitg.x; i < nk; i += ntg[0]) {
+        out[i] = src[i];
+    }
+}
+
 typedef decltype(kernel_cpy_t_t<float, float>) kernel_cpy_t;
 
 template [[host_name("kernel_cpy_f32_f32")]]   kernel kernel_cpy_t kernel_cpy_t_t<float,   float>;

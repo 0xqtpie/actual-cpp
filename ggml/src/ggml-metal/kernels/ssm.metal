@@ -166,6 +166,99 @@ kernel void kernel_ssm_conv_f32_f32_batched_4(
     x[0] = FC_ssm_conv_silu ? sumf/(1.0f + exp(-sumf)) : sumf;
 }
 
+// concat(state, x^T) along dim 0 written time-major, [ns + T][C] per sequence, so that the conv below reads rows
+// of contiguous channels; grid: (C/(4*ntg), ns + T, sequences)
+kernel void kernel_conv_cat_priv_f32(
+        constant ggml_metal_kargs_conv_cat_priv & args,
+        device const char * src_s,
+        device const char * src_x,
+        device       char * dst,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    const int c  = 4*(tgpig.x*ntg.x + tpitg.x);
+    const int j  = tgpig.y;
+    const int i3 = tgpig.z;
+
+    if (c >= args.ne1) {
+        return;
+    }
+
+    float4 v;
+    if (j < args.ns) {
+        device const char * ps = src_s + j*args.nbs0 + c*args.nbs1 + i3*args.nbs2;
+        v = float4(*(device const float *) (ps + 0*args.nbs1), *(device const float *) (ps + 1*args.nbs1),
+                   *(device const float *) (ps + 2*args.nbs1), *(device const float *) (ps + 3*args.nbs1));
+    } else {
+        v = *(device const float4 *) (src_x + (j - args.ns)*args.nbx0 + c*args.nbx1 + i3*args.nbx2);
+    }
+
+    *(device float4 *) (dst + (((int64_t) i3*args.ne0 + j)*args.ne1 + c)*sizeof(float)) = v;
+}
+
+// ssm_conv (kernel size 4) on the time-major concat above, optionally followed by silu. Each thread owns 4
+// adjacent channels and slides over TB tokens; the per-output arithmetic is the batched_4 kernel's
+// (0 + dot(window, weights)) followed by the unary kernel's silu, so results are bitwise identical.
+// grid: (channels/(4*ntg), ceil(tokens/TB), sequences)
+kernel void kernel_ssm_conv_cat_f32(
+        constant ggml_metal_kargs_ssm_conv_cat & args,
+        device const char * src_p,
+        device const char * src_w,
+        device       char * dst,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    constexpr int TB = 32;
+
+    const int c  = 4*(tgpig.x*ntg.x + tpitg.x);
+    const int t0 = tgpig.y*TB;
+    const int i3 = tgpig.z;
+
+    if (c >= args.ne01) {
+        return;
+    }
+
+    const int t1 = min(t0 + TB, args.ne1);
+
+    float4 w[4];
+    for (short l = 0; l < 4; ++l) {
+        w[l] = *(device const float4 *) (src_w + (c + l)*args.nbw1);
+    }
+
+    // row j of the time-major concat holds column j of concat(state, x^T) for all channels
+    device const float * p = (device const float *) src_p + (int64_t) i3*(args.ne1 + args.nc - 1)*args.ne01 + c;
+
+    float4 x0 = *(device const float4 *) (p + (int64_t) (t0 + 0)*args.ne01);
+    float4 x1 = *(device const float4 *) (p + (int64_t) (t0 + 1)*args.ne01);
+    float4 x2 = *(device const float4 *) (p + (int64_t) (t0 + 2)*args.ne01);
+
+    for (int t = t0; t < t1; ++t) {
+        const float4 x3 = *(device const float4 *) (p + (int64_t) (t + 3)*args.ne01);
+
+        float4 y;
+        for (short l = 0; l < 4; ++l) {
+            const float4 s4 = float4(x0[l], x1[l], x2[l], x3[l]);
+
+            float sumf = 0.0f;
+            for (int64_t i0 = 0; i0 < args.nc/4; ++i0) {
+                sumf += dot(s4, w[l]);
+            }
+
+            y[l] = sumf;
+        }
+
+        if (FC_ssm_conv_silu) {
+            y = y / (1 + exp(-y));
+        }
+
+        *(device float4 *) (dst + c*sizeof(float) + t*args.nb1 + i3*args.nb2) = y;
+
+        x0 = x1;
+        x1 = x2;
+        x2 = x3;
+    }
+}
+
 // ref: ggml.c:ggml_compute_forward_ssm_scan_f32, Mamba-2 part
 // Optimized version: reduces redundant memory loads by having one thread load shared values
 // TAIL == false is the whole-sequence / decode path: token_offset folds away at compile time.

@@ -1540,6 +1540,10 @@ struct test_case {
             }
 
             double err = ud->tc->err(f1.data(), f2.data(), f1.size());
+            static const bool print_err = getenv("GGML_TEST_PRINT_ERR") != nullptr;
+            if (print_err) {
+                printf("[%s] err = %.6e ", ggml_op_desc(t1), err);
+            }
             if (err > ud->tc->max_err(ud->backend1)) {
                 printf("[%s] ERR = %.9f > %.9f ", ggml_op_desc(t1), err, ud->tc->max_err(ud->backend1));
                 //for (int i = 0; i < (int) f1.size(); i++) {
@@ -4710,6 +4714,168 @@ struct test_ssm_conv_state : public test_case {
     ggml_tensor * out_conv     = nullptr;
     ggml_tensor * cache_check  = nullptr;
     ggml_tensor * conv_cache   = nullptr;
+};
+
+// CONV_CHAIN_EXACT: the GDN conv chain of test_ssm_conv_state (concat(state, qkv^T) -> SSM_CONV -> SILU plus the
+// conv-state snapshot CPYs) built twice on identical inputs. Chain R marks its concat as a graph output, which no
+// backend may lay out privately or fuse through, so it is the backend's own reference path. The compared nodes are
+// fused - reference differences: the CPU computes exact zeros, and any nonzero (or NaN) value on the backend fails,
+// so the check is bitwise, not NMSE (an NMSE gate cannot see a 1e-4 relative error on one channel).
+//   clobber:  after the concat has run, an in-place ADD rewrites qkv, as the graph allocator does when it reuses
+//             qkv's memory; the conv is ordered after it. A kernel that reads qkv instead of the concat fails.
+//   per_node: every node runs in its own graph (ggml_graph_view), as ggml_backend_sched computes a split when an
+//             eval callback is set (imatrix, eval-callback); compared against the CPU with NMSE.
+//   post:     what follows the conv: 0 = SILU (GDN, PLaMo-2), 1 = bias ADD then SILU (Mamba-1/2 and their hybrids),
+//             2 = 2-D reshape then SILU (Kimi-Linear). 1 and 2 leave the conv unfused from the SILU.
+//   fold:     the snapshot views are 2-D, [3, channels*n_seqs] with the sequences folded into dim 1, which is valid
+//             in the reference layout only.
+struct test_conv_chain_exact : public test_case {
+    const int64_t channels;
+    const int64_t n_tokens;
+    const int64_t n_seqs;
+    const int64_t n_snap;
+    const bool    clobber;
+    const bool    per_node;
+    const int     post;
+    const bool    fold;
+
+    std::string vars() override {
+        return VARS_TO_STR8(channels, n_tokens, n_seqs, n_snap, clobber, per_node, post, fold);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "CONV_CHAIN_EXACT";
+    }
+
+    bool run_whole_graph() override { return !per_node; }
+
+    double max_nmse_err() override { return per_node ? 1e-7 : 0.0; }
+
+    double err(const float * a, const float * b, size_t n) override {
+        if (per_node) {
+            return nmse(a, b, n);
+        }
+        double e = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            if (std::isnan(a[i]) || std::isnan(b[i])) {
+                return INFINITY;
+            }
+            e = std::max(e, (double) std::fabs(a[i] - b[i]));
+        }
+        return e;
+    }
+
+    test_conv_chain_exact(int64_t channels = 1024, int64_t n_tokens = 64, int64_t n_seqs = 1, int64_t n_snap = 1,
+            bool clobber = false, bool per_node = false, int post = 0, bool fold = false)
+        : channels(channels), n_tokens(n_tokens), n_seqs(n_seqs), n_snap(n_snap), clobber(clobber),
+          per_node(per_node), post(post), fold(fold) {}
+
+    void expand(ggml_tensor * t) {
+        if (gf != nullptr) {
+            ggml_build_forward_expand(gf, t);
+        }
+    }
+
+    ggml_tensor * chain(ggml_context * ctx, ggml_tensor * cache, ggml_tensor * s_copy, ggml_tensor * qkv,
+            ggml_tensor * w, ggml_tensor * b, ggml_tensor * dst, bool reference, std::vector<ggml_tensor *> & cpys) {
+        const int64_t d_state = 3;
+
+        ggml_tensor * states = ggml_reshape_3d(ctx, ggml_get_rows(ctx, cache, s_copy), d_state, channels, n_seqs);
+        ggml_tensor * cat    = ggml_concat(ctx, states, ggml_transpose(ctx, qkv), 0);
+        if (reference) {
+            ggml_set_output(cat);
+        }
+
+        for (int64_t t = 1; t <= n_snap; ++t) {
+            const int64_t s_idx = cat->ne[0] - d_state - n_snap + t;
+            ggml_tensor * last  = fold ?
+                ggml_view_2d(ctx, cat, d_state, channels*n_seqs, cat->nb[1], ggml_row_size(cat->type, s_idx)) :
+                ggml_view_3d(ctx, cat, d_state, channels, n_seqs, cat->nb[1], cat->nb[2],
+                    ggml_row_size(cat->type, s_idx));
+            ggml_tensor * slot  = ggml_view_2d(ctx, dst, d_state*channels, n_seqs, dst->nb[1], (t - 1)*dst->nb[2]);
+            cpys.push_back(ggml_cpy(ctx, last, slot));
+            expand(cpys.back());
+        }
+
+        if (clobber && !reference) {
+            // qkv += cpy[0][0:channels]: runs after the concat (through the CPY); w + 0*qkv[0] == w orders the
+            // conv after it
+            ggml_tensor * qkv2 = ggml_add_inplace(ctx, qkv, ggml_view_1d(ctx, cpys[0], channels, 0));
+            expand(qkv2);
+            w = ggml_add(ctx, w, ggml_scale(ctx, ggml_view_1d(ctx, qkv2, 1, 0), 0.0f));
+        }
+
+        ggml_tensor * y = ggml_ssm_conv(ctx, cat, w);
+        if (post == 1) {
+            y = ggml_add(ctx, y, b);
+        } else if (post == 2) {
+            y = ggml_reshape_2d(ctx, y, channels, n_tokens*n_seqs);
+        }
+        return ggml_silu(ctx, y);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * cache  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 3*channels, n_seqs);
+        ggml_tensor * s_copy = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_seqs);
+        ggml_tensor * w      = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, channels);
+        ggml_tensor * b      = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, channels);
+        ggml_tensor * qkv_f  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, channels, n_tokens, n_seqs);
+        ggml_tensor * qkv_r  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, channels, n_tokens, n_seqs);
+        ggml_tensor * dst_f  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 3*channels, n_seqs, n_snap);
+        ggml_tensor * dst_r  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 3*channels, n_seqs, n_snap);
+        ggml_set_name(s_copy, "s_copy");
+        ggml_set_name(w,      "conv1d_w");
+        ggml_set_name(qkv_f,  "qkv_f");
+        ggml_set_name(qkv_r,  "qkv_r");
+
+        std::vector<ggml_tensor *> cpys_f;
+        std::vector<ggml_tensor *> cpys_r;
+        ggml_tensor * y_r = chain(ctx, cache, s_copy, qkv_r, w, b, dst_r, true,  cpys_r);
+        ggml_tensor * y_f = chain(ctx, cache, s_copy, qkv_f, w, b, dst_f, false, cpys_f);
+
+        check_nodes.clear();
+        for (int64_t t = 0; t < n_snap; ++t) {
+            check_nodes.push_back(ggml_sub(ctx, cpys_f[t], cpys_r[t]));
+            expand(check_nodes.back());
+        }
+        ggml_tensor * dy = ggml_sub(ctx, y_f, y_r);
+        check_nodes.push_back(dy);
+
+        return dy;
+    }
+
+    std::vector<ggml_tensor *> fusion_test_nodes() override {
+        return per_node ? std::vector<ggml_tensor *>() : check_nodes;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        ggml_tensor * qkv_f = nullptr;
+        ggml_tensor * qkv_r = nullptr;
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "s_copy") == 0) {
+                std::vector<int32_t> data(ggml_nelements(t));
+                for (size_t i = 0; i < data.size(); ++i) {
+                    data[i] = (int32_t) (data.size() - 1 - i);
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(int32_t));
+                continue;
+            }
+            if (strcmp(t->name, "qkv_f") == 0) {
+                qkv_f = t;
+            } else if (strcmp(t->name, "qkv_r") == 0) {
+                qkv_r = t;
+            }
+            init_tensor_uniform(t);
+        }
+        GGML_ASSERT(qkv_f && qkv_r);
+        std::vector<uint8_t> buf(ggml_nbytes(qkv_f));
+        ggml_backend_tensor_get(qkv_f, buf.data(), 0, buf.size());
+        ggml_backend_tensor_set(qkv_r, buf.data(), 0, buf.size());
+    }
+
+  private:
+    std::vector<ggml_tensor *> check_nodes;
 };
 
 // ADD_SOFTPLUS_MUL: the Qwen3.8 GDN decay gate (src/models/qwen35.cpp:373-377):
@@ -12761,6 +12927,37 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_ssm_conv_state(4, 1024, 1, 2));    // refusal: n_seqs=2
     test_cases.emplace_back(new test_ssm_conv_state(4, 1024, 1, 1, /*n_snap=*/2)); // rollback snapshots
     test_cases.emplace_back(new test_ssm_conv_state(4, 1024, 1, 1, 1, /*fuse_bias=*/true));
+    // prefill shapes: the Metal backend reads the concat sources directly (token tails, 2 seqs, odd channel tiles)
+    test_cases.emplace_back(new test_ssm_conv_state(4, 1024,   64, 1));
+    test_cases.emplace_back(new test_ssm_conv_state(4, 1028,   77, 1));
+    test_cases.emplace_back(new test_ssm_conv_state(4, 1024,  100, 2));
+    test_cases.emplace_back(new test_ssm_conv_state(4, 1024,   64, 1, /*n_snap=*/3));
+    test_cases.emplace_back(new test_ssm_conv_state(4, 1024,   33, 1, 1, /*fuse_bias=*/true));
+    test_cases.emplace_back(new test_ssm_conv_state(4, 10240, 512, 1));
+    // the same chain compared bitwise against the backend's own unfused path (prefill, token tails, odd channel
+    // tiles, multiple sequences, snapshots), with qkv rewritten after the concat, and per-node graphs
+    for (int64_t n_seqs : { 1, 3 }) {
+        test_cases.emplace_back(new test_conv_chain_exact(1024,    64, n_seqs));
+        test_cases.emplace_back(new test_conv_chain_exact(1028,    77, n_seqs));
+        test_cases.emplace_back(new test_conv_chain_exact(10240,  130, n_seqs, 3));
+        test_cases.emplace_back(new test_conv_chain_exact(1024,    31, n_seqs));
+        test_cases.emplace_back(new test_conv_chain_exact(1024,   512, n_seqs, 1, /*clobber=*/true));
+        test_cases.emplace_back(new test_conv_chain_exact(1024,    64, n_seqs, 1, false, /*per_node=*/true));
+    }
+    test_cases.emplace_back(new test_conv_chain_exact(10240, 2048, 1));
+    // conv followed by a bias ADD (Mamba-1/2, Jamba, Falcon-H1, Granite-4-H, Nemotron-H) or a reshape (Kimi-Linear)
+    // before the SILU: the conv runs without the fused SILU. Mamba-1 d_inner, Mamba-2 d_inner + 2*n_group*d_state.
+    for (int64_t n_seqs : { 1, 3 }) {
+        test_cases.emplace_back(new test_conv_chain_exact(1536,    64, n_seqs, 1, false, false, /*post=*/1));
+        test_cases.emplace_back(new test_conv_chain_exact(3328,    77, n_seqs, 3, false, false, 1));
+        test_cases.emplace_back(new test_conv_chain_exact(5120,   130, n_seqs, 1, false, false, 1));
+        test_cases.emplace_back(new test_conv_chain_exact(1028,   512, n_seqs, 1, /*clobber=*/true, false, 1));
+        test_cases.emplace_back(new test_conv_chain_exact(1536,    64, n_seqs, 1, false, /*per_node=*/true, 1));
+        test_cases.emplace_back(new test_conv_chain_exact(4096,    77, n_seqs, 3, false, false, /*post=*/2));
+    }
+    test_cases.emplace_back(new test_conv_chain_exact(10240, 2048, 1, 1, false, false, 1));
+    // snapshot views with the sequences folded into dim 1
+    test_cases.emplace_back(new test_conv_chain_exact(1024,    64, 3, 1, false, false, 0, /*fold=*/true));
     // decay gate: Qwen3.8 shape (48 v-heads) and refusal (softplus with a second consumer)
     test_cases.emplace_back(new test_add_softplus_mul(48, 1, 1));
     test_cases.emplace_back(new test_add_softplus_mul(48, 4, 2));

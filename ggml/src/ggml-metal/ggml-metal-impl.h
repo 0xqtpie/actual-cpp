@@ -913,6 +913,30 @@ typedef struct {
     uint64_t nb2;
 } ggml_metal_kargs_ssm_conv;
 
+// ssm_conv on the private time-major concat layout [T+3][C] (see ggml_metal_op_conv_cat_priv)
+typedef struct {
+    int32_t  ne01;  // channels
+    int32_t  ne1;   // tokens
+    int32_t  ne2;   // sequences
+    int32_t  nc;    // conv kernel size
+    uint64_t nbw1;  // conv kernel row stride
+    uint64_t nb1;   // dst strides: token, sequence (channel stride is sizeof(float))
+    uint64_t nb2;
+} ggml_metal_kargs_ssm_conv_cat;
+
+// concat(conv_state, x^T) written time-major: dst[(s*ne0 + j)*ne1 + c]
+typedef struct {
+    int32_t  ne1;   // channels
+    int32_t  ne0;   // ns + tokens
+    int32_t  ns;    // state columns
+    uint64_t nbs0;  // state strides: column, channel, sequence
+    uint64_t nbs1;
+    uint64_t nbs2;
+    uint64_t nbx0;  // x^T strides: token, channel, sequence
+    uint64_t nbx1;
+    uint64_t nbx2;
+} ggml_metal_kargs_conv_cat_priv;
+
 typedef struct {
     int64_t  d_state;
     int64_t  d_inner;
