@@ -995,6 +995,39 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_q8_0_i8(g
     return res;
 }
 
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_q4kt(ggml_metal_library_t lib, ggml_type type) {
+    GGML_ASSERT(type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q6_K);
+    const char * name = type == GGML_TYPE_Q4_K ? "kernel_mul_mm_q4kt_q4_K" : "kernel_mul_mm_q4kt_q6_K";
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
+    }
+
+    // double-buffered half weight tile [2][64][32] + 4 tile flags; activations are read from device
+    res.nr0  = 64;
+    res.nr1  = 128;
+    res.nsg  = 4;
+    res.smem = 2*64*32*sizeof(ggml_fp16_t) + 16;
+
+    return res;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_cvt_q4kt(ggml_metal_library_t lib) {
+    const char * name = "kernel_cvt_q4kt";
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
+    }
+
+    // one threadgroup of 1024 threads per token row; 32 floats of reduction scratch
+    res.nsg  = 32;
+    res.smem = 32*sizeof(float);
+
+    return res;
+}
+
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_quantize_q8_x(ggml_metal_library_t lib) {
     const char * name = "kernel_quantize_q8_x";
 

@@ -2114,13 +2114,15 @@ bool ggml_backend_op_alloc_size_may_expand(enum ggml_op op) {
     switch (op) {
         case GGML_OP_MUL_MAT:
             {
-                // Metal int8 Q8_0 GEMM activation scratch, only with GGML_METAL_Q8_0_INT8 set in this process:
-                // otherwise every MUL_MAT would cost RPC a GET_ALLOC_SIZE round trip
-                static const bool metal_q8i = [] {
-                    const char * e = getenv("GGML_METAL_Q8_0_INT8");
-                    return e != nullptr && atoi(e) != 0;
+                // Metal activation scratch of the int8 Q8_0 GEMM and the Q4_K/Q6_K tensor GEMM, only with
+                // GGML_METAL_Q8_0_INT8 or GGML_METAL_Q4K_TENSOR set in this process: otherwise every MUL_MAT
+                // would cost RPC a GET_ALLOC_SIZE round trip
+                static const bool metal_scratch = [] {
+                    const char * e8 = getenv("GGML_METAL_Q8_0_INT8");
+                    const char * e4 = getenv("GGML_METAL_Q4K_TENSOR");
+                    return (e8 != nullptr && atoi(e8) != 0) || (e4 != nullptr && atoi(e4) != 0);
                 }();
-                return metal_q8i;
+                return metal_scratch;
             }
         case GGML_OP_FLASH_ATTN_EXT:
         case GGML_OP_MUL_MAT_ID:

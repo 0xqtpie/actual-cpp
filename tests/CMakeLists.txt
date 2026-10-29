@@ -513,6 +513,14 @@ if (GGML_RPC)
     target_link_libraries(test-rpc-set-tensor-bounds PRIVATE ggml)
     llama_test(test-rpc-set-tensor-bounds)
 endif()
+# the K-quant MUL_MAT cases again with the opt-in Metal Q4_K/Q6_K tensor GEMM enabled (env read once per process).
+# Without the tensor API, or if its device self-test fails, the path stays off and this repeats the default route.
+if (GGML_METAL)
+    llama_test(test-backend-ops NAME test-backend-ops-metal-q4kt
+               ARGS test -b MTL0 -o MUL_MAT -p "type_a=q[46]_K")
+    set_tests_properties(test-backend-ops-metal-q4kt PROPERTIES ENVIRONMENT GGML_METAL_Q4K_TENSOR=1)
+endif()
+
 # the tensor API kernels come from a separate metallib - check they produce correct results
 # ref: https://github.com/ggml-org/llama.cpp/issues/27473
 if (GGML_METAL AND NOT GGML_METAL_EMBED_LIBRARY)

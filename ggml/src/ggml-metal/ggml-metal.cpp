@@ -223,7 +223,9 @@ static size_t ggml_backend_metal_buffer_type_get_alloc_size(ggml_backend_buffer_
     switch (tensor->op) {
         case GGML_OP_MUL_MAT:
             {
-                res += ggml_metal_op_mul_mat_extra_q8i(ggml_metal_device_get_props((ggml_metal_device_t) buft->device->context), tensor);
+                const ggml_metal_device_props * props = ggml_metal_device_get_props((ggml_metal_device_t) buft->device->context);
+                res += ggml_metal_op_mul_mat_extra_q8i (props, tensor);
+                res += ggml_metal_op_mul_mat_extra_q4kt(props, tensor);
             } break;
         case GGML_OP_MUL_MAT_ID:
             {

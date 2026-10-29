@@ -917,6 +917,7 @@ struct ggml_metal_device {
 
     ggml_metal_library_t library;
     ggml_metal_library_t library_q8i; // compiled only when GGML_METAL_Q8_0_INT8 is set, see ggml_metal_device_init_q8i
+    ggml_metal_library_t library_q4kt; // compiled only when GGML_METAL_Q4K_TENSOR is set, see ggml_metal_device_init_q4kt
 
     struct ggml_metal_device_props props;
 
@@ -1115,21 +1116,26 @@ const char * ggml_metal_device_id_token(enum ggml_metal_device_id id) {
 // int8 Q8_0 GEMM (GGML_METAL_Q8_0_INT8): compiled on request and enabled only after an on-device self-test
 //
 
-#define GGML_METAL_Q8I_SRC "mul_mm_q8i"
-
 #if GGML_METAL_EMBED_LIBRARY
 extern const char ggml_metallib_mul_mm_q8i_start[];
 extern const char ggml_metallib_mul_mm_q8i_end[];
+extern const char ggml_metallib_mul_mm_q4kt_start[];
+extern const char ggml_metallib_mul_mm_q4kt_end[];
 #endif
 
-static ggml_metal_library_t ggml_metal_library_init_q8i(ggml_metal_device_t dev) {
+// A kernel source compiled on request (METALLIB_KERNEL_SOURCES_LAZY) into its own library.
+// name: the source file name without extension, e.g. "mul_mm_q8i".
+static ggml_metal_library_t ggml_metal_library_init_lazy(ggml_metal_device_t dev, const char * name, const char * embed_start, const char * embed_end) {
     NSError * error = nil;
 
 #if GGML_METAL_EMBED_LIBRARY
-    NSString * src = [[NSString alloc] initWithBytes:ggml_metallib_mul_mm_q8i_start
-                                              length:(ggml_metallib_mul_mm_q8i_end - ggml_metallib_mul_mm_q8i_start)
+    GGML_UNUSED(name);
+    NSString * src = [[NSString alloc] initWithBytes:embed_start
+                                              length:(embed_end - embed_start)
                                             encoding:NSUTF8StringEncoding];
 #else
+    GGML_UNUSED(embed_start);
+    GGML_UNUSED(embed_end);
 #ifdef SWIFT_PACKAGE
     NSBundle * bundle = SWIFTPM_MODULE_BUNDLE;
 #else
@@ -1137,10 +1143,10 @@ static ggml_metal_library_t ggml_metal_library_init_q8i(ggml_metal_device_t dev)
 #endif
     NSString * path_resource = [[NSProcessInfo processInfo].environment objectForKey:@"GGML_METAL_PATH_RESOURCES"];
     NSString * path_source = path_resource
-        ? [path_resource stringByAppendingPathComponent:@"kernels/" GGML_METAL_Q8I_SRC ".metal"]
-        : [bundle pathForResource:@"kernels/" GGML_METAL_Q8I_SRC ofType:@"metal"];
+        ? [path_resource stringByAppendingPathComponent:[NSString stringWithFormat:@"kernels/%s.metal", name]]
+        : [bundle pathForResource:[NSString stringWithFormat:@"kernels/%s", name] ofType:@"metal"];
     if (path_source == nil || ![[NSFileManager defaultManager] isReadableFileAtPath:path_source]) {
-        GGML_LOG_WARN("%s: kernels/" GGML_METAL_Q8I_SRC ".metal not found\n", __func__);
+        GGML_LOG_WARN("%s: kernels/%s.metal not found\n", __func__, name);
         return NULL;
     }
     NSString * src = ggml_metal_library_flatten_source(path_source, &error);
@@ -1184,6 +1190,16 @@ static ggml_metal_library_t ggml_metal_library_init_q8i(ggml_metal_device_t dev)
     res->lock           = [NSLock new];
 
     return res;
+}
+
+#if GGML_METAL_EMBED_LIBRARY
+#define GGML_METAL_LAZY_EMBED(name) ggml_metallib_##name##_start, ggml_metallib_##name##_end
+#else
+#define GGML_METAL_LAZY_EMBED(name) NULL, NULL
+#endif
+
+static ggml_metal_library_t ggml_metal_library_init_q8i(ggml_metal_device_t dev) {
+    return ggml_metal_library_init_lazy(dev, "mul_mm_q8i", GGML_METAL_LAZY_EMBED(mul_mm_q8i));
 }
 
 // The destination element map of the kernel's 32x32 int8 op as the API reports it on this device.
@@ -1436,6 +1452,239 @@ static void ggml_metal_device_init_q8i(ggml_metal_device_t dev) {
             dev->props.q8i_fm ? "fixed" : "API", (ggml_time_us() - t_start)/1e6);
 }
 
+//
+// Q4_K/Q6_K f16 tensor-op GEMM (GGML_METAL_Q4K_TENSOR): compiled on request, enabled only when it reproduces
+// kernel_mul_mm bit for bit on this device
+//
+
+// Run kernel_mul_mm (the main library's tensor path) and the new GEMM on one small problem per type and compare
+// every output bitwise. The problem has three 64-row weight tiles, three 128-token tiles (the last a tail), two
+// super-blocks and a subnormal super-block scale (d/16 loses bits in half). Every token tile mixes rows of very
+// different scales (x1, x1e3, x1e-6, x1e-20, all zero, one 700 among values below 1, x2^30), so a per-token scale
+// applied to the wrong token changes outputs. Tile 0 also holds the rows the conversion must refuse (f16-overflowing
+// next to f16-subnormal values, |x| ~ 2^114, 2^70 next to 2^-100, |x| in [2^40, 2^41)) and takes the f32 fallback;
+// tiles 1 and 2 take the scaled half path, tile 1 with a row just below the 2^40 bound. The fallback flags must be
+// set on exactly the refused rows.
+static bool ggml_metal_q4kt_self_test(ggml_metal_device_t dev, ggml_metal_library_t lib, enum ggml_type type) {
+    enum { M = 328, N = 192, K = 512 };
+    const int bs   = type == GGML_TYPE_Q4_K ? 144 : 210;
+    const int nb01 = bs*(K/256);
+
+    struct ggml_tensor t0 = { 0 };
+    struct ggml_tensor t1 = { 0 };
+    struct ggml_tensor td = { 0 };
+    t0.type = type;           t0.ne[0] = K; t0.ne[1] = N; t0.ne[2] = 1; t0.ne[3] = 1;
+    t1.type = GGML_TYPE_F32;  t1.ne[0] = K; t1.ne[1] = M; t1.ne[2] = 1; t1.ne[3] = 1;
+    td.type = GGML_TYPE_F32;  td.ne[0] = N; td.ne[1] = M; td.ne[2] = 1; td.ne[3] = 1;
+    td.op = GGML_OP_MUL_MAT; td.src[0] = &t0; td.src[1] = &t1;
+
+    struct ggml_metal_pipeline_with_params pr = ggml_metal_library_get_pipeline_mul_mm(dev->library, &td);
+    struct ggml_metal_pipeline_with_params pc = ggml_metal_library_get_pipeline_cvt_q4kt(lib);
+    struct ggml_metal_pipeline_with_params pm = ggml_metal_library_get_pipeline_mul_mm_q4kt(lib, type);
+    if (!pr.pipeline || !pc.pipeline || !pm.pipeline) {
+        return false;
+    }
+    if ((int) pm.pipeline->obj.maxTotalThreadsPerThreadgroup < 32*pm.nsg || (size_t) pm.smem > dev->props.max_theadgroup_memory_size ||
+        (int) pc.pipeline->obj.maxTotalThreadsPerThreadgroup < 32*pc.nsg || (size_t) pc.smem > dev->props.max_theadgroup_memory_size) {
+        GGML_LOG_WARN("%s: pipeline limits too small (max threads: GEMM %d, need %d; conversion %d, need %d)\n", __func__,
+                (int) pm.pipeline->obj.maxTotalThreadsPerThreadgroup, 32*pm.nsg,
+                (int) pc.pipeline->obj.maxTotalThreadsPerThreadgroup, 32*pc.nsg);
+        return false;
+    }
+
+    id<MTLBuffer> bw  = [dev->mtl_device newBufferWithLength:N*nb01            options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bx  = [dev->mtl_device newBufferWithLength:M*K*sizeof(float) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bxh = [dev->mtl_device newBufferWithLength:M*K*2             options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bxs = [dev->mtl_device newBufferWithLength:M*sizeof(float)   options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bxf = [dev->mtl_device newBufferWithLength:M*sizeof(int32_t) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> byr = [dev->mtl_device newBufferWithLength:M*N*sizeof(float) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> byc = [dev->mtl_device newBufferWithLength:M*N*sizeof(float) options:MTLResourceStorageModeShared];
+
+    uint8_t * w = (uint8_t *) bw.contents;
+    float   * x = (float   *) bx.contents;
+
+    uint32_t rng = 0x2545F491u;
+#define Q4KT_RND() (rng ^= rng << 13, rng ^= rng >> 17, rng ^= rng << 5, rng)
+    for (int i = 0; i < N*nb01; ++i) {
+        w[i] = (uint8_t) Q4KT_RND();
+    }
+    for (int n = 0; n < N; ++n) {
+        for (int b = 0; b < K/256; ++b) {
+            uint8_t * blk = w + n*nb01 + b*bs;
+            const ggml_fp16_t d  = ggml_fp32_to_fp16(1e-5f + 2e-3f*(Q4KT_RND() % 1000)/1000.0f);
+            const ggml_fp16_t dm = ggml_fp32_to_fp16(1e-5f + 2e-3f*(Q4KT_RND() % 1000)/1000.0f);
+            memcpy(blk + (type == GGML_TYPE_Q4_K ? 0 : 208), &d, 2);
+            if (type == GGML_TYPE_Q4_K) {
+                memcpy(blk + 2, &dm, 2);
+            }
+        }
+    }
+    {
+        const ggml_fp16_t sub = 0x0013; // subnormal super-block scale
+        memcpy(w + 5*nb01 + (type == GGML_TYPE_Q4_K ? 0 : 208), &sub, 2);
+    }
+    for (int i = 0; i < M*K; ++i) {
+        x[i] = 2.0f*(Q4KT_RND() % 100000)/100000.0f - 1.0f;
+    }
+    // (1 + u)*2^e with a random sign
+#define Q4KT_RND_POW2(e) (Q4KT_RND(), ldexpf(((rng >> 7) & 1 ? -1.0f : 1.0f)*(1.0f + (rng % 1000)/1000.0f), (e)))
+    static const float row_scale[] = { 1.0f, 1e3f, 1e-6f, 1e-20f, 0.0f, 1.0f, 1073741824.0f };
+    for (int m = 0; m < M; ++m) {
+        for (int i = 0; i < K; ++i) {
+            x[m*K + i] *= row_scale[m % 7];
+        }
+        if (m % 7 == 5) {
+            x[m*K + (13*m) % K] = 700.0f;
+        }
+    }
+    const float special[] = { 60000.0f, -65504.0f, 65519.0f, 70000.0f, -65520.0f, 1e-6f, -3e-7f, 1e-9f, -0.0f, 0.0f, 6.1e-5f, 1.0f/3.0f, 1e-40f };
+    for (int i = 0; i < (int) (sizeof(special)/sizeof(special[0])); ++i) {
+        x[7*K + 33*i] = special[i];
+    }
+    for (int i = 0; i < K; ++i) {
+        x[ 20*K + i] = Q4KT_RND_POW2(114);
+        x[ 30*K + i] = i == 0 ? ldexpf(1.0f, 70) : Q4KT_RND_POW2(-100);
+        x[ 40*K + i] = Q4KT_RND_POW2(40);
+        x[150*K + i] = Q4KT_RND_POW2(39);
+    }
+#undef Q4KT_RND_POW2
+#undef Q4KT_RND
+
+    const ggml_metal_kargs_mul_mm ar = {
+        /*.ne00 =*/ K,
+        /*.ne02 =*/ 1,
+        /*.nb01 =*/ (uint64_t) nb01,
+        /*.nb02 =*/ (uint64_t) nb01*N,
+        /*.nb03 =*/ (uint64_t) nb01*N,
+        /*.ne12 =*/ 1,
+        /*.nb10 =*/ sizeof(float),
+        /*.nb11 =*/ K*sizeof(float),
+        /*.nb12 =*/ (uint64_t) M*K*sizeof(float),
+        /*.nb13 =*/ (uint64_t) M*K*sizeof(float),
+        /*.ne0  =*/ N,
+        /*.ne1  =*/ M,
+        /*.r2   =*/ 1,
+        /*.r3   =*/ 1,
+    };
+    const ggml_metal_kargs_mul_mm_q8i ac = {
+        /*.ne00 =*/ K,
+        /*.ne01 =*/ N,
+        /*.ne11 =*/ M,
+        /*.ne0  =*/ N,
+        /*.nb01 =*/ (uint64_t) nb01,
+        /*.nb11 =*/ K*sizeof(float),
+    };
+
+    bool ok = false;
+    @autoreleasepool {
+        id<MTLCommandBuffer> cmd = [dev->mtl_queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+
+        [enc setComputePipelineState:pr.pipeline->obj];
+        [enc setBytes:&ar length:sizeof(ar) atIndex:0];
+        [enc setBuffer:bw  offset:0 atIndex:1];
+        [enc setBuffer:bx  offset:0 atIndex:2];
+        [enc setBuffer:byr offset:0 atIndex:3];
+        [enc setThreadgroupMemoryLength:pr.smem atIndex:0];
+        [enc dispatchThreadgroups:MTLSizeMake((M + pr.nr1 - 1)/pr.nr1, (N + pr.nr0 - 1)/pr.nr0, 1) threadsPerThreadgroup:MTLSizeMake(32, pr.nsg, 1)];
+
+        [enc setComputePipelineState:pc.pipeline->obj];
+        [enc setBytes:&ac length:sizeof(ac) atIndex:0];
+        [enc setBuffer:bx  offset:0 atIndex:1];
+        [enc setBuffer:bxh offset:0 atIndex:2];
+        [enc setBuffer:bxs offset:0 atIndex:3];
+        [enc setBuffer:bxf offset:0 atIndex:4];
+        [enc setThreadgroupMemoryLength:pc.smem atIndex:0];
+        [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(32*pc.nsg, 1, 1)];
+
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+        [enc setComputePipelineState:pm.pipeline->obj];
+        [enc setBytes:&ac length:sizeof(ac) atIndex:0];
+        [enc setBuffer:bw  offset:0 atIndex:1];
+        [enc setBuffer:bx  offset:0 atIndex:2];
+        [enc setBuffer:bxh offset:0 atIndex:3];
+        [enc setBuffer:bxs offset:0 atIndex:4];
+        [enc setBuffer:bxf offset:0 atIndex:5];
+        [enc setBuffer:byc offset:0 atIndex:6];
+        [enc setThreadgroupMemoryLength:pm.smem atIndex:0];
+        [enc dispatchThreadgroups:MTLSizeMake((M + pm.nr1 - 1)/pm.nr1, N/pm.nr0, 1) threadsPerThreadgroup:MTLSizeMake(32, pm.nsg, 1)];
+
+        [enc endEncoding];
+        [cmd commit];
+        [cmd waitUntilCompleted];
+
+        ok = cmd.status == MTLCommandBufferStatusCompleted;
+    }
+
+    int n_bad      = 0;
+    int n_flag_bad = 0;
+    if (ok) {
+        // the problem must exercise both paths: the refused rows (all in tile 0) take the f32 fallback, every other
+        // row fits the scaled half operand
+        const int32_t * xf = (const int32_t *) bxf.contents;
+        for (int m = 0; m < M; ++m) {
+            const bool refused = m == 7 || m == 20 || m == 30 || m == 40;
+            if ((xf[m] != 0) != refused) {
+                if (n_flag_bad < 4) {
+                    GGML_LOG_WARN("%s: %s: token %d: fallback flag %d, expected %d\n", __func__, ggml_type_name(type), m, xf[m], refused);
+                }
+                n_flag_bad++;
+            }
+        }
+
+        const float * yr = (const float *) byr.contents;
+        const float * yc = (const float *) byc.contents;
+        for (int i = 0; i < M*N; ++i) {
+            if (memcmp(&yr[i], &yc[i], sizeof(float)) != 0) {
+                if (n_bad < 4) {
+                    GGML_LOG_WARN("%s: %s: token %d row %d: kernel_mul_mm %.9g, tensor GEMM %.9g\n", __func__,
+                            ggml_type_name(type), i/N, i%N, (double) yr[i], (double) yc[i]);
+                }
+                n_bad++;
+            }
+        }
+        GGML_LOG_INFO("%s: %s: %d/%d outputs bitwise equal to kernel_mul_mm, %d/%d fallback flags as expected\n", __func__,
+                ggml_type_name(type), M*N - n_bad, M*N, M - n_flag_bad, M);
+        ok = n_bad == 0 && n_flag_bad == 0;
+    } else {
+        GGML_LOG_WARN("%s: %s: command buffer failed\n", __func__, ggml_type_name(type));
+    }
+
+    [bw release];
+    [bx release];
+    [bxh release];
+    [bxs release];
+    [bxf release];
+    [byr release];
+    [byc release];
+
+    return ok;
+}
+
+static void ggml_metal_device_init_q4kt(ggml_metal_device_t dev) {
+    dev->props.has_q4kt = false;
+
+    const int64_t t_start = ggml_time_us();
+
+    ggml_metal_library_t lib = ggml_metal_library_init_lazy(dev, "mul_mm_q4kt", GGML_METAL_LAZY_EMBED(mul_mm_q4kt));
+    if (!lib) {
+        GGML_LOG_WARN("%s: Q4_K/Q6_K tensor GEMM unavailable (compile) - using kernel_mul_mm\n", __func__);
+        return;
+    }
+
+    if (!ggml_metal_q4kt_self_test(dev, lib, GGML_TYPE_Q4_K) || !ggml_metal_q4kt_self_test(dev, lib, GGML_TYPE_Q6_K)) {
+        GGML_LOG_WARN("%s: Q4_K/Q6_K tensor GEMM failed its self-test - using kernel_mul_mm\n", __func__);
+        ggml_metal_library_free(lib);
+        return;
+    }
+
+    dev->library_q4kt   = lib;
+    dev->props.has_q4kt = true;
+
+    GGML_LOG_INFO("%s: Q4_K/Q6_K tensor GEMM enabled (self-test in %.3f sec)\n", __func__, (ggml_time_us() - t_start)/1e6);
+}
+
 ggml_metal_device_t ggml_metal_device_init(int device) {
     ggml_metal_device_t dev = calloc(1, sizeof(struct ggml_metal_device));
 
@@ -1628,6 +1877,10 @@ ggml_metal_device_t ggml_metal_device_init(int device) {
                     ggml_metal_device_init_q8i(dev);
                 }
 
+                if (dev->library && dev->props.has_tensor && ggml_metal_q4kt_mode() != 0) {
+                    ggml_metal_device_init_q4kt(dev);
+                }
+
                 if (dev->props.use_residency_sets) {
                     dev->rsets = ggml_metal_rsets_init(dev);
                 } else {
@@ -1696,6 +1949,9 @@ void ggml_metal_device_free(ggml_metal_device_t dev) {
         ggml_metal_library_free(dev->library_q8i);
         dev->library_q8i = NULL;
 
+        ggml_metal_library_free(dev->library_q4kt);
+        dev->library_q4kt = NULL;
+
         if (dev->mtl_queue) {
             [dev->mtl_queue release];
             dev->mtl_queue = nil;
@@ -1724,6 +1980,10 @@ ggml_metal_library_t ggml_metal_device_get_library(ggml_metal_device_t dev) {
 
 ggml_metal_library_t ggml_metal_device_get_library_q8i(ggml_metal_device_t dev) {
     return dev->props.has_q8i ? dev->library_q8i : NULL;
+}
+
+ggml_metal_library_t ggml_metal_device_get_library_q4kt(ggml_metal_device_t dev) {
+    return dev->props.has_q4kt ? dev->library_q4kt : NULL;
 }
 
 void ggml_metal_device_rsets_add(ggml_metal_device_t dev, ggml_metal_rset_t rset) {

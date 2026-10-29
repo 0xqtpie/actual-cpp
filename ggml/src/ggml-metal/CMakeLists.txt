@@ -56,6 +56,7 @@ set(METALLIB_KERNEL_SOURCES
 # compiled at runtime only on request (see ggml_metal_device_init_q8i), never into the init-time libraries
 set(METALLIB_KERNEL_SOURCES_LAZY
     kernels/mul_mm_q8i.metal
+    kernels/mul_mm_q4kt.metal
 )
 
 if (GGML_METAL_EMBED_LIBRARY)

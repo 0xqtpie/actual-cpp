@@ -4865,6 +4865,170 @@ struct test_mul_mat_kq_exact : public test_case {
     }
 };
 
+// MUL_MAT(a, b) - MUL_MAT(view(a), b) for a K-quant weight a and general f32 activations b. On Metal the
+// GGML_METAL_Q4K_TENSOR GEMM never takes a view of the weight, so with the flag set this compares it with
+// kernel_mul_mm on every output; the two are specified to be bitwise equal (same decoded halves, activations
+// truncated to half as kernel_mul_mm's tensor op does, same op and K order), so the result must be exactly zero.
+// b mixes rows the Metal path must hand to its f32 fallback with rows of very different scales; every value stays
+// finite in half, so the case also holds where kernel_mul_mm stages b as half (devices without the tensor API).
+// post_compute_check adds rows of |x| >= 2^40 on Metal, compared bit for bit between the two paths. Other backends
+// have no such guarantee between their weight paths and are not checked by this case.
+struct test_mul_mat_kq_paths : public test_case {
+    const ggml_type type_a;
+    const int64_t m;
+    const int64_t n;
+    const int64_t k;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR4(type_a, m, n, k) + ",out=path-view";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override { return 0.0; }
+
+    static bool is_metal(ggml_backend_t backend) {
+        return strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend))), "MTL") == 0;
+    }
+
+    double max_nmse_err(ggml_backend_t backend) override {
+        return is_metal(backend) ? 0.0 : INFINITY;
+    }
+
+    // MUL_MAT(a, b) and MUL_MAT(view(a), b) on rows the Metal path must refuse for their magnitude, compared bit for
+    // bit (NaN and Inf included: kernel_mul_mm's own results are not finite on them, so they stay out of the CPU
+    // comparison). huge: |x| ~ 2^114 next to weights ~ 3e4 (the products overflow f32); far: 2^70 next to values of
+    // ~2^-100 that a 2^-55 scale would flush to zero, with the 2^70 column weighted 0. Tokens 128.. are ordinary rows.
+    bool large_rows_bitwise(ggml_backend_t backend, bool huge) {
+        const int64_t nt = 256;
+        std::mt19937 rng(huge ? 5 : 6);
+        std::uniform_real_distribution<float> u(-1.0f, 1.0f);
+        auto pow2 = [&](int e) { const float v = std::ldexp(1.0f + 0.5f*(u(rng) + 1.0f)*0.999f, e); return rng() & 1 ? -v : v; };
+
+        std::vector<float> wf(k*m), x(k*nt);
+        for (int64_t r = 0; r < m; r++) {
+            for (int64_t i = 0; i < k; i++) {
+                wf[r*k + i] = huge ? 3e4f*u(rng) : i == 0 ? 0.0f : 0.5f*(u(rng) + 1.0f);
+            }
+        }
+        for (int64_t t = 0; t < nt; t++) {
+            for (int64_t i = 0; i < k; i++) {
+                x[t*k + i] = t >= 128 ? u(rng) : huge ? pow2(114) : i == 0 ? std::ldexp(1.0f, 70) : pow2(-100);
+            }
+        }
+
+        ggml_init_params ip = { 8*ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+        ggml_context * c = ggml_init(ip);
+        ggml_tensor * a  = ggml_new_tensor_2d(c, type_a, k, m);
+        ggml_tensor * av = ggml_view_2d(c, a, k, m, a->nb[1], 0);
+        ggml_tensor * b  = ggml_new_tensor_2d(c, GGML_TYPE_F32, k, nt);
+        ggml_tensor * y1 = ggml_mul_mat(c, a, b);
+        ggml_tensor * y2 = ggml_mul_mat(c, av, b);
+        ggml_cgraph * g  = ggml_new_graph(c);
+        ggml_build_forward_expand(g, y1);
+        ggml_build_forward_expand(g, y2);
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(c, backend);
+
+        std::vector<uint8_t> q(ggml_row_size(type_a, k)*m);
+        ggml_quantize_chunk(type_a, wf.data(), q.data(), 0, m, k, nullptr);
+        ggml_backend_tensor_set(a, q.data(), 0, q.size());
+        ggml_backend_tensor_set(b, x.data(), 0, x.size()*sizeof(float));
+
+        bool ok = ggml_backend_graph_compute(backend, g) == GGML_STATUS_SUCCESS;
+        std::vector<float> o1(m*nt), o2(m*nt);
+        ggml_backend_tensor_get(y1, o1.data(), 0, o1.size()*sizeof(float));
+        ggml_backend_tensor_get(y2, o2.data(), 0, o2.size()*sizeof(float));
+        size_t n_diff = 0;
+        for (size_t i = 0; i < o1.size(); i++) {
+            if (memcmp(&o1[i], &o2[i], sizeof(float)) != 0) {
+                if (n_diff == 0) {
+                    printf("[%s rows: token %d row %d: %g vs kernel_mul_mm %g] ", huge ? "2^114" : "2^70", (int) (i/m), (int) (i%m), (double) o1[i], (double) o2[i]);
+                }
+                n_diff++;
+            }
+        }
+        if (n_diff > 0) {
+            printf("[%zu/%zu outputs differ in bits] ", n_diff, o1.size());
+        }
+        ggml_backend_buffer_free(buf);
+        ggml_free(c);
+        return ok && n_diff == 0;
+    }
+
+    bool post_compute_check(ggml_backend_t backend, ggml_context * ctx, ggml_context * ctx_weights) override {
+        GGML_UNUSED(ctx);
+        GGML_UNUSED(ctx_weights);
+        if (!is_metal(backend)) {
+            return true;
+        }
+        const bool ok_huge = large_rows_bitwise(backend, true);
+        const bool ok_far  = large_rows_bitwise(backend, false);
+        return ok_huge && ok_far;
+    }
+
+    // max |a - b|: any nonzero output fails on Metal
+    double err(const float * a, const float * b, size_t n) override {
+        double e = 0.0;
+        for (size_t i = 0; i < n; i++) {
+            e = std::max(e, (double) std::fabs(a[i] - b[i]));
+        }
+        return e;
+    }
+
+    test_mul_mat_kq_paths(ggml_type type_a, int64_t m, int64_t n, int64_t k) : type_a(type_a), m(m), n(n), k(k) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor_2d(ctx, type_a, k, m);
+        ggml_set_name(a, "a");
+        ggml_tensor * a_view = ggml_view_2d(ctx, a, k, m, a->nb[1], 0);
+        ggml_set_name(a_view, "a_view");
+        ggml_tensor * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        ggml_set_name(b, "b");
+        ggml_tensor * out = ggml_sub(ctx, ggml_mul_mat(ctx, a, b), ggml_mul_mat(ctx, a_view, b));
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "b") == 0) {
+                std::vector<float> v(ggml_nelements(t));
+                std::mt19937 rng(1234);
+                std::uniform_real_distribution<float> u(-1.0f, 1.0f);
+                for (auto & x : v) {
+                    x = u(rng);
+                }
+                // tokens < 64: the half maximum next to f16-subnormal and smaller values (a 2^-30 row window cannot
+                // hold them: the Metal path falls back to the f32 operand for their tile); the other tokens: rows of
+                // very different scales, all-zero rows and values far below the row maximum that still fit
+                const float special[] = { 60000.0f, -65504.0f, 65519.0f, 1e-6f, -3e-7f, 1e-9f, -0.0f, 6.1e-5f };
+                for (int64_t t = 0; t < n; t++) {
+                    float * row = v.data() + t*k;
+                    if (t < 64) {
+                        for (int64_t i = t % 13; i < k; i += 97) {
+                            row[i] = special[(i/97) % (sizeof(special)/sizeof(special[0]))];
+                        }
+                        continue;
+                    }
+                    const float scale = t % 5 == 1 ? 1e3f : t % 5 == 2 ? 1e-5f : t % 5 == 3 ? 3e-20f : 1.0f;
+                    for (int64_t i = 0; i < k; i++) {
+                        row[i] = t % 7 == 4 ? 0.0f : row[i]*scale;
+                    }
+                    row[t % k] *= 1e-7f;
+                }
+                ggml_backend_tensor_set(t, v.data(), 0, ggml_nbytes(t));
+            } else if (t->view_src == nullptr) {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 struct test_mul_mat : public test_case {
     const ggml_type type_a;
     const ggml_type type_b;
@@ -11415,6 +11579,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 128, 256, 1024, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 2));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 128, 256, 1024, {1, 1}, {1, 1}, {0, 1, 2, 3}, 1280, 1));
+    // Metal Q4_K/Q6_K tensor GEMM (GGML_METAL_Q4K_TENSOR): token tails (64, 67, 200), long K, 64-row granularity,
+    // a row-padded src1 (k_v), and its exactness against kernel_mul_mm (decode: one-hot b; activations: general b)
+    for (ggml_type type_a : {GGML_TYPE_Q4_K, GGML_TYPE_Q6_K}) {
+        for (int n : {64, 67, 200}) {
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 192, n, 17408, {1, 1}, {1, 1}));
+        }
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 320, 2048, 1024, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 128, 256, 1024, {1, 1}, {1, 1}, {0, 1, 2, 3}, 1280, 1));
+        test_cases.emplace_back(new test_mul_mat_kq_exact(type_a, 192, 512, 512));
+        test_cases.emplace_back(new test_mul_mat_kq_paths(type_a, 192, 200, 1024));
+        test_cases.emplace_back(new test_mul_mat_kq_paths(type_a, 512, 2085, 1024));
+    }
 
 
     // K not a multiple of 32
@@ -12435,6 +12611,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128,  512, 1, 3));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128,   16, 1, 3));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128,    1, 1, 3));
+
+    // Qwen3.8-27B Q4_K_M projections at a 2048-token ubatch: ffn gate/up, ffn_down (Q4_K and Q6_K), qkv
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 17408, 2048,  5120, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32,  5120, 2048, 17408, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32,  5120, 2048, 17408, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 10240, 2048,  5120, {1, 1}, {1, 1}));
 
     // Conv2d: K=CRS=NPQ=4096 matmul performance
     uint32_t                        iwh_idx  = 0;
