@@ -74,12 +74,18 @@ METAL_FUNC void ggml_mul_mm_store_tile_c(
         thread C_T & cT,
         device char * dst,
         int im, int M, int N, int ra, int rb) {
-    // Store result tile to output matrix (with batch offset)
-    // cT.store handles bounds checking via tD's extents (M, N)
-    device float * dstBatch = (device float *)dst + im * N * M;
+    // Store result tile to output matrix (with batch offset).
+    // A tensor slice is not used: its byte offset is int32 and wraps past 2 GiB of output,
+    // so the tile origin is computed in 64-bit and the tensor covers only this tile.
+    constexpr int NRB = SZ_SIMDGROUP * N_MM_BLOCK_X * N_MM_SIMD_GROUP_X;
+    constexpr int NRA = SZ_SIMDGROUP * N_MM_BLOCK_Y * N_MM_SIMD_GROUP_Y;
+    const int tileM = min(NRA, M - ra);
+    const int tileN = min(NRB, N - rb);
 
-    auto tD = tensor(dstBatch, dextents<int32_t, 2>(M, N), array<int, 2>({1, M}));
-    cT.store(tD.slice(ra, rb));
+    device float * dstTile = (device float *)dst + (uint64_t) im * N * M + (uint64_t) rb * M + ra;
+
+    auto tD = tensor(dstTile, dextents<int32_t, 2>(tileM, tileN), array<int, 2>({1, M}));
+    cT.store(tD);
 }
 
 template<
