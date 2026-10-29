@@ -920,12 +920,25 @@ static int64_t ggml_backend_metal_q8i_counter(ggml_backend_t backend, const char
     return ggml_metal_op_q8i_counter(ggml_metal_device_get_props((ggml_metal_device_t) dev->context), name);
 }
 
+// test hook: how many times the Q4_K/Q6_K/Q8_0 tensor GEMM (ggml_metal_op_q4kt_counter) was encoded for weight
+// type, or -1 when that type's flag is off or backend's device has no tensor API
+static int64_t ggml_backend_metal_q4kt_counter(ggml_backend_t backend, ggml_type type) {
+    ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+    if (dev == nullptr || !ggml_backend_is_metal(backend)) {
+        return -1;
+    }
+    return ggml_metal_op_q4kt_counter(ggml_metal_device_get_props((ggml_metal_device_t) dev->context), type);
+}
+
 static void * ggml_backend_metal_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *)ggml_backend_metal_get_features;
     }
     if (strcmp(name, "ggml_backend_metal_q8i_counter") == 0) {
         return (void *)ggml_backend_metal_q8i_counter;
+    }
+    if (strcmp(name, "ggml_backend_metal_q4kt_counter") == 0) {
+        return (void *)ggml_backend_metal_q4kt_counter;
     }
     if (strcmp(name, "ggml_backend_metal_tuning_set_fa_vec_override") == 0) {
         return (void *)ggml_backend_metal_tuning_set_fa_vec_override;

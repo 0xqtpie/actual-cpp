@@ -42,6 +42,8 @@ bool   ggml_metal_op_mul_mat_use_q4kt  (const struct ggml_metal_device_props * p
 size_t ggml_metal_op_mul_mat_extra_q4kt(const struct ggml_metal_device_props * props, const struct ggml_tensor * op);
 // encode count of an int8 path ("gemm", "glu", "glu_size", "glu_overlap"); -1 when the path is disabled
 int64_t ggml_metal_op_q8i_counter(const struct ggml_metal_device_props * props, const char * name);
+// encode count of the Q4_K/Q6_K/Q8_0 tensor GEMM for weight type; -1 when its flag is off or there is no tensor API
+int64_t ggml_metal_op_q4kt_counter(const struct ggml_metal_device_props * props, enum ggml_type type);
 
 // tokens per expert
 size_t ggml_metal_op_mul_mat_id_extra_tpe(const struct ggml_tensor * op);

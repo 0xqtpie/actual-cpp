@@ -1,12 +1,14 @@
-// Q4_K / Q6_K x f32 GEMM on the f16 tensor ops (GGML_METAL_Q4K_TENSOR).
+// Q4_K / Q6_K / Q8_0 x f32 GEMM on the f16 tensor ops (GGML_METAL_Q4K_TENSOR for Q4_K/Q6_K,
+// GGML_METAL_Q8_0_TENSOR for Q8_0).
 //
-// Not part of the libraries compiled at backend init: the backend compiles this source on its own, only when
-// GGML_METAL_Q4K_TENSOR is set on a tensor-API device, and enables the path only after an on-device self-test
-// that compares it bit for bit with kernel_mul_mm (ggml_metal_device_init_q4kt).
+// Not part of the libraries compiled at backend init: the backend compiles this source on its own, only when one of
+// those flags is set on a tensor-API device, and enables each weight type only after an on-device self-test that
+// compares it bit for bit with kernel_mul_mm (ggml_metal_device_init_q4kt).
 //
 // Bitwise equal to the tensor path of kernel_mul_mm (static K):
-//   - weights: the half values of dequantize_q4_K / dequantize_q6_K. The decoders below form the same f32
-//     products (all exact in f32: d*sc*q needs at most 11+7+8 significant bits) and round them to half the same way.
+//   - weights: the half values of dequantize_q4_K / dequantize_q6_K / dequantize_q8_0. The decoders below form the
+//     same f32 products (all exact in f32: d*sc*q needs at most 11+7+8 significant bits, Q8_0's d*q 11+8) and round
+//     them to half the same way.
 //   - activations: kernel_mul_mm's matmul2d (relaxed precision) takes its f32 operand truncated to tf32 (8-bit
 //     exponent, 10-bit mantissa, round toward zero; measured on M5). A half holds
 //     that value exactly when it lies in the f16 normal range, so kernel_cvt_q4kt scales each token row by 2^s
@@ -18,7 +20,8 @@
 //     operand instead.
 //   - the same matmul2d (128 tokens x 64 rows x 32 K, 4 simdgroups, multiply_accumulate) over K in order.
 // What changes: activations are read as half (half the bytes of the f32 stream that every 64-row tile re-reads),
-// weights are decoded with 16-byte loads into a double-buffered threadgroup tile (one barrier per K step).
+// weights are decoded (16-byte loads for Q4_K; 2-byte loads for Q6_K and Q8_0, whose blocks are only 2-byte aligned)
+// into a double-buffered threadgroup tile (one barrier per K step).
 
 #include "common.h"
 #include "dequantize.h"
@@ -148,6 +151,17 @@ static inline void q4kt_dec16_q6_K(device const char * blk, int il, threadgroup 
     }
 }
 
+// 16 weights 16*kc .. 16*kc + 15 of a Q8_0 block -> dst; dequantize_q8_0(il = kc). 34-byte blocks: 2-byte loads.
+static inline void q4kt_dec16_q8_0(device const char * blk, int kc, threadgroup half * dst) {
+    const float d = *(device const half *) blk;
+    device const ushort * qs = (device const ushort *) (blk + 2) + 8*kc;
+    threadgroup half4 * d4 = (threadgroup half4 *) dst;
+    FOR_UNROLL (int i = 0; i < 4; i++) {
+        const char4 q = as_type<char4>((uint) qs[2*i] | ((uint) qs[2*i + 1] << 16));
+        d4[i] = half4(float4(q) * d);
+    }
+}
+
 #define Q4KT_NRA 64    // weight rows per threadgroup
 #define Q4KT_NRB 128   // tokens per threadgroup
 #define Q4KT_NSG 4
@@ -158,7 +172,7 @@ typedef tensor<device      float, dextents<int32_t, 2>, tensor_inline> q4kt_tbf_
 typedef tensor<threadgroup half,  dextents<int32_t, 2>, tensor_inline> q4kt_ta_t;
 
 // src1: the f32 activations; xh, xs, xf: kernel_cvt_q4kt's output. dst: [ne11][ne0] f32.
-// Requires ne01 % 64 == 0 and ne00 % 256 == 0.
+// Requires ne01 % 64 == 0 and ne00 % 256 == 0 (Q4_K, Q6_K) or ne00 % 32 == 0 (Q8_0).
 template <int QT>
 kernel void kernel_mul_mm_q4kt(
         constant ggml_metal_kargs_mul_mm_q8i & args,
@@ -174,7 +188,8 @@ kernel void kernel_mul_mm_q4kt(
         ushort sg    [[simdgroup_index_in_threadgroup]]) {
     constexpr int NRA = Q4KT_NRA, NRB = Q4KT_NRB, NT = 32*Q4KT_NSG;
     constexpr int STAGE = NRA*32*sizeof(half);
-    constexpr int BS = QT == 0 ? 144 : 210;   // block_q4_K / block_q6_K bytes
+    constexpr int BS = QT == 0 ? 144 : QT == 1 ? 210 : 34;   // block_q4_K / block_q6_K / block_q8_0 bytes
+    constexpr int QK = QT == 2 ? 32 : 256;                   // weights per block
 
     const int K = args.ne00, M = args.ne11;
     const int ra = tgpig.y*NRA, rb = tgpig.x*NRB;
@@ -195,11 +210,13 @@ kernel void kernel_mul_mm_q4kt(
         threadgroup half * sa = (threadgroup half *) (shmem + buf*STAGE);
         FOR_UNROLL (int w = tid; w < NRA*2; w += NT) {
             const int row = w/2, kc = w%2;
-            device const char * blk = src0 + (uint64_t) args.nb01*(ra + row) + BS*(k0/256);
+            device const char * blk = src0 + (uint64_t) args.nb01*(ra + row) + BS*(k0/QK);
             if (QT == 0) {
                 q4kt_dec16_q4_K(blk, (k0/32)%8, kc, sa + row*32 + 16*kc);
-            } else {
+            } else if (QT == 1) {
                 q4kt_dec16_q6_K(blk, 2*((k0/32)%8) + kc, sa + row*32 + 16*kc);
+            } else {
+                q4kt_dec16_q8_0(blk, kc, sa + row*32 + 16*kc);
             }
         }
     };
@@ -262,5 +279,6 @@ typedef decltype(kernel_mul_mm_q4kt<0>) kernel_mul_mm_q4kt_t;
 
 template [[host_name("kernel_mul_mm_q4kt_q4_K")]] kernel kernel_mul_mm_q4kt_t kernel_mul_mm_q4kt<0>;
 template [[host_name("kernel_mul_mm_q4kt_q6_K")]] kernel kernel_mul_mm_q4kt_t kernel_mul_mm_q4kt<1>;
+template [[host_name("kernel_mul_mm_q4kt_q8_0")]] kernel kernel_mul_mm_q4kt_t kernel_mul_mm_q4kt<2>;
 
 #endif

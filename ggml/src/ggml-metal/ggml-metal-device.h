@@ -296,6 +296,7 @@ struct ggml_metal_device_props {
     bool q8i_fm;     // ... with the fixed destination element map (verified on this device)
     bool q8i_glu;    // ... and the fused gate/up + swiglu + quantize kernel bitwise equal to the unfused sequence
     bool has_q4kt;   // Q4_K/Q6_K f16 tensor-op GEMM compiled and self-tested bitwise against kernel_mul_mm (GGML_METAL_Q4K_TENSOR)
+    bool has_q8t;    // ... its Q8_0 variant (GGML_METAL_Q8_0_TENSOR)
     bool use_residency_sets;
     bool use_shared_buffers;
 
@@ -322,7 +323,7 @@ void * ggml_metal_device_get_queue(ggml_metal_device_t dev); // id<MTLCommandQue
 
 ggml_metal_library_t ggml_metal_device_get_library(ggml_metal_device_t dev);
 ggml_metal_library_t ggml_metal_device_get_library_q8i(ggml_metal_device_t dev); // NULL unless props.has_q8i
-ggml_metal_library_t ggml_metal_device_get_library_q4kt(ggml_metal_device_t dev); // NULL unless props.has_q4kt
+ggml_metal_library_t ggml_metal_device_get_library_q4kt(ggml_metal_device_t dev); // NULL unless props.has_q4kt or props.has_q8t
 
 void ggml_metal_device_rsets_add(ggml_metal_device_t dev, ggml_metal_rset_t rset);
 void ggml_metal_device_rsets_rm (ggml_metal_device_t dev, ggml_metal_rset_t rset);

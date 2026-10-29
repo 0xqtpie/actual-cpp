@@ -917,7 +917,7 @@ struct ggml_metal_device {
 
     ggml_metal_library_t library;
     ggml_metal_library_t library_q8i; // compiled only when GGML_METAL_Q8_0_INT8 is set, see ggml_metal_device_init_q8i
-    ggml_metal_library_t library_q4kt; // compiled only when GGML_METAL_Q4K_TENSOR is set, see ggml_metal_device_init_q4kt
+    ggml_metal_library_t library_q4kt; // compiled only when GGML_METAL_Q4K_TENSOR or GGML_METAL_Q8_0_TENSOR is set, see ggml_metal_device_init_q4kt
 
     struct ggml_metal_device_props props;
 
@@ -1655,22 +1655,25 @@ static void ggml_metal_device_init_q8i(ggml_metal_device_t dev) {
 }
 
 //
-// Q4_K/Q6_K f16 tensor-op GEMM (GGML_METAL_Q4K_TENSOR): compiled on request, enabled only when it reproduces
-// kernel_mul_mm bit for bit on this device
+// Q4_K/Q6_K/Q8_0 f16 tensor-op GEMM (GGML_METAL_Q4K_TENSOR, GGML_METAL_Q8_0_TENSOR): compiled on request, each
+// weight type enabled only when it reproduces kernel_mul_mm bit for bit on this device
 //
 
 // Run kernel_mul_mm (the main library's tensor path) and the new GEMM on one small problem per type and compare
 // every output bitwise. The problem has three 64-row weight tiles, three 128-token tiles (the last a tail), two
-// super-blocks and a subnormal super-block scale (d/16 loses bits in half). Every token tile mixes rows of very
-// different scales (x1, x1e3, x1e-6, x1e-20, all zero, one 700 among values below 1, x2^30), so a per-token scale
-// applied to the wrong token changes outputs. Tile 0 also holds the rows the conversion must refuse (f16-overflowing
-// next to f16-subnormal values, |x| ~ 2^114, 2^70 next to 2^-100, |x| in [2^40, 2^41)) and takes the f32 fallback;
-// tiles 1 and 2 take the scaled half path, tile 1 with a row just below the 2^40 bound. The fallback flags must be
-// set on exactly the refused rows.
+// super-blocks (16 Q8_0 blocks) and a subnormal (super-)block scale (Q4_K's d/16 loses bits in half; Q8_0's d*q
+// rounds to a subnormal or normal half). Q8_0 also gets a row of blocks whose d*q overflow half (master's Inf).
+// Every token tile mixes rows of very different scales (x1, x1e3, x1e-6, x1e-20, all zero, one 700 among values
+// below 1, x2^30), so a per-token scale applied to the wrong token changes outputs. Tile 0 also holds the rows the
+// conversion must refuse (f16-overflowing next to f16-subnormal values, |x| ~ 2^114, 2^70 next to 2^-100, |x| in
+// [2^40, 2^41)) and takes the f32 fallback; tiles 1 and 2 take the scaled half path, tile 1 with a row just below
+// the 2^40 bound. The fallback flags must be set on exactly the refused rows.
 static bool ggml_metal_q4kt_self_test(ggml_metal_device_t dev, ggml_metal_library_t lib, enum ggml_type type) {
     enum { M = 328, N = 192, K = 512 };
-    const int bs   = type == GGML_TYPE_Q4_K ? 144 : 210;
-    const int nb01 = bs*(K/256);
+    const int bs   = type == GGML_TYPE_Q4_K ? 144 : type == GGML_TYPE_Q6_K ? 210 : 34;
+    const int qk   = type == GGML_TYPE_Q8_0 ? 32 : 256;
+    const int doff = type == GGML_TYPE_Q6_K ? 208 : 0;   // offset of d in a block
+    const int nb01 = bs*(K/qk);
 
     struct ggml_tensor t0 = { 0 };
     struct ggml_tensor t1 = { 0 };
@@ -1711,19 +1714,34 @@ static bool ggml_metal_q4kt_self_test(ggml_metal_device_t dev, ggml_metal_librar
         w[i] = (uint8_t) Q4KT_RND();
     }
     for (int n = 0; n < N; ++n) {
-        for (int b = 0; b < K/256; ++b) {
+        for (int b = 0; b < K/qk; ++b) {
             uint8_t * blk = w + n*nb01 + b*bs;
             const ggml_fp16_t d  = ggml_fp32_to_fp16(1e-5f + 2e-3f*(Q4KT_RND() % 1000)/1000.0f);
             const ggml_fp16_t dm = ggml_fp32_to_fp16(1e-5f + 2e-3f*(Q4KT_RND() % 1000)/1000.0f);
-            memcpy(blk + (type == GGML_TYPE_Q4_K ? 0 : 208), &d, 2);
+            memcpy(blk + doff, &d, 2);
             if (type == GGML_TYPE_Q4_K) {
                 memcpy(blk + 2, &dm, 2);
             }
         }
     }
     {
-        const ggml_fp16_t sub = 0x0013; // subnormal super-block scale
-        memcpy(w + 5*nb01 + (type == GGML_TYPE_Q4_K ? 0 : 208), &sub, 2);
+        const ggml_fp16_t sub = 0x0013; // subnormal (super-)block scale
+        memcpy(w + 5*nb01 + doff, &sub, 2);
+    }
+    if (type == GGML_TYPE_Q8_0) {
+        // row 70: d = 2^-14 * 1.x, q*d spans normal and subnormal halves; row 131: d = 1024, |q*d| up to 2^17
+        // (Inf in half, as in dequantize_q8_0); every block of both rows
+        for (int b = 0; b < K/qk; ++b) {
+            const ggml_fp16_t dlo = 0x0400 | (ggml_fp16_t) (Q4KT_RND() & 0x3FF);
+            const ggml_fp16_t dhi = ggml_fp32_to_fp16(1024.0f);
+            memcpy(w +  70*nb01 + b*bs, &dlo, 2);
+            memcpy(w + 131*nb01 + b*bs, &dhi, 2);
+        }
+        // weight column 0 is zero, so token 30's 2^70 drops out and its 2^-100 values decide its outputs: the
+        // scaled half operand would flush them to zero, only the f32 fallback keeps them
+        for (int n = 0; n < N; ++n) {
+            w[n*nb01 + 2] = 0;
+        }
     }
     for (int i = 0; i < M*K; ++i) {
         x[i] = 2.0f*(Q4KT_RND() % 100000)/100000.0f - 1.0f;
@@ -1864,27 +1882,44 @@ static bool ggml_metal_q4kt_self_test(ggml_metal_device_t dev, ggml_metal_librar
     return ok;
 }
 
+// GGML_METAL_Q4K_TENSOR enables Q4_K/Q6_K and GGML_METAL_Q8_0_TENSOR enables Q8_0, each after its own self-test;
+// the two share the library
 static void ggml_metal_device_init_q4kt(ggml_metal_device_t dev) {
     dev->props.has_q4kt = false;
+    dev->props.has_q8t  = false;
 
     const int64_t t_start = ggml_time_us();
 
     ggml_metal_library_t lib = ggml_metal_library_init_lazy(dev, "mul_mm_q4kt", GGML_METAL_LAZY_EMBED(mul_mm_q4kt));
     if (!lib) {
-        GGML_LOG_WARN("%s: Q4_K/Q6_K tensor GEMM unavailable (compile) - using kernel_mul_mm\n", __func__);
+        GGML_LOG_WARN("%s: Q4_K/Q6_K/Q8_0 tensor GEMM unavailable (compile) - using kernel_mul_mm\n", __func__);
         return;
     }
 
-    if (!ggml_metal_q4kt_self_test(dev, lib, GGML_TYPE_Q4_K) || !ggml_metal_q4kt_self_test(dev, lib, GGML_TYPE_Q6_K)) {
-        GGML_LOG_WARN("%s: Q4_K/Q6_K tensor GEMM failed its self-test - using kernel_mul_mm\n", __func__);
+    if (ggml_metal_q4kt_mode() != 0) {
+        if (ggml_metal_q4kt_self_test(dev, lib, GGML_TYPE_Q4_K) && ggml_metal_q4kt_self_test(dev, lib, GGML_TYPE_Q6_K)) {
+            dev->props.has_q4kt = true;
+            GGML_LOG_INFO("%s: Q4_K/Q6_K tensor GEMM enabled (self-test in %.3f sec)\n", __func__, (ggml_time_us() - t_start)/1e6);
+        } else {
+            GGML_LOG_WARN("%s: Q4_K/Q6_K tensor GEMM failed its self-test - using kernel_mul_mm\n", __func__);
+        }
+    }
+
+    if (ggml_metal_q8t_mode() != 0) {
+        if (ggml_metal_q4kt_self_test(dev, lib, GGML_TYPE_Q8_0)) {
+            dev->props.has_q8t = true;
+            GGML_LOG_INFO("%s: Q8_0 tensor GEMM enabled (self-test in %.3f sec)\n", __func__, (ggml_time_us() - t_start)/1e6);
+        } else {
+            GGML_LOG_WARN("%s: Q8_0 tensor GEMM failed its self-test - using kernel_mul_mm\n", __func__);
+        }
+    }
+
+    if (!dev->props.has_q4kt && !dev->props.has_q8t) {
         ggml_metal_library_free(lib);
         return;
     }
 
-    dev->library_q4kt   = lib;
-    dev->props.has_q4kt = true;
-
-    GGML_LOG_INFO("%s: Q4_K/Q6_K tensor GEMM enabled (self-test in %.3f sec)\n", __func__, (ggml_time_us() - t_start)/1e6);
+    dev->library_q4kt = lib;
 }
 
 ggml_metal_device_t ggml_metal_device_init(int device) {
@@ -2079,7 +2114,7 @@ ggml_metal_device_t ggml_metal_device_init(int device) {
                     ggml_metal_device_init_q8i(dev);
                 }
 
-                if (dev->library && dev->props.has_tensor && ggml_metal_q4kt_mode() != 0) {
+                if (dev->library && dev->props.has_tensor && (ggml_metal_q4kt_mode() != 0 || ggml_metal_q8t_mode() != 0)) {
                     ggml_metal_device_init_q4kt(dev);
                 }
 
@@ -2185,7 +2220,7 @@ ggml_metal_library_t ggml_metal_device_get_library_q8i(ggml_metal_device_t dev) 
 }
 
 ggml_metal_library_t ggml_metal_device_get_library_q4kt(ggml_metal_device_t dev) {
-    return dev->props.has_q4kt ? dev->library_q4kt : NULL;
+    return dev->props.has_q4kt || dev->props.has_q8t ? dev->library_q4kt : NULL;
 }
 
 void ggml_metal_device_rsets_add(ggml_metal_device_t dev, ggml_metal_rset_t rset) {

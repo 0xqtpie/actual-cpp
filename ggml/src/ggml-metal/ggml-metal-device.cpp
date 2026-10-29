@@ -1066,8 +1066,8 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_q8_0_i8_s
 }
 
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_q4kt(ggml_metal_library_t lib, ggml_type type) {
-    GGML_ASSERT(type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q6_K);
-    const char * name = type == GGML_TYPE_Q4_K ? "kernel_mul_mm_q4kt_q4_K" : "kernel_mul_mm_q4kt_q6_K";
+    GGML_ASSERT(type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q8_0);
+    const char * name = type == GGML_TYPE_Q4_K ? "kernel_mul_mm_q4kt_q4_K" : type == GGML_TYPE_Q6_K ? "kernel_mul_mm_q4kt_q6_K" : "kernel_mul_mm_q4kt_q8_0";
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {

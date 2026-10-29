@@ -125,6 +125,14 @@ int ggml_metal_q4kt_mode(void) {
     return mode;
 }
 
+int ggml_metal_q8t_mode(void) {
+    static const int mode = [] {
+        const char * e = getenv("GGML_METAL_Q8_0_TENSOR");
+        return e != nullptr ? atoi(e) : 0;
+    }();
+    return mode;
+}
+
 int ggml_metal_q8i_mode(void) {
     static const int mode = [] {
         const char * e = getenv("GGML_METAL_Q8_0_INT8");

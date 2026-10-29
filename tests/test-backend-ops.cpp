@@ -1152,6 +1152,19 @@ static int64_t metal_q8i_counter(ggml_backend_t backend, const char * name) {
     return fn ? fn(backend, name) : -1;
 }
 
+// Encode count of the Metal Q4_K/Q6_K/Q8_0 tensor GEMM for weight type on backend (ggml_backend_metal_q4kt_counter),
+// or -1 when that path is off (not Metal, no tensor API, or GGML_METAL_Q4K_TENSOR / GGML_METAL_Q8_0_TENSOR unset).
+static int64_t metal_q4kt_counter(ggml_backend_t backend, ggml_type type) {
+    ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    if (reg == nullptr) {
+        return -1;
+    }
+    using q4kt_counter_t = int64_t (*)(ggml_backend_t, ggml_type);
+    auto fn = (q4kt_counter_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_metal_q4kt_counter");
+    return fn ? fn(backend, type) : -1;
+}
+
 struct test_case {
     virtual ~test_case() {}
 
@@ -1254,6 +1267,10 @@ struct test_case {
     // Metal int8 Q8_0 paths (metal_q8i_counter) that must run on backend1 during this case; not supported
     // when one of them is disabled.
     virtual std::vector<std::string> metal_q8i_paths() { return {}; }
+    // Metal tensor GEMM weight type (metal_q4kt_counter) whose path this case must (second = true) or must not
+    // (false) run on backend1 when that path is on; GGML_TYPE_COUNT for none. Waived for Q8_0 while the int8 GEMM,
+    // which takes precedence, is on.
+    virtual std::pair<ggml_type, bool> metal_tensor_gemm() { return { GGML_TYPE_COUNT, false }; }
     // Runs after the backend comparison with the backend1 tensors (and gf) still allocated.
     virtual bool post_compute_check(ggml_backend_t backend, ggml_context * ctx, ggml_context * ctx_weights) {
         GGML_UNUSED(backend);
@@ -1440,6 +1457,12 @@ struct test_case {
             }
             q8i_before.push_back(count);
         }
+        const std::pair<ggml_type, bool> tensor_gemm = metal_tensor_gemm();
+        int64_t tensor_gemm_before = -1;
+        if (tensor_gemm.first != GGML_TYPE_COUNT &&
+                (tensor_gemm.first != GGML_TYPE_Q8_0 || metal_q8i_counter(backend1, "gemm") < 0)) {
+            tensor_gemm_before = metal_q4kt_counter(backend1, tensor_gemm.first);
+        }
 
         // post-graph sentinel
         add_sentinel(ctx.get());
@@ -1589,6 +1612,12 @@ struct test_case {
                 printf("[Metal int8 path '%s' did not run] ", required_q8i_paths[i].c_str());
                 soa_ok = false;
             }
+        }
+        if (tensor_gemm_before >= 0 &&
+                (metal_q4kt_counter(backend1, tensor_gemm.first) > tensor_gemm_before) != tensor_gemm.second) {
+            printf("[Metal %s tensor GEMM %s] ", ggml_type_name(tensor_gemm.first),
+                   tensor_gemm.second ? "did not run" : "ran where master does not take kernel_mul_mm");
+            soa_ok = false;
         }
         const bool post_ok = post_compute_check(backend1, ctx.get(), ctx_weights.get());
 
@@ -5035,6 +5064,9 @@ struct test_mul_mat_kq_exact : public test_case {
         return e;
     }
 
+    // the Metal tensor GEMM must take a and leave a_view; K < 64 stays on master's (non-kernel_mul_mm) route
+    std::pair<ggml_type, bool> metal_tensor_gemm() override { return { type_a, k >= 64 }; }
+
     test_mul_mat_kq_exact(ggml_type type_a, int64_t m, int64_t n, int64_t k) : type_a(type_a), m(m), n(n), k(k) {
         GGML_ASSERT(n >= k);
     }
@@ -5066,14 +5098,14 @@ struct test_mul_mat_kq_exact : public test_case {
     }
 };
 
-// MUL_MAT(a, b) - MUL_MAT(view(a), b) for a K-quant weight a and general f32 activations b. On Metal the
-// GGML_METAL_Q4K_TENSOR GEMM never takes a view of the weight, so with the flag set this compares it with
-// kernel_mul_mm on every output; the two are specified to be bitwise equal (same decoded halves, activations
-// truncated to half as kernel_mul_mm's tensor op does, same op and K order), so the result must be exactly zero.
-// b mixes rows the Metal path must hand to its f32 fallback with rows of very different scales; every value stays
-// finite in half, so the case also holds where kernel_mul_mm stages b as half (devices without the tensor API).
-// post_compute_check adds rows of |x| >= 2^40 on Metal, compared bit for bit between the two paths. Other backends
-// have no such guarantee between their weight paths and are not checked by this case.
+// MUL_MAT(a, b) - MUL_MAT(view(a), b) for a K-quant or Q8_0 weight a and general f32 activations b. On Metal the
+// GGML_METAL_Q4K_TENSOR / GGML_METAL_Q8_0_TENSOR GEMM never takes a view of the weight, so with the flag set this
+// compares it with kernel_mul_mm on every output; the two are specified to be bitwise equal (same decoded halves,
+// activations truncated to half as kernel_mul_mm's tensor op does, same op and K order), so the result must be
+// exactly zero. b mixes rows the Metal path must hand to its f32 fallback with rows of very different scales; every
+// value stays finite in half, so the case also holds where kernel_mul_mm stages b as half (devices without the
+// tensor API). post_compute_check adds rows of |x| >= 2^40 on Metal, compared bit for bit between the two paths.
+// Other backends have no such guarantee between their weight paths and are not checked by this case.
 struct test_mul_mat_kq_paths : public test_case {
     const ggml_type type_a;
     const int64_t m;
@@ -5180,6 +5212,8 @@ struct test_mul_mat_kq_paths : public test_case {
         }
         return e;
     }
+
+    std::pair<ggml_type, bool> metal_tensor_gemm() override { return { type_a, true }; }
 
     test_mul_mat_kq_paths(ggml_type type_a, int64_t m, int64_t n, int64_t k) : type_a(type_a), m(m), n(n), k(k) {}
 
@@ -12136,6 +12170,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat_kq_paths(type_a, 192, 200, 1024));
         test_cases.emplace_back(new test_mul_mat_kq_paths(type_a, 512, 2085, 1024));
     }
+    // Metal Q8_0 tensor GEMM (GGML_METAL_Q8_0_TENSOR): the Q8_0 shapes above (token tails at K = 17408, 320 rows,
+    // the row-padded src1) plus its exactness against kernel_mul_mm, with K = 96 and 160 (not a multiple of 64:
+    // never the int8 path) and a 2085-token tail
+    test_cases.emplace_back(new test_mul_mat_kq_exact(GGML_TYPE_Q8_0, 192, 512, 512));
+    test_cases.emplace_back(new test_mul_mat_kq_exact(GGML_TYPE_Q8_0, 128, 200, 96));
+    test_cases.emplace_back(new test_mul_mat_kq_paths(GGML_TYPE_Q8_0, 192, 200, 1024));
+    test_cases.emplace_back(new test_mul_mat_kq_paths(GGML_TYPE_Q8_0, 512, 2085, 1024));
+    test_cases.emplace_back(new test_mul_mat_kq_paths(GGML_TYPE_Q8_0, 128, 200, 160));
+    // K = 32: master never runs kernel_mul_mm below K = 64, so the tensor GEMM must not take it either
+    test_cases.emplace_back(new test_mul_mat_kq_exact(GGML_TYPE_Q8_0, 128, 64, 32));
+    // f32 output larger than 2 GiB (262144 x 2176): Q8_0 tensor GEMM tile stores past 2 GiB must not wrap
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 262144, 2176, 256, {1, 1}, {1, 1}));
 
 
     // K not a multiple of 32

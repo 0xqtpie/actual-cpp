@@ -3039,29 +3039,45 @@ static int ggml_metal_op_mul_mat_q8i(ggml_metal_op_t ctx, int idx) {
     return 1;
 }
 
-// Q4_K/Q6_K weights x f32 activations on the f16 tensor ops, opt-in with GGML_METAL_Q4K_TENSOR
-// (ggml_metal_q4kt_mode). Bitwise equal to kernel_mul_mm's tensor path (kernels/mul_mm_q4kt.metal; the device
-// self-test checks it): the activations are converted once per op into scaled halves, per-token scales and per-token
-// fallback flags in the dst allocation's tail (ggml_metal_op_mul_mat_extra_q4kt), and the GEMM reads them from there.
+// Q4_K/Q6_K/Q8_0 weights x f32 activations on the f16 tensor ops, opt-in with GGML_METAL_Q4K_TENSOR
+// (Q4_K/Q6_K, ggml_metal_q4kt_mode) and GGML_METAL_Q8_0_TENSOR (Q8_0, ggml_metal_q8t_mode). Bitwise equal to
+// kernel_mul_mm's tensor path (kernels/mul_mm_q4kt.metal; the device self-test checks it): the activations are
+// converted once per op into scaled halves, per-token scales and per-token fallback flags in the dst allocation's
+// tail (ggml_metal_op_mul_mat_extra_q4kt), and the GEMM reads them from there.
 
-// the Q4_K decoder loads 16 bytes at a time; the Q6_K one (210-byte blocks) loads 2 bytes at a time
+// the Q4_K decoder loads 16 bytes at a time; the Q6_K and Q8_0 ones (210- and 34-byte blocks) 2 bytes at a time
 static size_t ggml_metal_q4kt_src0_align(ggml_type type) {
     return type == GGML_TYPE_Q4_K ? 16 : 2;
 }
 
+static bool ggml_metal_q4kt_type_on(ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q6_K: return ggml_metal_q4kt_mode() != 0;
+        case GGML_TYPE_Q8_0: return ggml_metal_q8t_mode()  != 0;
+        default:             return false;
+    }
+}
+
+static int ggml_metal_q4kt_type_mode(ggml_type type) {
+    return type == GGML_TYPE_Q8_0 ? ggml_metal_q8t_mode() : ggml_metal_q4kt_mode();
+}
+
 // a pure function of type, shape, stride and view offset: allocation (scratch) and dispatch must agree.
 // ne00 <= 32768: the conversion holds a token row in registers.
-// ne11 >= 64 keeps the op on the rows where ggml_metal_op_mul_mat takes kernel_mul_mm (not mul_mv / few-row MMA).
+// ne00 >= 64 and ne11 >= 64 keep the op on the shapes where ggml_metal_op_mul_mat takes kernel_mul_mm
+// (ggml_metal_op_mul_mat_use_mm; not mul_mv / few-row MMA), the path this one is bitwise equal to.
 // src0 views stay on kernel_mul_mm: test_mul_mat_q4kt_exact compares the two paths through one.
 static bool ggml_metal_op_mul_mat_q4kt_eligible(const ggml_tensor * op) {
-    if (ggml_metal_q4kt_mode() == 0 || op->op != GGML_OP_MUL_MAT || op->view_src != nullptr) {
+    if (op->op != GGML_OP_MUL_MAT || op->view_src != nullptr || !ggml_metal_q4kt_type_on(op->src[0]->type)) {
         return false;
     }
     const ggml_tensor * src0 = op->src[0];
     const ggml_tensor * src1 = op->src[1];
-    return (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q6_K) && src0->view_src == nullptr &&
+    return src0->view_src == nullptr &&
         src1->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
-        src0->ne[0] % 256 == 0 && src0->ne[0] <= 32768 && src0->ne[1] % 64 == 0 &&
+        src0->ne[0] % ggml_blck_size(src0->type) == 0 && src0->ne[0] >= 64 && src0->ne[0] <= 32768 &&
+        src0->ne[1] % 64 == 0 &&
         src0->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
         src1->ne[1] >= 64 &&
         src0->nb[0] == ggml_type_size(src0->type) && src0->nb[1] % ggml_metal_q4kt_src0_align(src0->type) == 0 &&
@@ -3069,8 +3085,36 @@ static bool ggml_metal_op_mul_mat_q4kt_eligible(const ggml_tensor * op) {
         ggml_is_contiguous(op);
 }
 
+static bool ggml_metal_q4kt_type_ready(const ggml_metal_device_props * props, ggml_type type) {
+    return type == GGML_TYPE_Q8_0 ? props->has_q8t : props->has_q4kt;
+}
+
+// an op the int8 Q8_0 GEMM takes (it is dispatched first) does not take this path
 bool ggml_metal_op_mul_mat_use_q4kt(const ggml_metal_device_props * props, const ggml_tensor * op) {
-    return props->has_q4kt && ggml_metal_op_mul_mat_q4kt_eligible(op);
+    return ggml_metal_op_mul_mat_q4kt_eligible(op) && ggml_metal_q4kt_type_ready(props, op->src[0]->type) &&
+        !ggml_metal_op_mul_mat_use_q8i(props, op);
+}
+
+// encode counts of the tensor GEMM per weight type, for tests that must prove the path ran (ggml_backend_metal_q4kt_counter)
+static std::atomic<int64_t> ggml_metal_q4kt_counters[3]; // Q4_K, Q6_K, Q8_0
+
+static int ggml_metal_q4kt_counter_slot(ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_Q4_K: return 0;
+        case GGML_TYPE_Q6_K: return 1;
+        case GGML_TYPE_Q8_0: return 2;
+        default:             return -1;
+    }
+}
+
+// -1 when the type's flag is off or the device has no tensor API; a failed self-test reads 0 so a test that
+// requires the path fails
+int64_t ggml_metal_op_q4kt_counter(const ggml_metal_device_props * props, ggml_type type) {
+    const int slot = ggml_metal_q4kt_counter_slot(type);
+    if (slot < 0 || !props->has_tensor || !ggml_metal_q4kt_type_on(type)) {
+        return -1;
+    }
+    return ggml_metal_q4kt_counters[slot].load();
 }
 
 size_t ggml_metal_op_mul_mat_extra_q4kt(const ggml_metal_device_props * props, const ggml_tensor * op) {
@@ -3103,9 +3147,11 @@ static int ggml_metal_op_mul_mat_q4kt(ggml_metal_op_t ctx, int idx) {
         GGML_ASSERT(offs + ggml_nbytes(op) + extra <= ggml_backend_buffer_get_size(op->buffer));
     }
 
+    ggml_metal_q4kt_counters[ggml_metal_q4kt_counter_slot(op->src[0]->type)]++;
+
     static std::atomic<bool> logged{false};
     if (!logged.exchange(true)) {
-        GGML_LOG_INFO("%s: Q4_K/Q6_K tensor GEMM dispatched (first op '%s', %s, M = %d, N = %d, K = %d)\n", __func__,
+        GGML_LOG_INFO("%s: Q4_K/Q6_K/Q8_0 tensor GEMM dispatched (first op '%s', %s, M = %d, N = %d, K = %d)\n", __func__,
                 op->name, ggml_type_name(op->src[0]->type), M, N, K);
     }
 
@@ -3400,13 +3446,17 @@ int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
     if (ggml_metal_op_mul_mat_q4kt_eligible(op)) {
         // the row-stride gates keep src0 rows aligned for the decoder loads and src1 rows 16-byte aligned for the
         // f32x4 conversion; check the real offsets too (falling back here is safe: the reserved scratch just goes unused)
-        if (props_dev->has_q4kt && ggml_metal_get_buffer_id(op->src[0]).offs % ggml_metal_q4kt_src0_align(op->src[0]->type) == 0 &&
+        const ggml_type type  = op->src[0]->type;
+        const bool      ready = ggml_metal_op_mul_mat_use_q4kt(props_dev, op);   // the scratch was reserved
+        if (ready && ggml_metal_get_buffer_id(op->src[0]).offs % ggml_metal_q4kt_src0_align(type) == 0 &&
                 ggml_metal_get_buffer_id(op->src[1]).offs % 16 == 0) {
             return ggml_metal_op_mul_mat_q4kt(ctx, idx);
         }
-        if (ggml_metal_q4kt_mode() == 2) {
-            GGML_ABORT("GGML_METAL_Q4K_TENSOR=2: '%s' is eligible for the Q4_K/Q6_K tensor GEMM but the %s - see the init log",
-                    op->name, props_dev->has_q4kt ? "src0/src1 offset is not aligned" : "device has no such path");
+        // an op the int8 GEMM owns but fell through above (misaligned src1) reserved no scratch here: kernel_mul_mm
+        if (ggml_metal_q4kt_type_mode(type) == 2 && !ggml_metal_op_mul_mat_use_q8i(props_dev, op)) {
+            GGML_ABORT("%s=2: '%s' is eligible for the %s tensor GEMM but the %s - see the init log",
+                    type == GGML_TYPE_Q8_0 ? "GGML_METAL_Q8_0_TENSOR" : "GGML_METAL_Q4K_TENSOR", op->name,
+                    type == GGML_TYPE_Q8_0 ? "Q8_0" : "Q4_K/Q6_K", ready ? "src0/src1 offset is not aligned" : "device has no such path");
         }
     }
 
