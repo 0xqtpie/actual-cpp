@@ -316,8 +316,12 @@ int main(int argc, char * argv[]) {
     // The Metal tensor GEMM keeps activation scratch past MUL_MAT outputs, but an RPC client asks the server for
     // MUL_MAT alloc sizes only when its own build and env say so (ggml_backend_op_alloc_size_may_expand), so a
     // non-Apple client would under-allocate. Keep the path off here unless the operator sets the flags explicitly.
-    setenv("GGML_METAL_Q4K_TENSOR", "0", 0);
-    setenv("GGML_METAL_Q8_0_TENSOR", "0", 0);
+    for (const char * name : { "GGML_METAL_Q4K_TENSOR", "GGML_METAL_Q8_0_TENSOR" }) {
+        const char * v = getenv(name);
+        if (v == nullptr || v[0] == '\0') {
+            setenv(name, "0", 1);
+        }
+    }
 #endif
 
     ggml_backend_load_all();

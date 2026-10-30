@@ -21,6 +21,8 @@
 
 #include <atomic>
 #include <clocale>
+#include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <signal.h>
 #include <thread> // for std::thread::hardware_concurrency
@@ -98,6 +100,24 @@ int llama_server(int argc, char ** argv) {
 #ifndef _WIN32
     // Ignore SIGPIPE so the server does not crash if an MCP child exits while we are writing to its stdin
     signal(SIGPIPE, SIG_IGN);
+#endif
+
+#if defined(__APPLE__)
+    // --rpc-serve: the Metal tensor GEMM keeps activation scratch past MUL_MAT outputs, but an RPC client asks this
+    // worker for MUL_MAT alloc sizes only when its own build and env say so, so a non-Apple client would
+    // under-allocate. Keep the path off unless set explicitly, as rpc-server does. This runs before
+    // argument parsing because parsing loads the backends.
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--rpc-serve") == 0 || strcmp(argv[i], "--rpc_serve") == 0) {
+            for (const char * name : { "GGML_METAL_Q4K_TENSOR", "GGML_METAL_Q8_0_TENSOR" }) {
+                const char * v = getenv(name);
+                if (v == nullptr || v[0] == '\0') {
+                    setenv(name, "0", 1);
+                }
+            }
+            break;
+        }
+    }
 #endif
 
     // own arguments required by this example
