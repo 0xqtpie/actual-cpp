@@ -1,6 +1,7 @@
 #include "gated_delta_net.cuh"
 #include "ggml-cuda/common.cuh"
 #include "ggml-cuda/cp-async.cuh"
+#include "ggml-cuda/gated-delta-net-mma.cuh"
 
 template <int S_v, bool KDA, bool keep_rs_t>
 __global__ void __launch_bounds__((ggml_cuda_get_physical_warp_size() < S_v ? ggml_cuda_get_physical_warp_size() : S_v) * 4, 2)
@@ -949,6 +950,16 @@ static void launch_gated_delta_net(
     }
 }
 
+// on by default on GB10 (DGX Spark), opt-in elsewhere with GGML_CUDA_GDN_MMA=1 (sm_120 included);
+// GGML_CUDA_GDN_MMA=0 keeps the fp32 chunked/recurrent kernels as the reference twin. Unset or empty means default.
+static bool ggml_cuda_gdn_mma_enabled(const int cc) {
+    static const char * env = getenv("GGML_CUDA_GDN_MMA");
+    if (env != nullptr && env[0] != '\0') {
+        return atoi(env) != 0;
+    }
+    return cc == GGML_CUDA_CC_DGX_SPARK;
+}
+
 static void ggml_cuda_op_gated_delta_net_impl(
         ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_cuda_gated_delta_net_fused_cache * cache,
         const ggml_cuda_gated_delta_net_state_gather * gather) {
@@ -1026,6 +1037,24 @@ static void ggml_cuda_op_gated_delta_net_impl(
         state_slot_stride = cache->slot_stride;
     }
 
+    // single-kernel tensor-core path (default on GB10, GGML_CUDA_GDN_MMA=1 elsewhere). Only for the plain-prefill shape:
+    // no state gather, no kda, final-state-only (the MMA kernel writes slot 0 alone; aci's
+    // snapshot semantics require every rollback slot written, so keep_rs stays on the
+    // existing paths). Dispatch before the chunked/recurrent decision below.
+    if (gather == nullptr && !kda && K == 1 && ggml_cuda_gdn_mma_enabled(ggml_cuda_info().devices[ctx.device].cc)) {
+        const ggml_cuda_gdn_mma_args args = {
+            q_d, k_d, v_d, g_d, b_d, s_d,
+            dst_d, state_d,
+            H, neqk1, n_tokens, n_seqs, rq3,
+            sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3,
+            scale,
+            src_g->ne[0] == 1 && neq0 == 128 && nev0 == 128,
+        };
+        if (ggml_cuda_gdn_mma_launch(ctx.device, args, stream)) {
+            return;
+        }
+    }
+
     // recurrent kernel over [t_begin, t_begin + n) starting from state_in, attention rows written at token t_begin
     auto launch_recurrent = [&](int64_t t_begin, int64_t n, const float * state_in) {
         const float * q_t = q_d + t_begin*sq2;
@@ -1067,7 +1096,7 @@ static void ggml_cuda_op_gated_delta_net_impl(
     // state gather supplies state_rows
     // In snapshot mode the chunked kernel covers the head of the batch and the recurrent tail replays at least the
     // last K tokens, so every rollback slot is written by the same kernel as plain decode would write it.
-    if (gather == nullptr && cc == GGML_CUDA_CC_BLACKWELL && !kda && S_v == 128 && n_tokens >= GGML_CUDA_GDN_CHUNKED_MIN_TOKENS && cp_async_available(cc) && aligned) {
+    if (gather == nullptr && (cc == GGML_CUDA_CC_BLACKWELL || cc == GGML_CUDA_CC_DGX_SPARK) && !kda && S_v == 128 && n_tokens >= GGML_CUDA_GDN_CHUNKED_MIN_TOKENS && cp_async_available(cc) && aligned) {
         const int64_t n_head = keep_rs ? n_tokens - K : n_tokens;
         n_full = n_head > 0 ? (n_head / GDN_CHUNK) * GDN_CHUNK : 0;
     }
