@@ -1126,7 +1126,7 @@ static void print_test_result_locked(printer * output_printer, const test_result
 }
 
 // Count of runs of the CUDA Q8_0 SoA path `name` on backend, or -1 when the backend has
-// no enabled SoA path (not CUDA, not sm_120, GGML_CUDA_Q8_0_SOA unset).
+// no enabled SoA path (not CUDA, not sm_120 or GB10, GGML_CUDA_Q8_0_SOA unset).
 static int64_t soa_path_counter(ggml_backend_t backend, const char * name) {
     ggml_backend_dev_t dev = ggml_backend_get_device(backend);
     ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
@@ -1135,6 +1135,19 @@ static int64_t soa_path_counter(ggml_backend_t backend, const char * name) {
     }
     using soa_counter_t = int64_t (*)(ggml_backend_t, const char *);
     auto fn = (soa_counter_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_soa_counter");
+    return fn ? fn(backend, name) : -1;
+}
+
+// CUDA K-quant MUL_MAT route counter `name` on backend (ggml_backend_cuda_kq_route_counter: "mmq", "kqf16", "dequant",
+// "gb10", "kqf16_on"), or -1 when the backend is not CUDA.
+static int64_t cuda_kq_route_counter(ggml_backend_t backend, const char * name) {
+    ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    if (reg == nullptr) {
+        return -1;
+    }
+    using kq_route_counter_t = int64_t (*)(ggml_backend_t, const char *);
+    auto fn = (kq_route_counter_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_kq_route_counter");
     return fn ? fn(backend, name) : -1;
 }
 
@@ -1264,6 +1277,10 @@ struct test_case {
     // CUDA Q8_0 SoA paths (counter names of ggml_backend_cuda_soa_counter) that must run on
     // backend1 during this case. Without an enabled SoA path the case is not supported.
     virtual std::vector<std::string> soa_paths() { return {}; }
+    // GB10 K-quant MUL_MAT route (cuda_kq_route_counter) every MUL_MAT of this case must take on backend1 while the
+    // fused GEMM is enabled: "kqf16" or "mmq"; with it disabled the route must be "mmq". No route ever dequantizes the
+    // weight for cuBLAS. nullptr for none; the case is not supported on other devices.
+    virtual const char * cuda_kq_route() { return nullptr; }
     // Metal int8 Q8_0 paths (metal_q8i_counter) that must run on backend1 during this case; not supported
     // when one of them is disabled.
     virtual std::vector<std::string> metal_q8i_paths() { return {}; }
@@ -1439,11 +1456,28 @@ struct test_case {
             const int64_t count = soa_path_counter(backend1, path.c_str());
             if (count < 0) {
                 test_result result(ggml_backend_name(backend1), current_op_name, vars(), "test", false, false,
-                                   "Q8_0 SoA path disabled: needs CUDA sm_120 and GGML_CUDA_Q8_0_SOA=1");
+                                   "Q8_0 SoA path disabled: needs CUDA sm_120 or GB10 and GGML_CUDA_Q8_0_SOA=1");
                 print_test_result_locked(output_printer, result);
                 return test_status_t::NOT_SUPPORTED;
             }
             soa_before.push_back(count);
+        }
+        const char * kq_route = cuda_kq_route();
+        static const char * const kq_route_names[] = { "mmq", "kqf16", "dequant" };
+        int64_t kq_route_before[3] = {};
+        if (kq_route != nullptr) {
+            if (cuda_kq_route_counter(backend1, "gb10") != 1) {
+                test_result result(ggml_backend_name(backend1), current_op_name, vars(), "test", false, false,
+                                   "GB10 K-quant route check: needs CUDA on GB10");
+                print_test_result_locked(output_printer, result);
+                return test_status_t::NOT_SUPPORTED;
+            }
+            if (cuda_kq_route_counter(backend1, "kqf16_on") != 1) {
+                kq_route = "mmq";
+            }
+            for (int r = 0; r < 3; ++r) {
+                kq_route_before[r] = cuda_kq_route_counter(backend1, kq_route_names[r]);
+            }
         }
         const std::vector<std::string> required_q8i_paths = metal_q8i_paths();
         std::vector<int64_t> q8i_before;
@@ -1611,6 +1645,15 @@ struct test_case {
             if (metal_q8i_counter(backend1, required_q8i_paths[i].c_str()) <= q8i_before[i]) {
                 printf("[Metal int8 path '%s' did not run] ", required_q8i_paths[i].c_str());
                 soa_ok = false;
+            }
+        }
+        if (kq_route != nullptr) {
+            for (int r = 0; r < 3; ++r) {
+                const bool ran = cuda_kq_route_counter(backend1, kq_route_names[r]) > kq_route_before[r];
+                if (ran != (strcmp(kq_route, kq_route_names[r]) == 0)) {
+                    printf("[GB10 K-quant route '%s' %s] ", kq_route_names[r], ran ? "ran" : "did not run");
+                    soa_ok = false;
+                }
             }
         }
         if (tensor_gemm_before >= 0 &&
@@ -5033,9 +5076,12 @@ struct test_rwkv_wkv7 : public test_case {
 // GGML_OP_MUL_MAT
 // MUL_MAT(a, b) - MUL_MAT(view(a), b) for a K-quant weight a and one-hot activations b (token t selects column
 // t % k, n >= k), so every output of either product is one dequantized weight value, exact in any accumulation order.
-// On CUDA a view of the weight never takes the fused GGML_CUDA_Q4K_F16_FUSED kernel, so with the flag set this
-// compares every value the fused kernel decodes with the dequant kernel (ggml_get_to_fp16_cuda) + cuBLAS route.
-// Each product must give the same bits on any backend, so the result must be exactly zero.
+// On CUDA a view of the weight never takes the fused Q4_K/Q6_K kernel. With GGML_CUDA_Q4K_F16_FUSED=1 on sm_120 the
+// view takes the dequant kernel (ggml_get_to_fp16_cuda) + cuBLAS route, so this compares every value the fused kernel
+// decodes with it. Each product must give the same bits on any backend, so the result must be exactly zero.
+// On GB10 with the fused kernel on (n >= 2048), the view stays on MMQ (q8_1 activations, not exact): the difference
+// is only bounded there, and post_compute_check compares every fused output bit for bit with GET_ROWS of the weight
+// on the same backend rounded to half (the dequantize_q4_K/q6_K device functions of ggml_get_to_fp16_cuda).
 struct test_mul_mat_kq_exact : public test_case {
     const ggml_type type_a;
     const int64_t m;
@@ -5055,6 +5101,14 @@ struct test_mul_mat_kq_exact : public test_case {
 
     double max_nmse_err() override { return 0.0; }
 
+    bool gb10_fused(ggml_backend_t backend) const {
+        return (type_a == GGML_TYPE_Q4_K || type_a == GGML_TYPE_Q6_K) && n >= 2048 &&
+            cuda_kq_route_counter(backend, "gb10") == 1 && cuda_kq_route_counter(backend, "kqf16_on") == 1;
+    }
+
+    // fused - MMQ on GB10: |diff| of one-hot products stays well under 1e-2 (q8_1 rounding of 1.0)
+    double max_nmse_err(ggml_backend_t backend) override { return gb10_fused(backend) ? 1e-2 : 0.0; }
+
     // max |a - b|: any nonzero output fails
     double err(const float * a, const float * b, size_t n) override {
         double e = 0.0;
@@ -5062,6 +5116,54 @@ struct test_mul_mat_kq_exact : public test_case {
             e = std::max(e, (double) std::fabs(a[i] - b[i]));
         }
         return e;
+    }
+
+    bool post_compute_check(ggml_backend_t backend, ggml_context * ctx, ggml_context * ctx_weights) override {
+        GGML_UNUSED(ctx_weights);
+        if (!gb10_fused(backend)) {
+            return true;
+        }
+        ggml_tensor * a  = ggml_get_tensor(ctx, "a");
+        ggml_tensor * ab = ggml_get_tensor(ctx, "ab");
+        std::vector<uint8_t> qa(ggml_nbytes(a));
+        ggml_backend_tensor_get(a, qa.data(), 0, qa.size());
+        std::vector<float> w(m * k);
+        {
+            ggml_init_params params = { 16 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+            ggml_context_ptr rctx(ggml_init(params));
+            ggml_tensor * wq   = ggml_new_tensor_2d(rctx.get(), type_a, k, m);
+            ggml_tensor * ids  = ggml_new_tensor_1d(rctx.get(), GGML_TYPE_I32, m);
+            ggml_tensor * rows = ggml_get_rows(rctx.get(), wq, ids);
+            ggml_cgraph * gr = ggml_new_graph(rctx.get());
+            ggml_build_forward_expand(gr, rows);
+            ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(rctx.get(), backend));
+            std::vector<int32_t> idv(m);
+            for (int64_t r = 0; r < m; r++) {
+                idv[r] = (int32_t) r;
+            }
+            ggml_backend_tensor_set(wq, qa.data(), 0, qa.size());
+            ggml_backend_tensor_set(ids, idv.data(), 0, idv.size() * sizeof(int32_t));
+            if (ggml_backend_graph_compute(backend, gr) != GGML_STATUS_SUCCESS) {
+                printf("[GET_ROWS reference failed] ");
+                return false;
+            }
+            ggml_backend_tensor_get(rows, w.data(), 0, w.size() * sizeof(float));
+        }
+        std::vector<float> got(m * n);
+        ggml_backend_tensor_get(ab, got.data(), 0, got.size() * sizeof(float));
+        int64_t bad = 0;
+        for (int64_t t = 0; t < n; t++) {
+            for (int64_t r = 0; r < m; r++) {
+                const float want = ggml_fp16_to_fp32(ggml_fp32_to_fp16(w[r * k + t % k]));
+                // value compare: a -0.0 weight accumulates to +0.0 in any GEMM
+                bad += !(got[t * m + r] == want);
+            }
+        }
+        if (bad != 0) {
+            printf("[fused decode: %lld of %lld outputs differ from GET_ROWS] ", (long long) bad,
+                   (long long) (m * n));
+        }
+        return bad == 0;
     }
 
     // the Metal tensor GEMM must take a and leave a_view; K < 64 stays on master's (non-kernel_mul_mm) route
@@ -5078,7 +5180,9 @@ struct test_mul_mat_kq_exact : public test_case {
         ggml_set_name(a_view, "a_view");
         ggml_tensor * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
         ggml_set_name(b, "b");
-        ggml_tensor * out = ggml_sub(ctx, ggml_mul_mat(ctx, a, b), ggml_mul_mat(ctx, a_view, b));
+        ggml_tensor * ab = ggml_mul_mat(ctx, a, b);
+        ggml_set_name(ab, "ab");
+        ggml_tensor * out = ggml_sub(ctx, ab, ggml_mul_mat(ctx, a_view, b));
         ggml_set_name(out, "out");
         return out;
     }
@@ -5095,6 +5199,55 @@ struct test_mul_mat_kq_exact : public test_case {
                 init_tensor_uniform(t);
             }
         }
+    }
+};
+
+// GB10 K-quant prefill routing: a Q4_K/Q6_K MUL_MAT at >= 2048 tokens leaves MMQ only for the fused f16 GEMM, and
+// only when that kernel takes the op. Every op it declines (Q6_K K % 1024 != 0, N % 128 != 0, GGML_PREC_F32,
+// batched or non-contiguous activations) must stay on MMQ, never dequantize + cuBLAS. Checked with the route
+// counters on GB10 (cuda_kq_route), compared with the CPU like any MUL_MAT.
+struct test_mul_mat_kq_route : public test_case {
+    const ggml_type type_a;
+    const int64_t m;
+    const int64_t n;
+    const int64_t k;
+    const int64_t nb;      // activation batches (src1 ne[2]), a broadcast over them
+    const bool prec_f32;   // ggml_mul_mat_set_prec(GGML_PREC_F32)
+    const bool b_view;     // activations as a row-strided (non-contiguous) view
+    const bool fused;      // the fused kernel takes the op
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR7(type_a, m, n, k, nb, prec_f32, b_view) + std::string(",route=") + (fused ? "kqf16" : "mmq");
+    }
+
+    double max_nmse_err() override { return 5e-4; }
+
+    const char * cuda_kq_route() override { return fused ? "kqf16" : "mmq"; }
+
+    test_mul_mat_kq_route(ggml_type type_a, int64_t m, int64_t n, int64_t k, int64_t nb, bool prec_f32, bool b_view,
+                          bool fused)
+        : type_a(type_a), m(m), n(n), k(k), nb(nb), prec_f32(prec_f32), b_view(b_view), fused(fused) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor_2d(ctx, type_a, k, m);
+        ggml_set_name(a, "a");
+        ggml_tensor * b = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, b_view ? k + 64 : k, n, nb);
+        ggml_set_name(b, "b");
+        if (b_view) {
+            b = ggml_view_3d(ctx, b, k, n, nb, b->nb[1], b->nb[2], 0);
+            ggml_set_name(b, "b_view");
+        }
+        ggml_tensor * out = ggml_mul_mat(ctx, a, b);
+        if (prec_f32) {
+            ggml_mul_mat_set_prec(out, GGML_PREC_F32);
+        }
+        ggml_set_name(out, "out");
+        return out;
     }
 };
 
@@ -11882,7 +12035,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_mmvq_shared_replay(GGML_TYPE_Q4_K, 1024, 5120));
     test_cases.emplace_back(new test_mul_mat_mmvq_shared_replay(GGML_TYPE_Q8_0, 1024, 5120));
 
-    // Q8_0 SoA layout (CUDA sm_120 + GGML_CUDA_Q8_0_SOA=1; not supported elsewhere): bitwise
+    // Q8_0 SoA layout (CUDA sm_120 or GB10 + GGML_CUDA_Q8_0_SOA=1; not supported elsewhere): bitwise
     // A/B of the SoA readers against the GGUF readers (t 1..8 MMVQ, 9/512 MMQ; K 256 is the
     // smallest eligible K, 5120 a production shape).
     for (int64_t t : {1, 2, 3, 4, 5, 6, 7, 8, 9, 512}) {
@@ -12107,15 +12260,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
 
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 6, 4096, 5120, {1, 1}, {1, 1}));
-    // sm_120 ne11 >= 2048 K-quant route (dequant + f16 cuBLAS, or the fused kernel with GGML_CUDA_Q4K_F16_FUSED=1).
+    // sm_120 ne11 >= 2048 K-quant route (dequant + f16 cuBLAS, or the fused kernel with GGML_CUDA_Q4K_F16_FUSED=1)
+    // and the GB10 one (the fused kernel by default, MMQ with GGML_CUDA_Q4K_F16_FUSED=0).
     // The fused kernel tiles 256 tokens x 128 weight rows and uses stream-K when the T tiles leave a last wave under
     // half full: T > n_sm and 0 < T % n_sm < n_sm / 2. Comments give the mode on 188 SMs (RTX PRO 6000) and on 70.
     for (ggml_type type_a : {GGML_TYPE_Q4_K, GGML_TYPE_Q6_K}) {
         // T = 32: plain
         test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 512, 2048, 1024, {1, 1}, {1, 1}));
-        // ragged token count, T = 54: plain for Q4_K; Q6_K falls back to dequant + cuBLAS (k / 256 % 4 != 0)
+        // ragged token count, T = 54: plain for Q4_K; Q6_K is declined (k / 256 % 4 != 0): dequant + cuBLAS on
+        // sm_120, MMQ on GB10
         test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 768, 2085, 512, {1, 1}, {1, 1}));
-        // m % 128 != 0: falls back to dequant + cuBLAS
+        // m % 128 != 0: declined (dequant + cuBLAS on sm_120, MMQ on GB10)
         test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 320, 2048, 512, {1, 1}, {1, 1}));
         // ragged token count, T = 288: plain on 188 SMs (288 % 188 = 100), stream-K on 70
         test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 4096, 2085, 1024, {1, 1}, {1, 1}));
@@ -12125,7 +12280,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         // exact decode check (test_mul_mat_kq_exact): plain (T = 36), and stream-K on 188 and 70 SMs (T = 224)
         test_cases.emplace_back(new test_mul_mat_kq_exact(type_a, 512, 2085, 1024));
         test_cases.emplace_back(new test_mul_mat_kq_exact(type_a, 3584, 2048, 1024));
+        // GB10 route (test_mul_mat_kq_route): taken by the fused kernel, then declined by precision, weight rows,
+        // activation batches and activation layout
+        test_cases.emplace_back(new test_mul_mat_kq_route(type_a, 512, 2048, 1024, 1, false, false, true));
+        test_cases.emplace_back(new test_mul_mat_kq_route(type_a, 512, 2048, 1024, 1, true,  false, false));
+        test_cases.emplace_back(new test_mul_mat_kq_route(type_a, 320, 2048, 1024, 1, false, false, false));
+        test_cases.emplace_back(new test_mul_mat_kq_route(type_a, 256, 2048, 1024, 2, false, false, false));
+        test_cases.emplace_back(new test_mul_mat_kq_route(type_a, 512, 2048, 1024, 1, false, true,  false));
     }
+    // Q6_K with K % 1024 != 0 (Qwen2.5-7B attn_v, K = 3584): declined; Q4_K takes the same shape
+    test_cases.emplace_back(new test_mul_mat_kq_route(GGML_TYPE_Q6_K, 512, 2048, 3584, 1, false, false, false));
+    test_cases.emplace_back(new test_mul_mat_kq_route(GGML_TYPE_Q4_K, 512, 2048, 3584, 1, false, false, true));
     for (int m : {16, 32, 48, 64, 65}) {
         for (int n : {127, 128, 129, 512}) {
             test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, m, n, 256, {1, 1}, {1, 1}));

@@ -514,7 +514,7 @@ void ggml_cuda_mul_mat_q_pair(ggml_backend_cuda_context & ctx, ggml_tensor * fir
     ggml_cuda_mul_mat_q_impl(ctx, second->src[0], input, nullptr, second, nullptr, nullptr, quant.ptr);
 }
 
-bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t n_experts) {
+bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t n_experts, bool kqf16_takes) {
 #ifdef GGML_CUDA_FORCE_CUBLAS
     return false;
 #endif // GGML_CUDA_FORCE_CUBLAS
@@ -561,6 +561,12 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
     if (mmq_supported && GGML_CUDA_CC_IS_NVIDIA(cc) && cc == GGML_CUDA_CC_BLACKWELL &&
         n_experts == 0 && ne11 >= 2048 &&
         (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K)) {
+        return false;
+    }
+    // GB10: leave MMQ only for an op the fused Q4_K/Q6_K GEMM takes (kqf16_takes, which implies it is enabled);
+    // every other op keeps MMQ rather than the dequantize + cuBLAS route and its weight-sized scratch.
+    if (mmq_supported && GGML_CUDA_CC_IS_NVIDIA(cc) && cc == GGML_CUDA_CC_DGX_SPARK && kqf16_takes &&
+        n_experts == 0 && ne11 >= 2048 && (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q6_K)) {
         return false;
     }
 #endif // GGML_CUDA_FORCE_MMQ

@@ -29,7 +29,7 @@
 #endif
 
 // cp.async, ldmatrix and int8 mma.m16n8k32 need sm_80; the host side compiles everywhere and
-// ggml_cuda_soa_gemm_shape_ok keeps the path off unless the device is sm_120.
+// ggml_cuda_soa_gemm_shape_ok keeps the path off unless the device is sm_120 or GB10 (sm_121).
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
 #define SOA_GEMM_DEVICE_CODE
 #endif
@@ -177,7 +177,7 @@ template <int PLANT, bool DUAL = false>
 static __global__ void __launch_bounds__(SOA_GEMM_NTHREADS, 1)
 mmq_soa_gemm_kernel(const char * __restrict__ W, const int8_t * __restrict__ Xq,
                     const float * __restrict__ Xd, float * __restrict__ Y, int M, int N, int K, int S,
-                    size_t row_bytes,
+                    size_t row_bytes, int wfast_max_k,
                     const char * __restrict__ W2 = nullptr, int8_t * __restrict__ emit_xq = nullptr,
                     float * __restrict__ emit_xd = nullptr) {
 #ifdef SOA_GEMM_DEVICE_CODE
@@ -190,10 +190,12 @@ mmq_soa_gemm_kernel(const char * __restrict__ W, const int8_t * __restrict__ Xq,
     // Tile order only (each output's K chain is unchanged): weight tile fastest when K is short, token tile
     // fastest otherwise. Measured at the 600 W cap on sm_120: weight-fastest is 1.5-3% faster for K = 5120
     // and ~1% slower for K = 17408 (ffn_down).
-    const bool wfast = K <= SOA_GEMM_WFAST_MAX_K;
+    // wfast_max_k is 0 where L2 cannot hold the weight bytes one token tile sweeps (see soa_gemm_wfast_max_k).
+    const bool wfast = K <= wfast_max_k;
     int tm = wfast ? blockIdx.x / tiles_n : blockIdx.x % tiles_m;
     int tn = wfast ? blockIdx.x % tiles_n : blockIdx.x / tiles_m;
-    if constexpr (DUAL) {
+    // DUAL: the grouped raster for every K on sm_120; GB10 (wfast_max_k == 0) runs it token-tile fastest too.
+    if (DUAL && wfast_max_k != 0) {
         // Weight tile fastest inside two column halves, each spanning the weight bytes of one
         // plain gate GEMM: across the full dual width a wave would stream twice the weight bytes
         // per token tile and miss L2 (measured 1.41x slower than the two GEMMs at F = 17408).
@@ -441,7 +443,7 @@ mmq_soa_gemm_kernel(const char * __restrict__ W, const int8_t * __restrict__ Xq,
                 }
     }
 #else
-    GGML_UNUSED_VARS(W, Xq, Xd, Y, M, N, K, S, row_bytes, W2, emit_xq, emit_xd);
+    GGML_UNUSED_VARS(W, Xq, Xd, Y, M, N, K, S, row_bytes, wfast_max_k, W2, emit_xq, emit_xd);
     NO_DEVICE_CODE;
 #endif // SOA_GEMM_DEVICE_CODE
 }
@@ -527,6 +529,13 @@ static __global__ void quantize_row_q8_x_fxb(const float * __restrict__ x, int8_
 
 // ---------------------------------------------------------------- host launcher
 
+// Weight-tile-fastest raster bound. GB10 (24 MB L2, ~240 GB/s DRAM shared with the CPU): a token tile's sweep
+// over the weight tiles misses L2 for every production shape, so each of the M/128 token tiles would re-read
+// the whole weight from DRAM; token-tile-fastest keeps the X image in L2 and reads each weight tile once.
+static int soa_gemm_wfast_max_k(int device) {
+    return ggml_cuda_info().devices[device].cc == GGML_CUDA_CC_DGX_SPARK ? 0 : SOA_GEMM_WFAST_MAX_K;
+}
+
 // split choice: minimise waves * K-per-split + fold traffic (fixture's wave model)
 static int mmq_soa_gemm_choose_split(int M, int N, int K, int nsm) {
     const int tiles = (M / SOA_GEMM_BM) * (N / SOA_GEMM_BN), G = K / SOA_GEMM_DG_K;
@@ -565,7 +574,7 @@ bool ggml_cuda_soa_gemm_shape_ok(const ggml_tensor * src0, int64_t ne11) {
         return false;
     }
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
-    if (cc != GGML_CUDA_CC_BLACKWELL) {
+    if (cc != GGML_CUDA_CC_BLACKWELL && cc != GGML_CUDA_CC_DGX_SPARK) {
         return false;
     }
     if (src0->ne[2] != 1 || src0->ne[3] != 1) {
@@ -635,7 +644,7 @@ static void ggml_cuda_mul_mat_soa_gemm_run(ggml_backend_cuda_context & ctx, cons
 
     dim3 grid((M / SOA_GEMM_BM) * (N / SOA_GEMM_BN), S);
     mmq_soa_gemm_kernel<GGML_CUDA_SOA_GEMM_PLANT><<<grid, SOA_GEMM_NTHREADS, SOA_GEMM_SMEM_BYTES, stream>>>(
-        (const char *) src0->data, xq, xd, S == 1 ? y : ws, M, N, K, S, row_bytes);
+        (const char *) src0->data, xq, xd, S == 1 ? y : ws, M, N, K, S, row_bytes, soa_gemm_wfast_max_k(ctx.device));
     CUDA_CHECK(cudaGetLastError());
 
     if (S > 1) {
@@ -837,7 +846,7 @@ void ggml_cuda_mul_mat_soa_gemm_ffn(ggml_backend_cuda_context & ctx, const ggml_
         dim3 grid((unsigned) ((Ms / SOA_GEMM_BM) * (F / SOA_DUAL_BN)), 1);
         mmq_soa_gemm_kernel<GGML_CUDA_SOA_GEMM_PLANT, true><<<grid, SOA_GEMM_NTHREADS, SOA_GEMM_SMEM_BYTES, stream>>>(
             (const char *) w_gate->data, xq, xd, nullptr, (int) Ms, (int) F, (int) K, 1, row_bytes,
-            (const char *) w_up->data, hq, hd);
+            soa_gemm_wfast_max_k(ctx.device), (const char *) w_up->data, hq, hd);
         CUDA_CHECK(cudaGetLastError());
 
         ggml_cuda_mul_mat_soa_gemm_run(ctx, w_down, (float *) dst->data + (size_t) m0 * N, hq, hd, (int) Ms,

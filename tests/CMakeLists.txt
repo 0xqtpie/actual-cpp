@@ -489,12 +489,16 @@ if (NOT LLAMA_SANITIZE_ADDRESS AND NOT GGML_SCHED_NO_REALLOC)
   llama_build_and_test(test-opt.cpp)
 endif()
 llama_build_and_test(test-backend-ops.cpp)
-# the K-quant MUL_MAT cases again with the opt-in fused Q4_K/Q6_K -> f16 GEMM enabled; the env is read once per
-# process, hence a separate test. The kernel only runs on sm_120; elsewhere this repeats the default route.
+# the K-quant MUL_MAT cases again with the fused Q4_K/Q6_K -> f16 GEMM forced on (opt-in on sm_120, the default on
+# GB10) and forced off (GB10's MMQ route); the env is read once per process, hence separate tests. The kernel only
+# runs on sm_120 and GB10; elsewhere both repeat the default route.
 if (GGML_CUDA)
     llama_test(test-backend-ops NAME test-backend-ops-cuda-kqf16
                ARGS test -b CUDA0 -o MUL_MAT -p "type_a=q[46]_K")
     set_tests_properties(test-backend-ops-cuda-kqf16 PROPERTIES ENVIRONMENT GGML_CUDA_Q4K_F16_FUSED=1)
+    llama_test(test-backend-ops NAME test-backend-ops-cuda-kqf16-off
+               ARGS test -b CUDA0 -o MUL_MAT -p "type_a=q[46]_K")
+    set_tests_properties(test-backend-ops-cuda-kqf16-off PROPERTIES ENVIRONMENT GGML_CUDA_Q4K_F16_FUSED=0)
 endif()
 
 if (GGML_RPC)

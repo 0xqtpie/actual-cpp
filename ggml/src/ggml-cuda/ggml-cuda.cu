@@ -837,7 +837,7 @@ bool ggml_cuda_q8_0_soa_enabled() {
             return false;
         }
         const int cc = ggml_cuda_info().devices[0].cc;
-        return GGML_CUDA_CC_IS_NVIDIA(cc) && cc == GGML_CUDA_CC_BLACKWELL;
+        return GGML_CUDA_CC_IS_NVIDIA(cc) && (cc == GGML_CUDA_CC_BLACKWELL || cc == GGML_CUDA_CC_DGX_SPARK);
     }();
     return cached;
 #endif
@@ -1754,6 +1754,16 @@ struct batched_mul_mat_traits<GGML_TYPE_F16> {
     static inline auto convert_nc(ggml_type src_type) { return ggml_get_to_fp16_nc_cuda(src_type); }
 };
 
+// The fused Q4_K/Q6_K GEMM takes this MUL_MAT inside ggml_cuda_mul_mat_cublas_impl<GGML_TYPE_F16>: weight and shape
+// (ggml_cuda_kqf16_supported), f32 dst aligned for the paired stores, unbatched, and either the f16 activations of
+// the swiglu fusion or a contiguous f32 src1 (supports_op rejects f16 src1 for a quantized src0).
+static bool ggml_cuda_kqf16_layout_ok(const ggml_tensor * src0, const ggml_tensor * src1, const half * src1_f16,
+        const ggml_tensor * dst, int cc) {
+    return ggml_cuda_kqf16_enabled(cc) && dst->type == GGML_TYPE_F32 && (uintptr_t) dst->data % 8 == 0 &&
+        src1->ne[2] == 1 && src1->ne[3] == 1 && ggml_cuda_kqf16_supported(src0, src1->ne[1], cc) &&
+        (src1_f16 != nullptr || (ggml_is_contiguous(src1) && src1->type == GGML_TYPE_F32));
+}
+
 template<ggml_type compute_type>
 static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
         const half * src1_f16 = nullptr) {
@@ -1794,19 +1804,20 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
     bool is_src0_cont_2 = ggml_is_contiguous_2(src0);
     bool is_src1_cont_2 = ggml_is_contiguous_2(src1);
 
-    // GGML_CUDA_Q4K_F16_FUSED: Q4_K/Q6_K weights are decoded inside the GEMM (kqf16.cuh) instead of being
-    // dequantized into an f16 scratch for cuBLAS; same f16 B values, f32 accumulation and f32 output.
+    // Fused Q4_K/Q6_K GEMM (kqf16-mm.cuh: default on GB10, GGML_CUDA_Q4K_F16_FUSED=1 on sm_120): the weights are
+    // decoded inside the GEMM (kqf16.cuh) instead of being dequantized into an f16 scratch for cuBLAS; same f16 B
+    // values, f32 accumulation and f32 output.
     bool kqf16_fused = false;
     if constexpr (compute_type == GGML_TYPE_F16) {
-        // src1 is f32 here unless src1_f16 is given: supports_op rejects f16 src1 for a quantized src0
-        kqf16_fused = ggml_cuda_kqf16_enabled() && dst->type == GGML_TYPE_F32 && (uintptr_t) dst->data % 8 == 0 &&
-            ne12 == 1 && ne13 == 1 && ggml_cuda_kqf16_supported(src0, ne11, ggml_cuda_info().devices[ctx.device].cc) &&
-            (src1_f16 != nullptr || (ggml_is_contiguous(src1) && src1->type == GGML_TYPE_F32));
+        kqf16_fused = ggml_cuda_kqf16_layout_ok(src0, src1, src1_f16, dst, ggml_cuda_info().devices[ctx.device].cc);
     }
 
     if (src0->type == compute_type || kqf16_fused) {
         src0_ptr = (const cuda_t *) src0->data;
     } else {
+        if (ggml_is_quantized(src0->type)) {
+            ctx.kq_route_counters[GGML_CUDA_KQ_ROUTE_DEQUANT]++;
+        }
         src0_alloc.alloc(ggml_nelements(src0));
 
         if (ggml_is_contiguously_allocated(src0)) {
@@ -1940,6 +1951,7 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
 
     if constexpr (compute_type == GGML_TYPE_F16) {
         if (kqf16_fused) {
+            ctx.kq_route_counters[GGML_CUDA_KQ_ROUTE_KQF16]++;
             ggml_cuda_kqf16_mul_mat(ctx, src0, (const half *) src1_ptr, s11, dst_ddf, ne0, ne11);
             return;
         }
@@ -1967,7 +1979,8 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
         // and the output to f16; f32 compute and output remove both roundings and the f16->f32
         // conversion kernel (Qwen3.8-27B Q4_K_M, 2048-token chunks: mean KL vs fp32 0.000289 -> 0.000003)
         // and measure 3-4% faster on the RTX PRO 6000.
-        if (ggml_is_quantized(src0->type) && cc == GGML_CUDA_CC_BLACKWELL && ne11 >= 2048) {
+        if (ggml_is_quantized(src0->type) && ne11 >= 2048 &&
+                (cc == GGML_CUDA_CC_BLACKWELL || (cc == GGML_CUDA_CC_DGX_SPARK && ggml_cuda_kqf16_enabled(cc)))) {
             prefer_f32_output = true;
         }
     } else if (compute_type == GGML_TYPE_BF16) {
@@ -2079,11 +2092,11 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
     }
 }
 
-static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+static ggml_type ggml_cuda_mul_mat_cublas_compute_type(const ggml_tensor * src0, const ggml_tensor * dst, int cc) {
     ggml_type compute_type = src0->type;
     if (ggml_is_quantized(compute_type)) {
-        compute_type = fast_fp16_hardware_available(ggml_cuda_info().devices[ctx.device].cc) ? GGML_TYPE_F16 : GGML_TYPE_F32;
-    } else if (compute_type == GGML_TYPE_F16 && !fast_fp16_hardware_available(ggml_cuda_info().devices[ctx.device].cc)) {
+        compute_type = fast_fp16_hardware_available(cc) ? GGML_TYPE_F16 : GGML_TYPE_F32;
+    } else if (compute_type == GGML_TYPE_F16 && !fast_fp16_hardware_available(cc)) {
         compute_type = GGML_TYPE_F32;
     }
     if (dst->op_params[0] == GGML_PREC_F32) {
@@ -2106,6 +2119,17 @@ static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
             GGML_LOG_WARN("%s: unknown value for GGML_CUDA_CUBLAS_COMPUTE_TYPE: %s", __func__, env_cpp.c_str());
         }
     }
+    return compute_type;
+}
+
+// True when ggml_cuda_mul_mat_cublas(src0, src1, dst) would run the fused Q4_K/Q6_K GEMM.
+static bool ggml_cuda_kqf16_takes(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, int cc) {
+    return ggml_cuda_kqf16_layout_ok(src0, src1, nullptr, dst, cc) &&
+        ggml_cuda_mul_mat_cublas_compute_type(src0, dst, cc) == GGML_TYPE_F16;
+}
+
+static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    const ggml_type compute_type = ggml_cuda_mul_mat_cublas_compute_type(src0, dst, ggml_cuda_info().devices[ctx.device].cc);
 
     switch (compute_type) {
         case GGML_TYPE_F32:
@@ -2371,7 +2395,9 @@ static bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_t
     const ggml_tensor * x_up = up->src[0];
     const ggml_tensor * y    = up->src[1];
     const int           cc   = ggml_cuda_info().devices[device].cc;
-    if (ggml_cuda_should_use_mmvq(x_up->type, cc, y->ne[1]) || !ggml_cuda_should_use_mmq(x_up->type, cc, y->ne[1], 0)) {
+    const bool kqf16_takes = cc == GGML_CUDA_CC_DGX_SPARK && ggml_cuda_kqf16_takes(up->src[0], up->src[1], up, cc) &&
+        ggml_cuda_kqf16_takes(gate->src[0], gate->src[1], gate, cc);
+    if (ggml_cuda_should_use_mmvq(x_up->type, cc, y->ne[1]) || !ggml_cuda_should_use_mmq(x_up->type, cc, y->ne[1], 0, kqf16_takes)) {
         return false;
     }
 
@@ -2408,7 +2434,8 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     // (MMVQ, MMQ, the SoA GEMM). The repack refuses everything but single-GPU sm_120
     // contiguous 2-D Q8_0 weight tensors with K % 256 == 0.
     const bool use_mmvq = ggml_cuda_should_use_mmvq(src0->type, cc, ne11);
-    const bool use_mmq  = ggml_cuda_should_use_mmq(src0->type, cc, ne11, /*n_experts =*/ 0);
+    const bool use_mmq  = ggml_cuda_should_use_mmq(src0->type, cc, ne11, /*n_experts =*/ 0,
+        cc == GGML_CUDA_CC_DGX_SPARK && ggml_cuda_kqf16_takes(src0, src1, dst, cc));
     if (use_mmvq || use_mmq) {
         ggml_cuda_soa_ensure(ctx, src0);
     }
@@ -2452,6 +2479,7 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         return;
     }
     if (use_mmq) {
+        ctx.kq_route_counters[GGML_CUDA_KQ_ROUTE_MMQ]++;
         ggml_cuda_mul_mat_q(ctx, src0, src1, nullptr, dst);
         return;
     }
@@ -4331,6 +4359,12 @@ static bool ggml_cuda_soa_fusable(ggml_backend_cuda_context & ctx, const ggml_te
     return ggml_cuda_soa_ensure_same(ctx, src0, gate);
 }
 
+// Devices that take the MUL_MAT pair and swiglu -> ffn_down fusion arms. sm_120 takes them all; GB10 takes
+// only their Q8_0 SoA GEMM arms (the MMQ pair and MMQ swiglu fusions stay sm_120-only).
+static bool ggml_cuda_soa_fusion_cc(int cc) {
+    return cc == GGML_CUDA_CC_BLACKWELL || (cc == GGML_CUDA_CC_DGX_SPARK && ggml_cuda_q8_0_soa_enabled());
+}
+
 // GLU(swiglu) at node i followed by its ffn_down MUL_MAT at i + 1 that the swiglu arms of
 // ggml_cuda_try_fuse (SoA GEMM or MMQ swiglu fusion) can serve.
 static bool ggml_cuda_swiglu_down_fusable(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, int i) {
@@ -4338,7 +4372,7 @@ static bool ggml_cuda_swiglu_down_fusable(ggml_backend_cuda_context * cuda_ctx, 
     if (!(node->op == GGML_OP_GLU && ggml_get_glu_op(node) == GGML_GLU_OP_SWIGLU &&
             node->type == GGML_TYPE_F32 && node->src[1] && ggml_is_contiguous(node) &&
             node->ne[0] % 4 == 0 && node->ne[1] >= 128 && node->ne[2] == 1 && node->ne[3] == 1 &&
-            ggml_cuda_info().devices[cuda_ctx->device].cc == GGML_CUDA_CC_BLACKWELL &&
+            ggml_cuda_soa_fusion_cc(ggml_cuda_info().devices[cuda_ctx->device].cc) &&
             ggml_can_fuse_subgraph(cgraph, i, {GGML_OP_GLU, GGML_OP_MUL_MAT}, {i + 1}))) {
         return false;
     }
@@ -4551,7 +4585,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
 
     if (node->op == GGML_OP_MUL_MAT && i + 1 < cgraph->n_nodes &&
             cgraph->nodes[i + 1]->op == GGML_OP_MUL_MAT &&
-            ggml_cuda_info().devices[cuda_ctx->device].cc == GGML_CUDA_CC_BLACKWELL) {
+            ggml_cuda_soa_fusion_cc(ggml_cuda_info().devices[cuda_ctx->device].cc)) {
         ggml_tensor * second = cgraph->nodes[i + 1];
         const ggml_tensor * input = node->src[1];
         auto on_device = [&](const ggml_tensor * tensor) {
@@ -4594,8 +4628,10 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 ggml_cuda_mul_mat_soa_gemm_pair(*cuda_ctx, node->src[0], second->src[0], input, node, second);
                 return 1;
             }
-            ggml_cuda_mul_mat_q_pair(*cuda_ctx, node, second);
-            return 1;
+            if (ggml_cuda_info().devices[cuda_ctx->device].cc == GGML_CUDA_CC_BLACKWELL) {
+                ggml_cuda_mul_mat_q_pair(*cuda_ctx, node, second);
+                return 1;
+            }
         }
     }
 
@@ -4611,8 +4647,10 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             ggml_cuda_mul_mat_soa_gemm_swiglu(*cuda_ctx, weight, node, mm);
             return 1;
         }
-        ggml_cuda_mul_mat_q_swiglu(*cuda_ctx, weight, node, mm);
-        return 1;
+        if (ggml_cuda_info().devices[cuda_ctx->device].cc == GGML_CUDA_CC_BLACKWELL) {
+            ggml_cuda_mul_mat_q_swiglu(*cuda_ctx, weight, node, mm);
+            return 1;
+        }
     }
 
     // swiglu -> f16 cuBLAS ffn_down on sm_120: write the GLU output in f16 straight into the
@@ -7072,10 +7110,37 @@ static int64_t ggml_backend_cuda_soa_counter(ggml_backend_t backend, const char 
     return -1;
 }
 
+// Test hook (test-backend-ops): how often ggml_cuda_mul_mat took MMQ ("mmq"), the fused Q4_K/Q6_K GEMM ran
+// ("kqf16") and cuBLAS dequantized a quantized weight ("dequant") on this backend. "gb10" is 1 on GB10 and
+// "kqf16_on" is 1 when the fused GEMM is enabled for the device; -1 when the backend is not CUDA or the name is unknown.
+static int64_t ggml_backend_cuda_kq_route_counter(ggml_backend_t backend, const char * name) {
+    if (!ggml_backend_is_cuda(backend)) {
+        return -1;
+    }
+    const ggml_backend_cuda_context * ctx = (const ggml_backend_cuda_context *) backend->context;
+    const int cc = ggml_cuda_info().devices[ctx->device].cc;
+    if (strcmp(name, "gb10") == 0) {
+        return cc == GGML_CUDA_CC_DGX_SPARK;
+    }
+    if (strcmp(name, "kqf16_on") == 0) {
+        return ggml_cuda_kqf16_enabled(cc);
+    }
+    static const char * const names[GGML_CUDA_KQ_ROUTE_COUNT] = { "mmq", "kqf16", "dequant" };
+    for (int i = 0; i < GGML_CUDA_KQ_ROUTE_COUNT; ++i) {
+        if (strcmp(name, names[i]) == 0) {
+            return ctx->kq_route_counters[i];
+        }
+    }
+    return -1;
+}
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
     if (strcmp(name, "ggml_backend_cuda_soa_counter") == 0) {
         return (void *)ggml_backend_cuda_soa_counter;
+    }
+    if (strcmp(name, "ggml_backend_cuda_kq_route_counter") == 0) {
+        return (void *)ggml_backend_cuda_kq_route_counter;
     }
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
         return (void *)ggml_backend_cuda_comm_init;

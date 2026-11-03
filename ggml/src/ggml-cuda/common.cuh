@@ -1459,6 +1459,14 @@ enum ggml_cuda_soa_counter {
     GGML_CUDA_SOA_COUNTER_COUNT,
 };
 
+// K-quant MUL_MAT route counters, read by test-backend-ops through ggml_backend_cuda_kq_route_counter
+enum ggml_cuda_kq_route {
+    GGML_CUDA_KQ_ROUTE_MMQ,
+    GGML_CUDA_KQ_ROUTE_KQF16,
+    GGML_CUDA_KQ_ROUTE_DEQUANT,
+    GGML_CUDA_KQ_ROUTE_COUNT,
+};
+
 struct ggml_backend_cuda_context {
     int device;
     std::string name;
@@ -1751,6 +1759,7 @@ struct ggml_backend_cuda_context {
     // Q8_0 SoA path counters for this context (see soa.cuh), read by test-backend-ops
     // through ggml_backend_cuda_soa_counter
     int64_t soa_counters[GGML_CUDA_SOA_COUNTER_COUNT] = {};
+    int64_t kq_route_counters[GGML_CUDA_KQ_ROUTE_COUNT] = {};
     // true while ggml_cuda_mul_mat_id dispatches per-expert slices through
     // ggml_cuda_mul_mat: those src1 tensors are stack frames, not graph nodes,
     // so they must not publish (a later fallback's stack frame could land at

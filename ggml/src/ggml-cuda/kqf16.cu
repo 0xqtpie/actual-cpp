@@ -4,15 +4,30 @@
 #include "kqf16.cuh"
 #endif
 
+#include <cctype>
 #include <climits>
 #include <cstdlib>
+#include <string>
 
-bool ggml_cuda_kqf16_enabled() {
-    static const bool enabled = [] {
+bool ggml_cuda_kqf16_enabled(int cc) {
+#ifdef GGML_CUDA_FORCE_CUBLAS
+    GGML_UNUSED(cc);
+    return false;
+#else
+    // -1: unset or empty (device default), 0: "0", "off" or "false" (any case), 1: any other value
+    static const int forced = [] {
         const char * env = getenv("GGML_CUDA_Q4K_F16_FUSED");
-        return env != nullptr && atoi(env) != 0;
+        if (env == nullptr || env[0] == '\0') {
+            return -1;
+        }
+        std::string v = env;
+        for (char & c : v) {
+            c = (char) std::tolower((unsigned char) c);
+        }
+        return v == "0" || v == "off" || v == "false" ? 0 : 1;
     }();
-    return enabled;
+    return forced < 0 ? cc == GGML_CUDA_CC_DGX_SPARK : forced == 1;
+#endif // GGML_CUDA_FORCE_CUBLAS
 }
 
 bool ggml_cuda_kqf16_supported(const ggml_tensor * src0, int64_t ne11, int cc) {
@@ -21,7 +36,7 @@ bool ggml_cuda_kqf16_supported(const ggml_tensor * src0, int64_t ne11, int cc) {
     return false;
 #else
     // cp_async_available: the build has an image with the kernel body (sm_80+ SASS or PTX) for this device
-    if (cc != GGML_CUDA_CC_BLACKWELL || !cp_async_available(cc) || ne11 < 2048 || ne11 > INT_MAX) {
+    if ((cc != GGML_CUDA_CC_BLACKWELL && cc != GGML_CUDA_CC_DGX_SPARK) || !cp_async_available(cc) || ne11 < 2048 || ne11 > INT_MAX) {
         return false;
     }
     const bool q6 = src0->type == GGML_TYPE_Q6_K;
@@ -49,6 +64,7 @@ void ggml_cuda_kqf16_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor 
     cudaStream_t stream = ctx.stream();
     const int M = (int) ne11, N = (int) src0->ne[1], K = (int) src0->ne[0];
     kqf16::Split sp = kqf16::plan(M, N, ggml_cuda_info().devices[ctx.device].nsm);
+    sp.tfast = ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_DGX_SPARK;
     ggml_cuda_pool_alloc<float> ws(ctx.pool());
     ggml_cuda_pool_alloc<int>   flags(ctx.pool());
     if (sp.sk_ctas > 0) {

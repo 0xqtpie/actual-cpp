@@ -272,6 +272,14 @@ The environment variable [`CUDA_SCALE_LAUNCH_QUEUES`](https://docs.nvidia.com/cu
 
 Consider setting `CUDA_SCALE_LAUNCH_QUEUES=4x`, which increases the CUDA command buffer to 4 times its default size. This optimization is particularly beneficial for **Multi-GPU setups with pipeline parallelism**, where it significantly improves prompt processing throughput by allowing more operations to be enqueued across GPUs.
 
+#### GGML_CUDA_Q4K_F16_FUSED
+
+Fused Q4_K/Q6_K prefill GEMM with f16 activations for batches of 2048 tokens or more. It is on by default on GB10
+(DGX Spark), where it replaces MMQ's int8 q8_1 activations, and opt-in on sm_120 (`1`), where it replaces the
+dequantize-to-f16 + cuBLAS route. Unset or empty means the default; `0`, `off` or `false` disables it on every
+device and any other value enables it. On GB10 an op the kernel declines (for example Q6_K with K not a multiple of
+1024, N not a multiple of 128, or `GGML_PREC_F32`) stays on MMQ. `GGML_CUDA_FORCE_CUBLAS` builds never use it.
+
 #### GGML_CUDA_CUBLAS_COMPUTE_TYPE
 
 Override default, speed-optimized compute types for cuBLAS matrix multiplications.

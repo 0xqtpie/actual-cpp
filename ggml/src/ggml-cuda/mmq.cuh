@@ -1737,7 +1737,9 @@ void ggml_cuda_mul_mat_q(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
         const ggml_cuda_mm_fusion_args_host * fusion = nullptr);
 
-bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t n_experts);
+// kqf16_takes: the caller checked that the fused Q4_K/Q6_K GEMM takes the op(s) (ggml_cuda_kqf16_takes); only then
+// does GB10 route Q4_K/Q6_K prefill away from MMQ.
+bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t n_experts, bool kqf16_takes = false);
 
 void ggml_cuda_mul_mat_q_swiglu(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * glu, ggml_tensor * dst);

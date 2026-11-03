@@ -34,7 +34,7 @@
 #include "common.cuh"
 
 // True when GGML_CUDA_Q8_0_SOA is set, there is exactly one CUDA device, its cc is 1200
-// (sm_120) and the build is CUDA (not HIP/MUSA) without forced cuBLAS. Cached.
+// (sm_120) or 1210 (GB10) and the build is CUDA (not HIP/MUSA) without forced cuBLAS. Cached.
 bool ggml_cuda_q8_0_soa_enabled();
 
 void ggml_cuda_soa_count(ggml_backend_cuda_context & ctx, ggml_cuda_soa_counter c, int64_t n = 1);

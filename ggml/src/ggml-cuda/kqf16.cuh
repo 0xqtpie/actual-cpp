@@ -157,7 +157,8 @@ static __device__ __forceinline__ void dec_q4k(const uint4 & h, const uint32_t (
 }
 #endif // KQF16_DEVICE
 
-// Work split. Tiles are numbered weight-tile fastest (tile = ttile * NW + wtile). Plain mode: one CTA per tile.
+// Work split. Tiles are numbered weight-tile fastest (tile = ttile * NW + wtile), or token-tile fastest
+// (tile = wtile * NT + ttile) with tfast. Plain mode: one CTA per tile.
 // Stream-K mode (ws != nullptr): the first sk_tiles tiles are shared by sk_ctas CTAs (blockIdx.x < sk_ctas), each
 // taking an equal contiguous range of the sk_tiles * nb superblock iterations; the remaining tiles get one CTA each.
 // sk_tiles >= sk_ctas, so a tile is split between at most two CTAs: the one holding its k = 0 segment (owner) and
@@ -165,7 +166,8 @@ static __device__ __forceinline__ void dec_q4k(const uint4 & h, const uint32_t (
 // partial to its own (fixed order, so results are deterministic) and stores. The owner resets the flag.
 // Forward progress assumes CTAs are dispatched in blockIdx order (the usual stream-K assumption): owner b spins until
 // CTA b + 1 publishes, and b + 1 publishes its first segment before it waits on anything, so it only needs to start.
-struct Split { float * ws; int * flags; int sk_ctas, sk_tiles; };
+// tfast: token tile fastest in the tile index (GB10: L2 cannot hold the weight bytes one token tile sweeps).
+struct Split { float * ws; int * flags; int sk_ctas, sk_tiles; int tfast; };
 
 #ifdef KQF16_DEVICE
 static __device__ __forceinline__ void sk_partial_out(const float (&acc)[4][8][4], float * ws, int * flag, int tid) {
@@ -460,15 +462,17 @@ kq_f16_gemm(const half * __restrict__ X, int64_t ldx, const uint8_t * __restrict
 #ifdef KQF16_DEVICE
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int wt = warp & 3, ww = warp >> 2;
-    const int nb = K / QK, NW = N / BW;
+    const int nb = K / QK, NW = N / BW, NT = (M + BT - 1) / BT;
     float acc[4][8][4];
+    auto tok_of = [&](int tile) { return (sp.tfast ? tile % NT : tile / NW) * BT; };
+    auto w_of   = [&](int tile) { return (sp.tfast ? tile / NT : tile % NW) * BW; };
     auto run = [&](int tile, int sb0, int sb1) {
-        const int tok0 = (tile / NW) * BT, w0 = (tile % NW) * BW;
+        const int tok0 = tok_of(tile), w0 = w_of(tile);
         if constexpr (Q6) q6k_tile<PLANT>(acc, X, ldx, W, M, K, dump, tok0, w0, sb0, sb1);
         else q4k_tile<PLANT>(acc, X, ldx, W, M, K, dump, tok0, w0, sb0, sb1);
     };
     auto store = [&](int tile) {
-        store_d(acc, D, ldd, (tile / NW) * BT, (tile % NW) * BW, M, wt, ww, lane);
+        store_d(acc, D, ldd, tok_of(tile), w_of(tile), M, wt, ww, lane);
     };
     if ((int) blockIdx.x >= sp.sk_ctas) {
         const int tile = sp.sk_tiles + (int) blockIdx.x - sp.sk_ctas;
@@ -513,7 +517,7 @@ static inline bool shape_ok(bool q6, int64_t N, int64_t K) {
 // stream-K loses ~1.5% on ssm_out and gate/up, whose last waves are 70-79% full, and wins 2-13% below 50%).
 static inline Split plan(int M, int N, int n_sm) {
     const int T = (N / BW) * ((M + BT - 1) / BT);
-    Split sp = { nullptr, nullptr, 0, 0 };
+    Split sp = { nullptr, nullptr, 0, 0, 0 };
     const int rem = T % n_sm;
     if (T > n_sm && rem != 0 && rem < n_sm / 2) {
         sp.sk_ctas = n_sm;
