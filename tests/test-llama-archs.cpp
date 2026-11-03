@@ -633,13 +633,45 @@ static bool arch_supported(const llm_arch arch) {
     return true;
 }
 
+// Every recurrent or hybrid arch is held to the rule. An exemption names the arch, the weight it covers (nullptr: every
+// weight of the arch) and why the rule does not or cannot yet hold; -a ARCH checks an exempted arch anyway.
+struct multi_seq_mm_exemption {
+    llm_arch     arch;
+    const char * weight;
+    const char * reason;
+};
+
+static const multi_seq_mm_exemption multi_seq_mm_exemptions[] = {
+    { LLM_ARCH_KIMI_LINEAR, "attn_v_b",
+      "with non-unified KV the MLA value decompression multiplies this weight once per KV stream, so each stream "
+      "re-reads it; not fixed here" },
+    { LLM_ARCH_PLAMO2, nullptr,
+      "ssm_in, ssm_x, ssm_dt and ssm_out still take [n, n_seq_tokens, n_seqs] activations (plamo2.cpp has its own "
+      "mamba layer); no PLaMo-2 GGUF was available to verify the change" },
+};
+
+static const multi_seq_mm_exemption * multi_seq_mm_find_exemption(const llm_arch arch, const char * weight) {
+    for (const auto & e : multi_seq_mm_exemptions) {
+        if (e.arch != arch) {
+            continue;
+        }
+        if (e.weight == nullptr || (weight != nullptr && strstr(weight, e.weight) != nullptr)) {
+            return &e;
+        }
+    }
+    return nullptr;
+}
+
 // A projection whose activations arrive as [n_embd, n_seq_tokens, n_seqs] makes the backends treat each sequence as
 // its own matrix-vector product and re-read the weight once per sequence, so batched decode slows with every added
 // stream. Every MUL_MAT on a weight must therefore see its activations as one 2-D [n_embd, n_tokens] matrix when a
 // ubatch spans several sequences.
 struct weight_mm_capture {
+    llm_arch arch = LLM_ARCH_UNKNOWN;
+    bool apply_exemptions = true;
     std::vector<std::string> broadcast;
     int n_weight_mm = 0;
+    int n_exempt = 0;
 };
 
 static bool weight_mm_eval_cb(struct ggml_tensor * t, bool ask, void * user_data) {
@@ -654,6 +686,10 @@ static bool weight_mm_eval_cb(struct ggml_tensor * t, bool ask, void * user_data
     cap->n_weight_mm++;
     const ggml_tensor * x = t->src[1];
     if (x->ne[2] * x->ne[3] > 1 && w->ne[2] * w->ne[3] == 1) {
+        if (cap->apply_exemptions && multi_seq_mm_find_exemption(cap->arch, w->name) != nullptr) {
+            cap->n_exempt++;
+            return false;
+        }
         cap->broadcast.push_back(std::string(ggml_get_name(t)) + " (" + w->name + ", src1 " +
             std::to_string(x->ne[0]) + "x" + std::to_string(x->ne[1]) + "x" + std::to_string(x->ne[2]) + "x" +
             std::to_string(x->ne[3]) + ")");
@@ -677,11 +713,9 @@ static int test_multi_seq_weight_mm(const llm_arch target_arch, const size_t see
         if (!llm_arch_is_recurrent(arch) && !llm_arch_is_hybrid(arch)) {
             continue; // only recurrent memory splits a ubatch into equal per-sequence slices
         }
-        // The Qwen gated-delta-net family is held to the rule by default. Other recurrent archs still build
-        // per-sequence projections (mamba-style ssm_in/ssm_out, lfm2 shortconv); check one with -a ARCH.
-        const bool gdn_qwen = arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_QWEN3NEXT ||
-                              arch == LLM_ARCH_QWEN4EXP;
-        if (target_arch == LLM_ARCH_UNKNOWN && !gdn_qwen) {
+        const multi_seq_mm_exemption * whole = multi_seq_mm_find_exemption(arch, nullptr);
+        if (whole != nullptr && target_arch == LLM_ARCH_UNKNOWN) {
+            printf("%-14s exempt: %s\n", llm_arch_name(arch), whole->reason);
             continue;
         }
         const bool moe = moe_mandatory(arch);
@@ -699,6 +733,8 @@ static int test_multi_seq_weight_mm(const llm_arch target_arch, const size_t see
 
         for (const uint32_t n_seq_tokens : { 1u, 2u }) {
             weight_mm_capture cap;
+            cap.arch = arch;
+            cap.apply_exemptions = target_arch == LLM_ARCH_UNKNOWN;
             llama_context_params ctx_params = llama_context_default_params();
             ctx_params.n_ctx = 0;
             ctx_params.n_seq_max = n_seqs;
@@ -726,8 +762,8 @@ static int test_multi_seq_weight_mm(const llm_arch target_arch, const size_t see
             }
 
             const bool ok = cap.n_weight_mm > 0 && cap.broadcast.empty();
-            printf("%-14s n_seqs=%u n_seq_tokens=%u weight_mul_mats=%d per_sequence=%zu %s\n", llm_arch_name(arch), n_seqs,
-                n_seq_tokens, cap.n_weight_mm, cap.broadcast.size(), ok ? "OK" : "FAIL");
+            printf("%-14s n_seqs=%u n_seq_tokens=%u weight_mul_mats=%d per_sequence=%zu exempt=%d %s\n", llm_arch_name(arch),
+                n_seqs, n_seq_tokens, cap.n_weight_mm, cap.broadcast.size(), cap.n_exempt, ok ? "OK" : "FAIL");
             for (size_t i = 0; i < cap.broadcast.size() && i < 4; i++) {
                 printf("    %s\n", cap.broadcast[i].c_str());
             }
