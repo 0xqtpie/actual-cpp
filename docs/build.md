@@ -280,6 +280,19 @@ dequantize-to-f16 + cuBLAS route. Unset or empty means the default; `0`, `off` o
 device and any other value enables it. On GB10 an op the kernel declines (for example Q6_K with K not a multiple of
 1024, N not a multiple of 128, or `GGML_PREC_F32`) stays on MMQ. `GGML_CUDA_FORCE_CUBLAS` builds never use it.
 
+#### GGML_CUDA_Q8_0_SOA
+
+Q8_0 structure-of-arrays weight layout: on first use each contiguous Q8_0 weight is repacked in place (no extra
+memory) into int8 values followed by the row's fp16 scales, read by the decode and MMQ readers (bitwise to the GGUF
+readers) and by an int8 mma prefill GEMM (not bitwise to MMQ: same int8 dots, a different per-block fp32
+accumulation). The GEMM takes batches of 2048 tokens or more on sm_120; on GB10 it takes any batch of 256 tokens or
+more (padded to whole 128-token tiles) on weights of 2048 or more rows, and 2048 tokens or more on narrower ones.
+`GGML_CUDA_Q8_0_SOA_GEMM_MIN_NE11` overrides the minimum on every device, but no batch below one 128-token tile takes
+the GEMM, so decode and speculative-verification batches stay on MMVQ/MMQ. The layout is on by default on GB10 (DGX Spark) and opt-in on sm_120 (`1`); it needs
+exactly one CUDA device. Unset or empty means the default; `0`, `off` or `false` disables it on every device and any
+other value enables it. The repack runs once per weight at the first evaluation (about 0.4 s for a 27B Q8_0 model on
+GB10). HIP, MUSA and `GGML_CUDA_FORCE_CUBLAS` builds never use it.
+
 #### GGML_CUDA_CUBLAS_COMPUTE_TYPE
 
 Override default, speed-optimized compute types for cuBLAS matrix multiplications.

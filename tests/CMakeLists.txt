@@ -499,6 +499,21 @@ if (GGML_CUDA)
     llama_test(test-backend-ops NAME test-backend-ops-cuda-kqf16-off
                ARGS test -b CUDA0 -o MUL_MAT -p "type_a=q[46]_K")
     set_tests_properties(test-backend-ops-cuda-kqf16-off PROPERTIES ENVIRONMENT GGML_CUDA_Q4K_F16_FUSED=0)
+    # the Q8_0 MUL_MAT cases with the Q8_0 SoA layout forced off, so the GGUF-layout MMQ/MMVQ readers stay covered
+    # on GB10, where the layout is the default
+    llama_test(test-backend-ops NAME test-backend-ops-cuda-q8soa-off
+               ARGS test -b CUDA0 -o MUL_MAT -p "type_a=q8_0")
+    set_tests_properties(test-backend-ops-cuda-q8soa-off PROPERTIES ENVIRONMENT GGML_CUDA_Q8_0_SOA=0)
+    # the Q8_0 MUL_MAT and SoA cases (padded GEMM, shared X cache, fusion arms, GET_ROWS) at the default
+    # environment, the SoA layout's default route on GB10; the plain test-backend-ops ctest is excluded there
+    llama_test(test-backend-ops NAME test-backend-ops-cuda-q8soa
+               ARGS test -b CUDA0 -o MUL_MAT,GET_ROWS -p "type_a=q8_0|^(n=|n_embd=)")
+    set_tests_properties(test-backend-ops-cuda-q8soa PROPERTIES ENVIRONMENT_MODIFICATION
+        "GGML_CUDA_Q8_0_SOA=unset:;GGML_CUDA_Q8_0_SOA_GEMM_MIN_NE11=unset:;GGML_CUDA_Q8_0_SOA_GEMM_MAX_NE11=unset:")
+    # a GGML_CUDA_Q8_0_SOA_GEMM_MIN_NE11 override below one token tile still keeps a 64-token batch off the GEMM
+    llama_test(test-backend-ops NAME test-backend-ops-cuda-q8soa-min-ne11
+               ARGS test -b CUDA0 -o MUL_MAT -p "^n=5120,k=5120,t=(64|300)$")
+    set_tests_properties(test-backend-ops-cuda-q8soa-min-ne11 PROPERTIES ENVIRONMENT GGML_CUDA_Q8_0_SOA_GEMM_MIN_NE11=1)
 endif()
 
 if (GGML_RPC)

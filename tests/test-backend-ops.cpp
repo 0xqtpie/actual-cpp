@@ -1126,7 +1126,7 @@ static void print_test_result_locked(printer * output_printer, const test_result
 }
 
 // Count of runs of the CUDA Q8_0 SoA path `name` on backend, or -1 when the backend has
-// no enabled SoA path (not CUDA, not sm_120 or GB10, GGML_CUDA_Q8_0_SOA unset).
+// no enabled SoA path (not CUDA, GB10 with GGML_CUDA_Q8_0_SOA=0, sm_120 without GGML_CUDA_Q8_0_SOA=1, other devices).
 static int64_t soa_path_counter(ggml_backend_t backend, const char * name) {
     ggml_backend_dev_t dev = ggml_backend_get_device(backend);
     ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
@@ -1136,6 +1136,19 @@ static int64_t soa_path_counter(ggml_backend_t backend, const char * name) {
     using soa_counter_t = int64_t (*)(ggml_backend_t, const char *);
     auto fn = (soa_counter_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_soa_counter");
     return fn ? fn(backend, name) : -1;
+}
+
+// 1 when a t-token batch on an n x k Q8_0 weight takes the CUDA SoA GEMM on backend (the minimum batch and the
+// ragged-batch rule are per device), 0 when it does not, -1 when the backend has no enabled SoA path.
+static int64_t soa_gemm_takes(ggml_backend_t backend, int64_t n, int64_t k, int64_t t) {
+    ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    if (reg == nullptr) {
+        return -1;
+    }
+    using soa_takes_t = int64_t (*)(ggml_backend_t, int64_t, int64_t, int64_t);
+    auto fn = (soa_takes_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_soa_gemm_takes");
+    return fn ? fn(backend, n, k, t) : -1;
 }
 
 // CUDA K-quant MUL_MAT route counter `name` on backend (ggml_backend_cuda_kq_route_counter: "mmq", "kqf16", "dequant",
@@ -1149,6 +1162,27 @@ static int64_t cuda_kq_route_counter(ggml_backend_t backend, const char * name) 
     using kq_route_counter_t = int64_t (*)(ggml_backend_t, const char *);
     auto fn = (kq_route_counter_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_kq_route_counter");
     return fn ? fn(backend, name) : -1;
+}
+
+// Whether a t-token batch on an n x k Q8_0 weight must take the CUDA SoA GEMM: -1 when the backend has no enabled SoA
+// path, otherwise 0 below one 128-token tile on every device, and on GB10 without a GGML_CUDA_Q8_0_SOA_GEMM_*_NE11
+// override the rule the GB10 default ships (from 256 tokens on weights of 2048+ rows, from 2048 below, any t padded to
+// whole tiles), hard-coded so that a gating regression fails the route checks instead of moving their expectation.
+// Elsewhere it is the device's gate.
+static int64_t soa_gemm_expected(ggml_backend_t backend, int64_t n, int64_t k, int64_t t) {
+    const int64_t takes = soa_gemm_takes(backend, n, k, t);
+    if (takes < 0) {
+        return takes;
+    }
+    if (t < 128) {
+        return 0;
+    }
+    if (cuda_kq_route_counter(backend, "gb10") != 1 || getenv("GGML_CUDA_Q8_0_SOA_GEMM_MIN_NE11") != nullptr ||
+            getenv("GGML_CUDA_Q8_0_SOA_GEMM_MAX_NE11") != nullptr) {
+        return takes;
+    }
+    const bool shape_ok = k % 512 == 0 && n % 256 == 0 && k / 32 <= 1024;
+    return shape_ok && t >= (n >= 2048 ? 256 : 2048) ? 1 : 0;
 }
 
 // Encode count of the Metal int8 Q8_0 path `name` on backend (ggml_backend_metal_q8i_counter: "gemm", "glu",
@@ -1276,7 +1310,7 @@ struct test_case {
     virtual bool use_weight_context() { return false; }
     // CUDA Q8_0 SoA paths (counter names of ggml_backend_cuda_soa_counter) that must run on
     // backend1 during this case. Without an enabled SoA path the case is not supported.
-    virtual std::vector<std::string> soa_paths() { return {}; }
+    virtual std::vector<std::string> soa_paths(ggml_backend_t backend) { GGML_UNUSED(backend); return {}; }
     // GB10 K-quant MUL_MAT route (cuda_kq_route_counter) every MUL_MAT of this case must take on backend1 while the
     // fused GEMM is enabled: "kqf16" or "mmq"; with it disabled the route must be "mmq". No route ever dequantizes the
     // weight for cuBLAS. nullptr for none; the case is not supported on other devices.
@@ -1450,13 +1484,13 @@ struct test_case {
             return test_status_t::NOT_SUPPORTED;
         }
 
-        const std::vector<std::string> required_soa_paths = soa_paths();
+        const std::vector<std::string> required_soa_paths = soa_paths(backend1);
         std::vector<int64_t> soa_before;
         for (const std::string & path : required_soa_paths) {
             const int64_t count = soa_path_counter(backend1, path.c_str());
             if (count < 0) {
                 test_result result(ggml_backend_name(backend1), current_op_name, vars(), "test", false, false,
-                                   "Q8_0 SoA path disabled: needs CUDA sm_120 or GB10 and GGML_CUDA_Q8_0_SOA=1");
+                                   "Q8_0 SoA path disabled (needs CUDA GB10 by default or sm_120 with GGML_CUDA_Q8_0_SOA=1) or shape not taken here");
                 print_test_result_locked(output_printer, result);
                 return test_status_t::NOT_SUPPORTED;
             }
@@ -5745,7 +5779,7 @@ struct test_mul_mat_shared_input_replay : public test_case {
     }
 };
 
-// Q8_0 SoA weight layout (CUDA, sm_120, GGML_CUDA_Q8_0_SOA=1; ggml-cuda/soa.cuh).
+// Q8_0 SoA weight layout (CUDA: default on GB10, GGML_CUDA_Q8_0_SOA=1 on sm_120; ggml-cuda/soa.cuh).
 //
 // The CUDA backend repacks a contiguous Q8_0 weight in a USAGE_WEIGHTS buffer into a per-row
 // SoA layout on the first MUL_MAT that reads it. Every case below names the SoA paths it
@@ -5805,7 +5839,7 @@ struct test_mul_mat_q8_0_soa_bitwise : public test_case {
 
     bool use_weight_context() override { return true; }
 
-    std::vector<std::string> soa_paths() override {
+    std::vector<std::string> soa_paths(ggml_backend_t) override {
         return { "repack", t <= 8 ? "mmvq" : "mmq" };
     }
 
@@ -5860,9 +5894,10 @@ struct test_mul_mat_q8_0_soa_bitwise : public test_case {
     }
 };
 
-// SoA GEMM (mmq-soa-gemm.cu) against the CPU reference. t >= 2048 with t % 128 == 0 selects
-// the GEMM (sliced in 2048-token pieces above 2048, split-K for narrow outputs such as
-// n = 1024); any other t reads the repacked weight through the SoA MMQ loader. The GEMM
+// SoA GEMM (mmq-soa-gemm.cu) against the CPU reference. t at or above the device's minimum (sm_120: 2048 with
+// t % 128 == 0; GB10: 256 on weights of 2048+ rows and 2048 below, any t padded to whole token tiles) selects the GEMM
+// (sliced in 2048-token pieces above 2048, split-K for narrow outputs such as n = 1024); any other t reads the
+// repacked weight through the SoA MMQ loader (soa_gemm_expected). The GEMM
 // computes MMQ's int32 per-32 dots and differs only in the fp32 accumulation order.
 struct test_mul_mat_q8_0_soa_gemm : public test_case {
     const int64_t n; // weight rows (output columns); multiple of 256 for the GEMM
@@ -5887,8 +5922,8 @@ struct test_mul_mat_q8_0_soa_gemm : public test_case {
 
     bool use_weight_context() override { return true; }
 
-    std::vector<std::string> soa_paths() override {
-        return { "repack", t >= 2048 && t % 128 == 0 ? "gemm" : "mmq" };
+    std::vector<std::string> soa_paths(ggml_backend_t backend) override {
+        return { "repack", soa_gemm_expected(backend, n, k, t) == 1 ? "gemm" : "mmq" };
     }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
@@ -5919,9 +5954,11 @@ struct test_mul_mat_q8_0_soa_gemm : public test_case {
 struct test_mul_mat_q8_0_soa_batch_invariance : public test_case {
     const int64_t n;
     const int64_t k;
+    const int64_t t;
+    const int64_t skip;
 
     std::string vars() override {
-        return VARS_TO_STR2(n, k);
+        return VARS_TO_STR4(n, k, t, skip);
     }
 
     double max_nmse_err() override {
@@ -5932,12 +5969,14 @@ struct test_mul_mat_q8_0_soa_batch_invariance : public test_case {
         return soa_test_max_abs_diff(a, b, n);
     }
 
-    test_mul_mat_q8_0_soa_batch_invariance(int64_t n = 1024, int64_t k = 5120) : n(n), k(k) {}
+    test_mul_mat_q8_0_soa_batch_invariance(int64_t n = 1024, int64_t k = 5120, int64_t t = 4096, int64_t skip = 1024)
+        : n(n), k(k), t(t), skip(skip) {}
 
     bool use_weight_context() override { return true; }
 
-    std::vector<std::string> soa_paths() override {
-        return { "gemm" };
+    std::vector<std::string> soa_paths(ggml_backend_t backend) override {
+        // a tail that does not take the GEMM here (e.g. ragged on sm_120) has nothing to compare
+        return { soa_gemm_expected(backend, n, k, t - skip) == 1 ? "gemm" : "gemm_tail_not_taken" };
     }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
@@ -5946,7 +5985,6 @@ struct test_mul_mat_q8_0_soa_batch_invariance : public test_case {
     }
 
     ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
-        const int64_t t = 4096, skip = 1024;
         ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, t);
         ggml_set_name(a, "a");
         ggml_tensor * w = ggml_new_tensor_2d(ctx_weights, GGML_TYPE_Q8_0, k, n);
@@ -5974,11 +6012,65 @@ struct test_mul_mat_q8_0_soa_batch_invariance : public test_case {
     }
 };
 
+// Two plain SoA GEMMs on one computed input, not adjacent (no pair fusion), run as a whole graph: the second
+// consumer reads the X image the first one published to the shared cache (soa_x_quant). At a ragged t the image is
+// padded to whole token tiles, so publisher and consumer must agree on the padded layout.
+struct test_mul_mat_q8_0_soa_shared_x : public test_case {
+    const int64_t n;
+    const int64_t k;
+    const int64_t t;
+
+    std::string vars() override {
+        return VARS_TO_STR3(n, k, t) + ",shared_x=1";
+    }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    test_mul_mat_q8_0_soa_shared_x(int64_t n, int64_t k, int64_t t) : n(n), k(k), t(t) {}
+
+    bool use_weight_context() override { return true; }
+
+    std::vector<std::string> soa_paths(ggml_backend_t backend) override {
+        return { "repack", soa_gemm_expected(backend, n, k, t) == 1 ? "gemm" : "mmq" };
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        GGML_UNUSED(ctx);
+        GGML_ABORT("needs the weight context");
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, t);
+        ggml_set_name(a, "a");
+        ggml_tensor * x = ggml_scale(ctx, a, 0.5f);
+        ggml_set_name(x, "x");
+        ggml_tensor * w1 = ggml_new_tensor_2d(ctx_weights, GGML_TYPE_Q8_0, k, n);
+        ggml_set_name(w1, "w1");
+        ggml_tensor * w2 = ggml_new_tensor_2d(ctx_weights, GGML_TYPE_Q8_0, k, n);
+        ggml_set_name(w2, "w2");
+        ggml_tensor * y1 = ggml_mul_mat(ctx, w1, x);
+        ggml_tensor * s1 = ggml_scale(ctx, y1, 0.25f);
+        ggml_tensor * y2 = ggml_mul_mat(ctx, w2, x);
+        ggml_tensor * out = ggml_add(ctx, s1, y2);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string op_desc(ggml_tensor * tensor) override {
+        GGML_UNUSED(tensor);
+        return ggml_op_name(GGML_OP_MUL_MAT);
+    }
+};
+
 // FFN block on Q8_0 SoA weights: gate/up on one input, swiglu, down. On CUDA the gate/up
 // pair and the swiglu -> down pair fuse; t picks the readers: t == 1 the fused-gate MMVQ,
-// 2..8 plain MMVQ, t < 2048 the fused-gate MMQ (which needs a row count that fills the SMs,
-// e.g. n_ff = 12032 on 188 SMs), t >= 2048 the SoA FFN arm (dual gate/up tile emitting the
-// down projection's X), or with gate_out (gate also a graph output, so the four nodes cannot
+// 2..8 plain MMVQ, below the device's SoA GEMM minimum (GB10: 256 tokens, sm_120: 2048) the fused-gate MMQ (which
+// needs a row count that fills the SMs, e.g. n_ff = 12032 on 188 SMs), at or above it the SoA FFN arm (dual gate/up
+// tile emitting the down projection's X), or with gate_out (gate also a graph output, so the four nodes cannot
 // fuse) the SoA GEMM pair and swiglu arms.
 struct test_mul_mat_q8_0_soa_ffn : public test_case {
     const int64_t n_embd;
@@ -5999,14 +6091,14 @@ struct test_mul_mat_q8_0_soa_ffn : public test_case {
 
     bool use_weight_context() override { return true; }
 
-    std::vector<std::string> soa_paths() override {
+    std::vector<std::string> soa_paths(ggml_backend_t backend) override {
         if (t == 1) {
             return { "repack", "mmvq_gate", "mmvq" };
         }
         if (t <= 8) {
             return { "repack", "mmvq" };
         }
-        if (t < 2048) {
+        if (soa_gemm_expected(backend, n_ff, n_embd, t) != 1) {
             return { "repack", "mmq_gate", "mmq" };
         }
         if (gate_out) {
@@ -6081,7 +6173,7 @@ struct test_mul_mat_q8_0_soa_ffn_exact : public test_case {
 
     bool use_weight_context() override { return true; }
 
-    std::vector<std::string> soa_paths() override {
+    std::vector<std::string> soa_paths(ggml_backend_t) override {
         return { "repack", "gemm_ffn", "gemm_pair", "gemm_swiglu" };
     }
 
@@ -6177,7 +6269,7 @@ struct test_get_rows_q8_0_soa : public test_case {
 
     bool use_weight_context() override { return true; }
 
-    std::vector<std::string> soa_paths() override {
+    std::vector<std::string> soa_paths(ggml_backend_t) override {
         return { "repack", "get_rows" };
     }
 
@@ -6245,7 +6337,7 @@ struct test_q8_0_soa_tensor_io : public test_case {
 
     bool use_weight_context() override { return true; }
 
-    std::vector<std::string> soa_paths() override {
+    std::vector<std::string> soa_paths(ggml_backend_t) override {
         return { "repack" };
     }
 
@@ -6406,7 +6498,7 @@ struct test_q8_0_soa_graph_replay : public test_case {
 
     bool use_weight_context() override { return true; }
 
-    std::vector<std::string> soa_paths() override {
+    std::vector<std::string> soa_paths(ggml_backend_t) override {
         return { "repack", "mmvq" };
     }
 
@@ -6533,7 +6625,7 @@ struct test_q8_0_soa_capture_refusal : public test_case {
 
     bool use_weight_context() override { return true; }
 
-    std::vector<std::string> soa_paths() override {
+    std::vector<std::string> soa_paths(ggml_backend_t) override {
         return { "refuse" };
     }
 
@@ -12035,7 +12127,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_mmvq_shared_replay(GGML_TYPE_Q4_K, 1024, 5120));
     test_cases.emplace_back(new test_mul_mat_mmvq_shared_replay(GGML_TYPE_Q8_0, 1024, 5120));
 
-    // Q8_0 SoA layout (CUDA sm_120 or GB10 + GGML_CUDA_Q8_0_SOA=1; not supported elsewhere): bitwise
+    // Q8_0 SoA layout (CUDA GB10 by default, sm_120 with GGML_CUDA_Q8_0_SOA=1; not supported elsewhere): bitwise
     // A/B of the SoA readers against the GGUF readers (t 1..8 MMVQ, 9/512 MMQ; K 256 is the
     // smallest eligible K, 5120 a production shape).
     for (int64_t t : {1, 2, 3, 4, 5, 6, 7, 8, 9, 512}) {
@@ -12043,7 +12135,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat_q8_0_soa_bitwise(1024, 5120, t));
     }
     // SoA GEMM at the Qwen3.8 Q8_0 shapes, the split-K shape n = 1024 and sliced batches
-    // (3072 = 2048 + a 1024 tail); t = 2049 is not a GEMM shape and reads through SoA MMQ.
+    // (3072 = 2048 + a 1024 tail); t = 2049 pads its 1-token tail on GB10 and reads through SoA MMQ on sm_120.
     // A planted-bug build (-DGGML_CUDA_SOA_GEMM_PLANT=1) must fail every GEMM case.
     for (int64_t t : {2048, 4096}) {
         for (int64_t nk : {5120, 17408}) {
@@ -12056,8 +12148,25 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_mul_mat_q8_0_soa_gemm(5120, 5120, 3072));
     test_cases.emplace_back(new test_mul_mat_q8_0_soa_gemm(5120, 5120, 2049));
+    // ragged and short batches: GEMM on GB10 at or above its minimum (padded to whole token tiles), SoA MMQ elsewhere
+    for (int64_t t : {64, 255, 256, 300, 1000, 2044, 3000}) {
+        test_cases.emplace_back(new test_mul_mat_q8_0_soa_gemm(5120, 5120, t));
+    }
+    test_cases.emplace_back(new test_mul_mat_q8_0_soa_gemm(1024, 5120, 700));
+    // aci-server's 2044-token chunk on the Qwen3.8 ffn_up/gate shape (GEMM on GB10) and on a 1024-row K/V projection
+    // (SoA MMQ on GB10, below its 2048-token minimum for narrow weights)
+    test_cases.emplace_back(new test_mul_mat_q8_0_soa_gemm(17408, 5120, 2044));
+    test_cases.emplace_back(new test_mul_mat_q8_0_soa_gemm(1024, 5120, 2044));
+    // the shared X cache at ragged batches (t = 3000 is sliced and bypasses it)
+    for (int64_t t : {300, 1000, 2044, 3000}) {
+        test_cases.emplace_back(new test_mul_mat_q8_0_soa_shared_x(5120, 5120, t));
+    }
     test_cases.emplace_back(new test_mul_mat_q8_0_soa_batch_invariance(1024, 5120));
-    for (int64_t t : {1, 4, 2048, 3072, 4096}) {
+    // a 2044-token batch (aci-server's last prompt chunk) against the same rows of a 2048-token batch
+    test_cases.emplace_back(new test_mul_mat_q8_0_soa_batch_invariance(5120, 5120, 2048, 4));
+    // a 4044-token batch: a 2048 slice and a ragged 1996-token tail, split-K (n = 1024) through the padded fold
+    test_cases.emplace_back(new test_mul_mat_q8_0_soa_batch_invariance(1024, 5120, 4096, 52));
+    for (int64_t t : {1, 4, 2044, 2048, 3072, 4096}) {
         test_cases.emplace_back(new test_mul_mat_q8_0_soa_ffn(2048, 4096, t));
     }
     for (int64_t t : {2048, 3072, 4096}) {
@@ -13406,6 +13515,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 // Test cases for performance evaluation: should be representative of real-world use cases
 static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     std::vector<std::unique_ptr<test_case>> test_cases;
+
+    // Qwen3.8-27B Q8_0 projections on the SoA layout (CUDA GB10 by default) across prompt-chunk sizes: attn_gate,
+    // attn_k/v, attn_output/ssm_out, attn_q, attn_qkv and the FFN block. GGML_CUDA_Q8_0_SOA_GEMM_MIN_NE11 picks
+    // the SoA GEMM or the SoA MMQ reader, which is how the GB10 minimum batch was measured.
+    for (int64_t t : {256, 512, 768, 1024, 1536, 2044, 2048, 3072, 4096}) {
+        for (auto nk : std::vector<std::pair<int64_t, int64_t>>{{6144, 5120}, {1024, 5120}, {5120, 6144}, {12288, 5120}, {10240, 5120}}) {
+            test_cases.emplace_back(new test_mul_mat_q8_0_soa_gemm(nk.first, nk.second, t));
+        }
+        test_cases.emplace_back(new test_mul_mat_q8_0_soa_ffn(5120, 17408, t));
+    }
 
     // Qwen3.8-27B linear-attention layer at a 2048-token ubatch (16 q/k heads, 48 v heads, head 128)
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, 2048, 1, 3));

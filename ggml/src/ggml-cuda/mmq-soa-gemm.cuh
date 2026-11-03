@@ -3,10 +3,10 @@
 #include "common.cuh"
 #include "soa.cuh"
 
-// int8 mma.sync Q8_0 GEMM reading the per-row SoA weight layout (sm_120).
+// int8 mma.sync Q8_0 GEMM reading the per-row SoA weight layout (sm_120 and GB10).
 // See mmq-soa-gemm.cu and soa.cuh.
 
-// Dispatch gate: SoA-repacked Q8_0 weight, F32 src1/dst, ne11 >= 2048, sm_120, plain 2-D
+// Dispatch gate: SoA-repacked Q8_0 weight, F32 src1/dst, ne11 >= the device minimum, sm_120 or GB10, plain 2-D
 // contiguous GEMM whose shape satisfies the 256x128x512 tile constraints. MMQ remains the
 // runnable twin for every other case.
 bool ggml_cuda_should_use_mmq_soa_gemm(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst,
@@ -14,8 +14,10 @@ bool ggml_cuda_should_use_mmq_soa_gemm(const ggml_tensor * src0, const ggml_tens
 
 // Shape/cc half of the gate above, usable before the weight has been repacked (fusion
 // eligibility checks in ggml-cuda.cu run on graph nodes whose weights are only lazily
-// repacked at dispatch time): Q8_0 weight, ne11 >= 2048, sm_120, 2-D, K%512==0, N%256==0,
-// M%128==0, K/32 <= 1024. src1/dst type checks stay with the caller.
+// repacked at dispatch time): Q8_0 weight, ne11 >= the device minimum (sm_120 2048, GB10
+// SOA_GEMM_MIN_NE11_GB10; GGML_CUDA_Q8_0_SOA_GEMM_MIN_NE11 overrides down to one 128-token tile), sm_120 or GB10,
+// 2-D, K%512==0, N%256==0,
+// M%128==0 on sm_120 (GB10 pads ragged M), K/32 <= 1024. src1/dst type checks stay with the caller.
 bool ggml_cuda_soa_gemm_shape_ok(const ggml_tensor * src0, int64_t ne11);
 
 // Runs the SoA-GEMM path (quantize X into the fixture-B layout, launch the kernel, fold split-K

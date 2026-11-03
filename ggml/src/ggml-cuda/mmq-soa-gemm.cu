@@ -54,6 +54,8 @@
 #define SOA_GEMM_DG_K         (SOA_GEMM_DG_BLOCKS * SOA_GEMM_QK)       // 512: split-K granularity
 #define SOA_GEMM_DG_SLOTS     2
 #define SOA_GEMM_WFAST_MAX_K  8192   // tile raster: weight tile fastest up to this K
+#define SOA_GEMM_MIN_NE11_GB10 256   // smallest batch taking the GEMM on GB10 (see ggml_cuda_soa_gemm_shape_ok)
+#define SOA_GEMM_SLICE_M      2048   // batches above this run as slices (ggml_cuda_mul_mat_soa_gemm_run)
 
 // smem map (bytes): stage slot s at s*STAGE_BYTES: [ sW 256x64 | sX 128x64 | sDX 2x128 fp32 ]
 // W-scale slots after the stages: [ slot0 256 rows x 32 B | slot1 ]
@@ -170,13 +172,14 @@ static __device__ __forceinline__ int soa_gemm_split_g0(int z, int S, int G) { r
 
 // ---------------------------------------------------------------- the GEMM kernel
 // grid.x = tiles (raster: see wfast), grid.y = K splits. Y: [S][M][N] fp32 (S == 1: dst itself).
+// M is the padded token count (multiple of SOA_GEMM_BM); only rows < m_valid are stored to Y.
 // PLANT: 1 skips K-block 1 (global index) -> the planted-bug build must fail every test.
 // DUAL: gate/up dual tile with the swiglu X emit for ffn_down (W = gate, W2 = up, N = FFN width,
 // S == 1; Y unused, emit_xq/emit_xd receive the fixture-B image of silu(gate)*up).
 template <int PLANT, bool DUAL = false>
 static __global__ void __launch_bounds__(SOA_GEMM_NTHREADS, 1)
 mmq_soa_gemm_kernel(const char * __restrict__ W, const int8_t * __restrict__ Xq,
-                    const float * __restrict__ Xd, float * __restrict__ Y, int M, int N, int K, int S,
+                    const float * __restrict__ Xd, float * __restrict__ Y, int M, int m_valid, int N, int K, int S,
                     size_t row_bytes, int wfast_max_k,
                     const char * __restrict__ W2 = nullptr, int8_t * __restrict__ emit_xq = nullptr,
                     float * __restrict__ emit_xd = nullptr) {
@@ -439,23 +442,25 @@ mmq_soa_gemm_kernel(const char * __restrict__ W, const int8_t * __restrict__ Xq,
                 for (int r = 0; r < 4; r++) {
                     const int n = n0 + soa_gemm_out_row(warp_n, mi, r, lane);
                     const int m = m0 + soa_gemm_out_tok(warp_m, ni, r, lane);
-                    Yz[(size_t) m * N + n] = acc[mi][ni][r];
+                    if (m < m_valid) {
+                        Yz[(size_t) m * N + n] = acc[mi][ni][r];
+                    }
                 }
     }
 #else
-    GGML_UNUSED_VARS(W, Xq, Xd, Y, M, N, K, S, row_bytes, wfast_max_k, W2, emit_xq, emit_xd);
+    GGML_UNUSED_VARS(W, Xq, Xd, Y, M, m_valid, N, K, S, row_bytes, wfast_max_k, W2, emit_xq, emit_xd);
     NO_DEVICE_CODE;
 #endif // SOA_GEMM_DEVICE_CODE
 }
 
-// fixed-order split fold: y = ((p0 + p1) + p2) + ...
-static __global__ void mmq_soa_reduce(const float4 * __restrict__ ws, float4 * __restrict__ y, size_t mn4, int S) {
+// fixed-order split fold: y = ((p0 + p1) + p2) + ...; split z's partials start at ws + z*stride4
+static __global__ void mmq_soa_reduce(const float4 * __restrict__ ws, float4 * __restrict__ y, size_t mn4, size_t stride4, int S) {
 #ifdef SOA_GEMM_DEVICE_CODE
     const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= mn4) return;
     float4 v = ws[i];
     for (int z = 1; z < S; z++) {
-        const float4 p = ws[(size_t) z * mn4 + i];
+        const float4 p = ws[(size_t) z * stride4 + i];
         v.x = __fadd_rn(v.x, p.x);
         v.y = __fadd_rn(v.y, p.y);
         v.z = __fadd_rn(v.z, p.z);
@@ -463,14 +468,15 @@ static __global__ void mmq_soa_reduce(const float4 * __restrict__ ws, float4 * _
     }
     y[i] = v;
 #else
-    GGML_UNUSED_VARS(ws, y, mn4, S);
+    GGML_UNUSED_VARS(ws, y, mn4, stride4, S);
     NO_DEVICE_CODE;
 #endif // SOA_GEMM_DEVICE_CODE
 }
 
 // ---------------------------------------------------------------- X quantizer (D4 math, fixture-B layout)
 // One 256-thread block covers 32 (token, 32-block) pairs, 8 lanes per pair. Output:
-//   Xq[m*K + 32*b .. +31], Xd[b*M + m]  (fp32).
+//   Xq[m*K + 32*b .. +31], Xd[b*M + m]  (fp32). Rows m >= m_valid (the padding up to a multiple of
+//   SOA_GEMM_BM) are written as q = 0, d = 0 without reading x.
 // Identical int8 q and fp32 d to quantize_mmq_q8_1<MMQ_Q8_1_DS_LAYOUT_D4> (quantize.cu):
 // d_inv = 127/amax, q = roundf(x*d_inv) (half away from zero), d = 1/d_inv; amax == 0 -> q = 0, d = 0
 // (the D4 GPU kernel gets there via x*inf = NaN -> cvt -> 0 and 1/inf = 0).
@@ -479,7 +485,7 @@ static __global__ void mmq_soa_reduce(const float4 * __restrict__ ws, float4 * _
 // the quantized values are bitwise identical to the fused MMQ path's q8_1 bytes.
 template <bool swiglu = false>
 static __global__ void quantize_row_q8_x_fxb(const float * __restrict__ x, int8_t * __restrict__ xq,
-                                             float * __restrict__ xd, int K, int M,
+                                             float * __restrict__ xd, int K, int M, int m_valid,
                                              const float * __restrict__ up = nullptr) {
 #ifdef SOA_GEMM_DEVICE_CODE
     const int m = blockIdx.x;                          // one token per block.x
@@ -488,6 +494,13 @@ static __global__ void quantize_row_q8_x_fxb(const float * __restrict__ x, int8_
         return;
     }
     const int lane = threadIdx.x & 7;
+    if (m >= m_valid) {
+        ((char4 *) (xq + (size_t) m * K + b * SOA_GEMM_QK))[lane] = make_char4(0, 0, 0, 0);
+        if (lane == 0) {
+            xd[(size_t) b * M + m] = 0.0f;
+        }
+        return;
+    }
     // shuffle partner set of this 8-lane group within its warp
     const unsigned smask = 0xFFu << (8 * ((threadIdx.x & 31) >> 3));
     const float * xr = x + (size_t) m * K + b * SOA_GEMM_QK;
@@ -522,7 +535,7 @@ static __global__ void quantize_row_q8_x_fxb(const float * __restrict__ x, int8_
         xd[(size_t) b * M + m] = amax == 0.0f ? 0.0f : 1.0f / d_inv;
     }
 #else
-    GGML_UNUSED_VARS(x, xq, xd, K, M, up);
+    GGML_UNUSED_VARS(x, xq, xd, K, M, m_valid, up);
     NO_DEVICE_CODE;
 #endif // SOA_GEMM_DEVICE_CODE
 }
@@ -536,8 +549,15 @@ static int soa_gemm_wfast_max_k(int device) {
     return ggml_cuda_info().devices[device].cc == GGML_CUDA_CC_DGX_SPARK ? 0 : SOA_GEMM_WFAST_MAX_K;
 }
 
+// Bandwidth the split-K fold traffic is charged at. GB10 folds at DRAM speed (~0.2 TB/s, shared with the CPU):
+// at the sm_120 figure it picks splits whose fold costs more than the waves they save (5120 x 6144 at 1024
+// tokens: S = 3, 28% slower than S = 1). Full 2048-token slices keep the split choice the path was validated with.
+static double soa_gemm_fold_bw(int device, int split_m) {
+    return ggml_cuda_info().devices[device].cc == GGML_CUDA_CC_DGX_SPARK && split_m < SOA_GEMM_SLICE_M ? 0.2e12 : 1.5e12;
+}
+
 // split choice: minimise waves * K-per-split + fold traffic (fixture's wave model)
-static int mmq_soa_gemm_choose_split(int M, int N, int K, int nsm) {
+static int mmq_soa_gemm_choose_split(int M, int N, int K, int nsm, double fold_bw) {
     const int tiles = (M / SOA_GEMM_BM) * (N / SOA_GEMM_BN), G = K / SOA_GEMM_DG_K;
     const double per_sm_ops = 1071e12 / 188.0 * 0.65;
     const double t_group = 2.0 * SOA_GEMM_BN * SOA_GEMM_BM * SOA_GEMM_DG_K / per_sm_ops;
@@ -547,7 +567,7 @@ static int mmq_soa_gemm_choose_split(int M, int N, int K, int nsm) {
         const double waves = std::ceil((double) tiles * S / nsm);
         const double per = std::ceil((double) G / S);
         double t = waves * per * t_group;
-        if (S > 1) t += (S + 1) * 4.0 * M * N / 1.5e12 + 3e-6;
+        if (S > 1) t += (S + 1) * 4.0 * M * N / fold_bw + 3e-6;
         if (t < best_t * 0.97) { best_t = t; best = S; }
     }
     return best;
@@ -557,11 +577,22 @@ bool ggml_cuda_soa_gemm_shape_ok(const ggml_tensor * src0, int64_t ne11) {
     if (src0->type != GGML_TYPE_Q8_0 || !ggml_cuda_q8_0_soa_enabled()) {
         return false;
     }
-    static const int64_t min_ne11 = []() {
+    const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+    if (cc != GGML_CUDA_CC_BLACKWELL && cc != GGML_CUDA_CC_DGX_SPARK) {
+        return false;
+    }
+    // Below min_ne11 the SoA MMQ reader is faster. GB10, measured per Qwen3.8 weight shape against that reader
+    // at 256..4096 tokens: the GEMM wins from 256 tokens for weights of 2048+ rows, while 1024-row weights
+    // (K/V projections) lose at every size from 512, so they keep the 2048 they shipped with. sm_120 keeps 2048.
+    static const int64_t min_ne11_env = []() {
         const char * env = getenv("GGML_CUDA_Q8_0_SOA_GEMM_MIN_NE11");
-        return env ? (int64_t) std::atoll(env) : (int64_t) 2048;
+        return env ? (int64_t) std::atoll(env) : (int64_t) -1;
     }();
-    if (ne11 < min_ne11) {
+    const int64_t min_ne11 = min_ne11_env >= 0 ? min_ne11_env :
+        cc == GGML_CUDA_CC_DGX_SPARK && src0->ne[1] >= 2048 ? (int64_t) SOA_GEMM_MIN_NE11_GB10 : (int64_t) 2048;
+    // Not even the override pads a batch smaller than one token tile: decode, speculative verification and small
+    // parallel batches stay on MMVQ/MMQ.
+    if (ne11 < std::max(min_ne11, (int64_t) SOA_GEMM_BM)) {
         return false;
     }
     // Optional cap: above max_ne11 the SoA MMQ reader (bitwise to master MMQ) takes over.
@@ -573,15 +604,13 @@ bool ggml_cuda_soa_gemm_shape_ok(const ggml_tensor * src0, int64_t ne11) {
     if (ne11 > max_ne11) {
         return false;
     }
-    const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
-    if (cc != GGML_CUDA_CC_BLACKWELL && cc != GGML_CUDA_CC_DGX_SPARK) {
-        return false;
-    }
     if (src0->ne[2] != 1 || src0->ne[3] != 1) {
         return false;
     }
     const int64_t ne00 = src0->ne[0], ne01 = src0->ne[1];
-    if (ne00 % 512 != 0 || ne01 % 256 != 0 || ne11 % 128 != 0) {
+    // GB10 pads a ragged token count to the next SOA_GEMM_BM (aci-server's prompt chunks are e.g. 2044 tokens);
+    // sm_120 keeps whole token tiles.
+    if (ne00 % 512 != 0 || ne01 % 256 != 0 || (cc != GGML_CUDA_CC_DGX_SPARK && ne11 % SOA_GEMM_BM != 0)) {
         return false;
     }
     if (ne00 / 32 > 1024) { // matches the SoA eligibility bound
@@ -620,17 +649,19 @@ bool ggml_cuda_should_use_mmq_soa_gemm(const ggml_tensor * src0, const ggml_tens
 // and every slice of such a batch, a shorter tail included, uses the split-K count of a full
 // slice (split_m). A token's output then depends only on its own row at every batch size
 // >= SOA_GEMM_SLICE_M; smaller batches choose the split from their own size.
-#define SOA_GEMM_SLICE_M 2048
+static int64_t soa_gemm_pad_m(int64_t M) {
+    return (M + SOA_GEMM_BM - 1) / SOA_GEMM_BM * SOA_GEMM_BM;
+}
 
 static int soa_gemm_split_m(int64_t M) {
-    return (int) std::min<int64_t>(M, SOA_GEMM_SLICE_M);
+    return (int) std::min<int64_t>(soa_gemm_pad_m(M), SOA_GEMM_SLICE_M);
 }
 
 static void ggml_cuda_mul_mat_soa_gemm_run(ggml_backend_cuda_context & ctx, const ggml_tensor * src0,
                                            float * y, const int8_t * xq, const float * xd,
-                                           int M, int split_m, int N, int K, size_t row_bytes, int nsm,
+                                           int M, int m_valid, int split_m, int N, int K, size_t row_bytes, int nsm,
                                            cudaStream_t stream) {
-    const int S = mmq_soa_gemm_choose_split(split_m, N, K, nsm);
+    const int S = mmq_soa_gemm_choose_split(split_m, N, K, nsm, soa_gemm_fold_bw(ctx.device, split_m));
 
     ggml_cuda_pool_alloc<float> ws_a(ctx.pool());
     float * ws = nullptr;
@@ -644,13 +675,13 @@ static void ggml_cuda_mul_mat_soa_gemm_run(ggml_backend_cuda_context & ctx, cons
 
     dim3 grid((M / SOA_GEMM_BM) * (N / SOA_GEMM_BN), S);
     mmq_soa_gemm_kernel<GGML_CUDA_SOA_GEMM_PLANT><<<grid, SOA_GEMM_NTHREADS, SOA_GEMM_SMEM_BYTES, stream>>>(
-        (const char *) src0->data, xq, xd, S == 1 ? y : ws, M, N, K, S, row_bytes, soa_gemm_wfast_max_k(ctx.device));
+        (const char *) src0->data, xq, xd, S == 1 ? y : ws, M, m_valid, N, K, S, row_bytes, soa_gemm_wfast_max_k(ctx.device));
     CUDA_CHECK(cudaGetLastError());
 
     if (S > 1) {
-        const size_t mn4 = (size_t) M * N / 4;
+        const size_t mn4 = (size_t) m_valid * N / 4;
         mmq_soa_reduce<<<(unsigned) ((mn4 + 255) / 256), 256, 0, stream>>>(
-            (const float4 *) ws, (float4 *) y, mn4, S);
+            (const float4 *) ws, (float4 *) y, mn4, (size_t) M * N / 4, S);
         CUDA_CHECK(cudaGetLastError());
     }
 }
@@ -686,19 +717,21 @@ void ggml_cuda_mul_mat_soa_gemm(ggml_backend_cuda_context & ctx, const ggml_tens
         GGML_ASSERT(xq_a.ptr != nullptr);
         for (int m0 = 0; m0 < M; m0 += SOA_GEMM_SLICE_M) {
             const int Ms = std::min(SOA_GEMM_SLICE_M, M - m0);
+            const int Msp = (int) soa_gemm_pad_m(Ms);
             int8_t * xq = xq_a.ptr;
-            float  * xd = (float *) (xq + (size_t) Ms * K);
-            quantize_row_q8_x_fxb<false><<<dim3((unsigned) Ms, (unsigned) ((K / 32 + 31) / 32)), 256, 0, stream>>>(
-                (const float *) src1->data + (size_t) m0 * K, xq, xd, K, Ms);
+            float  * xd = (float *) (xq + (size_t) Msp * K);
+            quantize_row_q8_x_fxb<false><<<dim3((unsigned) Msp, (unsigned) ((K / 32 + 31) / 32)), 256, 0, stream>>>(
+                (const float *) src1->data + (size_t) m0 * K, xq, xd, K, Msp, Ms);
             CUDA_CHECK(cudaGetLastError());
-            ggml_cuda_mul_mat_soa_gemm_run(ctx, src0, (float *) dst->data + (size_t) m0 * N, xq, xd, Ms,
+            ggml_cuda_mul_mat_soa_gemm_run(ctx, src0, (float *) dst->data + (size_t) m0 * N, xq, xd, Msp, Ms,
                                            soa_gemm_split_m(M), N, K, row_bytes, nsm, stream);
         }
         return;
     }
 
     auto & sq = ctx.soa_x_quant;
-    const size_t x_bytes = (size_t) M * K + (size_t) M * (K / 32) * sizeof(float);
+    const int Mp = (int) soa_gemm_pad_m(M);
+    const size_t x_bytes = (size_t) Mp * K + (size_t) Mp * (K / 32) * sizeof(float);
     const bool cache_candidate = src1->op != GGML_OP_NONE && src1->buffer != nullptr &&
         ctx.curr_stream_no == 0 && !ctx.mul_mat_id_fallback_active;
     bool shared_quant_hit = false;
@@ -733,20 +766,20 @@ void ggml_cuda_mul_mat_soa_gemm(ggml_backend_cuda_context & ctx, const ggml_tens
     if (!shared_quant_hit && !shared_quant_publish) {
         ggml_cuda_pool_alloc<int8_t> xq_a(ctx.pool(), x_bytes);
         xq = xq_a.ptr;
-        xd = (float *) (xq + (size_t) M * K);
+        xd = (float *) (xq + (size_t) Mp * K);
         GGML_ASSERT(xq != nullptr);
-        quantize_row_q8_x_fxb<false><<<dim3((unsigned) M, (unsigned) ((K / 32 + 31) / 32)), 256, 0, stream>>>(
-            (const float *) src1->data, xq, xd, K, M);
+        quantize_row_q8_x_fxb<false><<<dim3((unsigned) Mp, (unsigned) ((K / 32 + 31) / 32)), 256, 0, stream>>>(
+            (const float *) src1->data, xq, xd, K, Mp, M);
         CUDA_CHECK(cudaGetLastError());
-        ggml_cuda_mul_mat_soa_gemm_run(ctx, src0, (float *) dst->data, xq, xd, M, M, N, K, row_bytes, nsm, stream);
+        ggml_cuda_mul_mat_soa_gemm_run(ctx, src0, (float *) dst->data, xq, xd, Mp, M, soa_gemm_split_m(M), N, K, row_bytes, nsm, stream);
         return;
     }
 
     xq = (int8_t *) sq.buffer;
-    xd = (float *) (xq + (size_t) M * K);
+    xd = (float *) (xq + (size_t) Mp * K);
     if (shared_quant_publish) {
-        quantize_row_q8_x_fxb<false><<<dim3((unsigned) M, (unsigned) ((K / 32 + 31) / 32)), 256, 0, stream>>>(
-            (const float *) src1->data, xq, xd, K, M);
+        quantize_row_q8_x_fxb<false><<<dim3((unsigned) Mp, (unsigned) ((K / 32 + 31) / 32)), 256, 0, stream>>>(
+            (const float *) src1->data, xq, xd, K, Mp, M);
         CUDA_CHECK(cudaGetLastError());
         sq.src1       = src1;
         sq.src1_data  = src1->data;
@@ -754,7 +787,7 @@ void ggml_cuda_mul_mat_soa_gemm(ggml_backend_cuda_context & ctx, const ggml_tens
         sq.ne11       = M;
         sq.generation = ctx.soa_x_quant_generation;
     }
-    ggml_cuda_mul_mat_soa_gemm_run(ctx, src0, (float *) dst->data, xq, xd, M, M, N, K, row_bytes, nsm, stream);
+    ggml_cuda_mul_mat_soa_gemm_run(ctx, src0, (float *) dst->data, xq, xd, Mp, M, soa_gemm_split_m(M), N, K, row_bytes, nsm, stream);
 }
 
 // Pair arm (gate/up on one shared input): the caller owns the X quantization so both
@@ -769,21 +802,22 @@ void ggml_cuda_mul_mat_soa_gemm_pair(ggml_backend_cuda_context & ctx, const ggml
     cudaStream_t stream = ctx.stream();
     const int nsm = ggml_cuda_info().devices[ctx.device].nsm;
 
-    const int64_t Mslice = std::min<int64_t>(M, SOA_GEMM_SLICE_M);
+    const int64_t Mslice = soa_gemm_split_m(M);
     ggml_cuda_pool_alloc<int8_t> xq_a(ctx.pool(), (size_t) Mslice * K + (size_t) Mslice * (K / 32) * sizeof(float));
     GGML_ASSERT(xq_a.ptr != nullptr);
     const int64_t N1 = w_first->ne[1], N2 = w_second->ne[1];
     for (int64_t m0 = 0; m0 < M; m0 += SOA_GEMM_SLICE_M) {
         const int64_t Ms = std::min<int64_t>(SOA_GEMM_SLICE_M, M - m0);
+        const int64_t Msp = soa_gemm_pad_m(Ms);
         int8_t * xq = xq_a.ptr;
-        float  * xd = (float *) (xq + (size_t) Ms * K);
-        quantize_row_q8_x_fxb<false><<<dim3((unsigned) Ms, (unsigned) ((K / 32 + 31) / 32)), 256, 0, stream>>>(
-            (const float *) input->data + (size_t) m0 * K, xq, xd, (int) K, (int) Ms);
+        float  * xd = (float *) (xq + (size_t) Msp * K);
+        quantize_row_q8_x_fxb<false><<<dim3((unsigned) Msp, (unsigned) ((K / 32 + 31) / 32)), 256, 0, stream>>>(
+            (const float *) input->data + (size_t) m0 * K, xq, xd, (int) K, (int) Msp, (int) Ms);
         CUDA_CHECK(cudaGetLastError());
 
-        ggml_cuda_mul_mat_soa_gemm_run(ctx, w_first, (float *) first->data + (size_t) m0 * N1, xq, xd, (int) Ms,
+        ggml_cuda_mul_mat_soa_gemm_run(ctx, w_first, (float *) first->data + (size_t) m0 * N1, xq, xd, (int) Msp, (int) Ms,
                                        soa_gemm_split_m(M), (int) N1, (int) K, (size_t) K / 32 * 34, nsm, stream);
-        ggml_cuda_mul_mat_soa_gemm_run(ctx, w_second, (float *) second->data + (size_t) m0 * N2, xq, xd, (int) Ms,
+        ggml_cuda_mul_mat_soa_gemm_run(ctx, w_second, (float *) second->data + (size_t) m0 * N2, xq, xd, (int) Msp, (int) Ms,
                                        soa_gemm_split_m(M), (int) N2, (int) K, (size_t) K / 32 * 34, nsm, stream);
     }
 }
@@ -794,8 +828,10 @@ bool ggml_cuda_soa_gemm_ffn_ok(const ggml_tensor * w_gate, const ggml_tensor * w
     }
     // The dual tile accumulates the whole K in one CTA, which equals the separate gate / up
     // GEMMs only where those run unsplit (S == 1) at this batch's split row count.
-    const int nsm = ggml_cuda_info().devices[ggml_cuda_get_device()].nsm;
-    return mmq_soa_gemm_choose_split(soa_gemm_split_m(ne11), (int) w_gate->ne[1], (int) w_gate->ne[0], nsm) == 1;
+    const int device = ggml_cuda_get_device();
+    const int nsm = ggml_cuda_info().devices[device].nsm;
+    const int split_m = soa_gemm_split_m(ne11);
+    return mmq_soa_gemm_choose_split(split_m, (int) w_gate->ne[1], (int) w_gate->ne[0], nsm, soa_gemm_fold_bw(device, split_m)) == 1;
 }
 
 // FFN arm (gate/up pair + GLU(swiglu) + ffn_down): one dual-tile GEMM computes gate and up for
@@ -811,7 +847,7 @@ void ggml_cuda_mul_mat_soa_gemm_ffn(ggml_backend_cuda_context & ctx, const ggml_
     const int64_t F = w_gate->ne[1];             // FFN width (ffn_down K)
     const int64_t N = w_down->ne[1];
     GGML_ASSERT(w_gate->ne[0] == K && w_up->ne[0] == K && w_up->ne[1] == F && w_down->ne[0] == F);
-    GGML_ASSERT(F % SOA_DUAL_BN == 0 && M % SOA_GEMM_BM == 0);
+    GGML_ASSERT(F % SOA_DUAL_BN == 0);
 
     cudaStream_t stream = ctx.stream();
     const int nsm = ggml_cuda_info().devices[ctx.device].nsm;
@@ -820,7 +856,7 @@ void ggml_cuda_mul_mat_soa_gemm_ffn(ggml_backend_cuda_context & ctx, const ggml_
     // The whole input is quantized (one fixture-B image per slice) before any ffn_down write:
     // the allocator may place ffn_down's output over the input, which the down GEMM of an
     // earlier slice would otherwise overwrite before a later slice reads it.
-    const int64_t Mslice = std::min<int64_t>(M, SOA_GEMM_SLICE_M);
+    const int64_t Mslice = soa_gemm_split_m(M);
     const size_t x_slice_bytes = (size_t) Mslice * K + (size_t) Mslice * (K / 32) * sizeof(float);
     const int64_t n_slices = (M + SOA_GEMM_SLICE_M - 1) / SOA_GEMM_SLICE_M;
     ggml_cuda_pool_alloc<int8_t> xq_a(ctx.pool(), x_slice_bytes * n_slices);
@@ -829,27 +865,30 @@ void ggml_cuda_mul_mat_soa_gemm_ffn(ggml_backend_cuda_context & ctx, const ggml_
     GGML_ASSERT(hq_a.ptr != nullptr);
     for (int64_t m0 = 0; m0 < M; m0 += SOA_GEMM_SLICE_M) {
         const int64_t Ms = std::min<int64_t>(SOA_GEMM_SLICE_M, M - m0);
+        const int64_t Msp = soa_gemm_pad_m(Ms);
         int8_t * xq = xq_a.ptr + (m0 / SOA_GEMM_SLICE_M) * x_slice_bytes;
-        quantize_row_q8_x_fxb<false><<<dim3((unsigned) Ms, (unsigned) ((K / 32 + 31) / 32)), 256, 0, stream>>>(
-            (const float *) input->data + (size_t) m0 * K, xq, (float *) (xq + (size_t) Ms * K), (int) K, (int) Ms);
+        quantize_row_q8_x_fxb<false><<<dim3((unsigned) Msp, (unsigned) ((K / 32 + 31) / 32)), 256, 0, stream>>>(
+            (const float *) input->data + (size_t) m0 * K, xq, (float *) (xq + (size_t) Msp * K), (int) K, (int) Msp, (int) Ms);
         CUDA_CHECK(cudaGetLastError());
     }
 
     CUDA_SET_SHARED_MEMORY_LIMIT((mmq_soa_gemm_kernel<GGML_CUDA_SOA_GEMM_PLANT, true>), SOA_GEMM_SMEM_BYTES);
     for (int64_t m0 = 0; m0 < M; m0 += SOA_GEMM_SLICE_M) {
         const int64_t Ms = std::min<int64_t>(SOA_GEMM_SLICE_M, M - m0);
+        const int64_t Msp = soa_gemm_pad_m(Ms);
         const int8_t * xq = xq_a.ptr + (m0 / SOA_GEMM_SLICE_M) * x_slice_bytes;
-        const float  * xd = (const float *) (xq + (size_t) Ms * K);
+        const float  * xd = (const float *) (xq + (size_t) Msp * K);
         int8_t * hq = hq_a.ptr;
-        float  * hd = (float *) (hq + (size_t) Ms * F);
+        float  * hd = (float *) (hq + (size_t) Msp * F);
 
-        dim3 grid((unsigned) ((Ms / SOA_GEMM_BM) * (F / SOA_DUAL_BN)), 1);
+        // padding rows have q = 0, d = 0, so their emitted swiglu rows are q = 0, d = 0 as well
+        dim3 grid((unsigned) ((Msp / SOA_GEMM_BM) * (F / SOA_DUAL_BN)), 1);
         mmq_soa_gemm_kernel<GGML_CUDA_SOA_GEMM_PLANT, true><<<grid, SOA_GEMM_NTHREADS, SOA_GEMM_SMEM_BYTES, stream>>>(
-            (const char *) w_gate->data, xq, xd, nullptr, (int) Ms, (int) F, (int) K, 1, row_bytes,
+            (const char *) w_gate->data, xq, xd, nullptr, (int) Msp, (int) Msp, (int) F, (int) K, 1, row_bytes,
             soa_gemm_wfast_max_k(ctx.device), (const char *) w_up->data, hq, hd);
         CUDA_CHECK(cudaGetLastError());
 
-        ggml_cuda_mul_mat_soa_gemm_run(ctx, w_down, (float *) dst->data + (size_t) m0 * N, hq, hd, (int) Ms,
+        ggml_cuda_mul_mat_soa_gemm_run(ctx, w_down, (float *) dst->data + (size_t) m0 * N, hq, hd, (int) Msp, (int) Ms,
                                        soa_gemm_split_m(M), (int) N, (int) F, (size_t) F / 32 * 34, nsm, stream);
     }
 }
@@ -873,18 +912,19 @@ void ggml_cuda_mul_mat_soa_gemm_swiglu(ggml_backend_cuda_context & ctx, const gg
     cudaStream_t stream = ctx.stream();
     const int nsm = ggml_cuda_info().devices[ctx.device].nsm;
 
-    const int Mslice = std::min(M, SOA_GEMM_SLICE_M);
+    const int Mslice = soa_gemm_split_m(M);
     ggml_cuda_pool_alloc<int8_t> xq_a(ctx.pool(), (size_t) Mslice * K + (size_t) Mslice * (K / 32) * sizeof(float));
     GGML_ASSERT(xq_a.ptr != nullptr);
     for (int m0 = 0; m0 < M; m0 += SOA_GEMM_SLICE_M) {
         const int Ms = std::min(SOA_GEMM_SLICE_M, M - m0);
+        const int Msp = (int) soa_gemm_pad_m(Ms);
         int8_t * xq = xq_a.ptr;
-        float  * xd = (float *) (xq + (size_t) Ms * K);
-        quantize_row_q8_x_fxb<true><<<dim3((unsigned) Ms, (unsigned) ((K / 32 + 31) / 32)), 256, 0, stream>>>(
-            (const float *) gate->data + (size_t) m0 * K, xq, xd, K, Ms, (const float *) up->data + (size_t) m0 * K);
+        float  * xd = (float *) (xq + (size_t) Msp * K);
+        quantize_row_q8_x_fxb<true><<<dim3((unsigned) Msp, (unsigned) ((K / 32 + 31) / 32)), 256, 0, stream>>>(
+            (const float *) gate->data + (size_t) m0 * K, xq, xd, K, Msp, Ms, (const float *) up->data + (size_t) m0 * K);
         CUDA_CHECK(cudaGetLastError());
 
-        ggml_cuda_mul_mat_soa_gemm_run(ctx, src0, (float *) dst->data + (size_t) m0 * N, xq, xd, Ms,
+        ggml_cuda_mul_mat_soa_gemm_run(ctx, src0, (float *) dst->data + (size_t) m0 * N, xq, xd, Msp, Ms,
                                        soa_gemm_split_m(M), N, K, row_bytes, nsm, stream);
     }
 }

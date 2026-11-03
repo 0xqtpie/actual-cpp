@@ -1,4 +1,4 @@
-// soa.cuh - Q8_0 structure-of-arrays weight layout for sm_120.
+// soa.cuh - Q8_0 structure-of-arrays weight layout for GB10 and sm_120.
 //
 // A repacked Q8_0 tensor keeps its base pointer, its number of rows and its byte count,
 // but each row r (span 34*kb bytes, kb = K/32 blocks) is permuted in place:
@@ -16,10 +16,12 @@
 // The repack is lazy: the MUL_MAT readers that understand the layout (MMVQ, MMQ, the SoA
 // GEMM) repack a weight on first use. Only base tensors in USAGE_WEIGHTS CUDA buffers are
 // eligible, MUL_MAT_ID never repacks, and the repack is refused while the stream captures.
-// GET_ROWS reads the SoA layout directly. Every other compute op that meets a repacked
-// tensor aborts (ggml_cuda_soa_check_srcs). Host byte paths convert: get_tensor returns
-// GGUF bytes, a write of the whole tensor clears the mark, a partial write restores GGUF
-// bytes on the device first, and raw device copies refuse so callers fall back to those.
+// GET_ROWS reads the SoA layout directly. Every other compute op that writes or reads a
+// repacked tensor first restores its GGUF bytes and pins it to GGUF, so a weight that graphs
+// mutate is not repacked again (ggml_cuda_soa_restore_operands). Host byte paths convert:
+// get_tensor returns GGUF bytes, a write of the whole tensor clears the mark, a partial write
+// restores GGUF bytes on the device first, and raw device copies refuse so callers fall back
+// to those.
 //
 // The mark is a sentinel stored in ggml_tensor::extra, which the CUDA backend in this tree
 // never otherwise uses (there is no multi-GPU split buffer here).
@@ -33,8 +35,9 @@
 
 #include "common.cuh"
 
-// True when GGML_CUDA_Q8_0_SOA is set, there is exactly one CUDA device, its cc is 1200
-// (sm_120) or 1210 (GB10) and the build is CUDA (not HIP/MUSA) without forced cuBLAS. Cached.
+// True when there is exactly one CUDA device, the build is CUDA (not HIP/MUSA) without forced
+// cuBLAS and has an sm_80+ image for it, and the device is GB10 (cc 1210, default on; off with
+// GGML_CUDA_Q8_0_SOA=0/off/false) or sm_120 (cc 1200, opt-in with any other non-empty value). Cached.
 bool ggml_cuda_q8_0_soa_enabled();
 
 void ggml_cuda_soa_count(ggml_backend_cuda_context & ctx, ggml_cuda_soa_counter c, int64_t n = 1);
@@ -64,8 +67,10 @@ bool ggml_cuda_soa_ensure_same(ggml_backend_cuda_context & ctx, const ggml_tenso
 int ggml_cuda_soa_prepare_reader(ggml_backend_cuda_context & ctx, const ggml_tensor * src0,
         const ggml_tensor * gate, const ggml_tensor * ids);
 
-// Aborts when a compute op that cannot read the SoA layout has a repacked source.
-void ggml_cuda_soa_check_srcs(const ggml_tensor * node);
+// For a compute op that cannot read the SoA layout: restores GGUF bytes in every repacked
+// tensor that node writes (dst or its view base) or reads (src), stream-ordered, and pins
+// those tensors to GGUF. Aborts while the stream captures.
+void ggml_cuda_soa_restore_operands(ggml_backend_cuda_context & ctx, const ggml_tensor * node);
 
 // Host read of a repacked tensor: copies the n_copies ranges [offset + i*stride_tensor, +size)
 // of t's GGUF bytes (offset relative to t->data) to data + i*stride_data. Only the rows

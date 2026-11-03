@@ -89,6 +89,7 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
+#include <cctype>
 #include <string>
 #include <vector>
 
@@ -788,7 +789,7 @@ static void ggml_backend_cuda_buffer_free_buffer(ggml_backend_buffer_t buffer) {
 }
 
 // ---------------------------------------------------------------------------
-// Q8_0 SoA weight repack (sm_120), see soa.cuh.
+// Q8_0 SoA weight repack (sm_120 and GB10), see soa.cuh.
 
 static bool ggml_backend_buffer_is_cuda(ggml_backend_buffer_t buffer);
 
@@ -829,15 +830,25 @@ bool ggml_cuda_q8_0_soa_enabled() {
     return false;
 #else
     static const bool cached = []() {
-        const char * env = getenv("GGML_CUDA_Q8_0_SOA");
-        if (env == nullptr || std::atoi(env) == 0) {
-            return false;
+        // -1: unset or empty (device default), 0: "0", "off" or "false" (any case), 1: any other value
+        int forced = -1;
+        if (const char * env = getenv("GGML_CUDA_Q8_0_SOA"); env != nullptr && env[0] != '\0') {
+            std::string v = env;
+            for (char & c : v) {
+                c = (char) std::tolower((unsigned char) c);
+            }
+            forced = v == "0" || v == "off" || v == "false" ? 0 : 1;
         }
-        if (ggml_backend_cuda_get_device_count() != 1) {
+        if (forced == 0 || ggml_backend_cuda_get_device_count() != 1) {
             return false;
         }
         const int cc = ggml_cuda_info().devices[0].cc;
-        return GGML_CUDA_CC_IS_NVIDIA(cc) && (cc == GGML_CUDA_CC_BLACKWELL || cc == GGML_CUDA_CC_DGX_SPARK);
+        // cp_async_available: the build has an image with the SoA kernel bodies (sm_80+ SASS or PTX) for this device
+        if (!cp_async_available(cc)) {
+            return false;
+        }
+        // default on GB10 only; sm_120 stays opt-in
+        return cc == GGML_CUDA_CC_DGX_SPARK || (forced == 1 && cc == GGML_CUDA_CC_BLACKWELL);
     }();
     return cached;
 #endif
@@ -854,11 +865,15 @@ static bool ggml_cuda_soa_stream_capturing(cudaStream_t stream) {
 #endif
 }
 
+#define GGML_CUDA_SOA_MARK   ((void *) 1)
+// A graph op other than MUL_MAT/GET_ROWS wrote or read the tensor: it keeps GGUF bytes for good.
+#define GGML_CUDA_SOA_PINNED ((void *) 2)
+
 static bool ggml_cuda_soa_eligible(const ggml_tensor * t) {
     if (!ggml_cuda_q8_0_soa_enabled()) {
         return false;
     }
-    if (t->type != GGML_TYPE_Q8_0 || t->view_src != nullptr || !ggml_is_contiguous(t)) {
+    if (t->type != GGML_TYPE_Q8_0 || t->view_src != nullptr || !ggml_is_contiguous(t) || t->extra == GGML_CUDA_SOA_PINNED) {
         return false;
     }
     if (t->buffer == nullptr || !ggml_backend_buffer_is_cuda(t->buffer) ||
@@ -873,8 +888,6 @@ static bool ggml_cuda_soa_eligible(const ggml_tensor * t) {
     }
     return true;
 }
-
-#define GGML_CUDA_SOA_MARK ((void *) 1)
 
 bool ggml_cuda_soa_base_marked(const ggml_tensor * t) {
     const ggml_tensor * base = t->view_src ? t->view_src : t;
@@ -1007,16 +1020,33 @@ int ggml_cuda_soa_prepare_reader(ggml_backend_cuda_context & ctx, const ggml_ten
     return soa ? (int) (src0->ne[0] / 32) : 0;
 }
 
-void ggml_cuda_soa_check_srcs(const ggml_tensor * node) {
-    if (ggml_cuda_soa_base_marked(node)) {
-        GGML_ABORT("%s: %s node '%s' writes into '%s', which holds Q8_0 SoA-repacked bytes",
-                   __func__, ggml_op_desc(node), node->name, (node->view_src ? node->view_src : node)->name);
+static void ggml_cuda_soa_restore_gguf(ggml_backend_cuda_context & ctx, const ggml_tensor * node, const ggml_tensor * t) {
+    ggml_tensor * base = t->view_src ? t->view_src : const_cast<ggml_tensor *>(t);
+    if (base->extra != GGML_CUDA_SOA_MARK) {
+        return;
     }
+    cudaStream_t stream = ctx.stream();
+    // Not expected: a layout change bumps the epoch, so the graph that meets a repacked
+    // tensor runs eagerly before it is captured again.
+    if (ggml_cuda_soa_stream_capturing(stream)) {
+        GGML_ABORT("%s: %s node '%s' accesses '%s', which holds Q8_0 SoA-repacked bytes, during CUDA graph capture",
+                   __func__, ggml_op_desc(node), node->name, base->name);
+    }
+    const int kb = (int) (base->ne[0] / 32);
+    unpack_q8_0_soa_kernel<<<(unsigned) base->ne[1], 256, (size_t) kb * 34, stream>>>((char *) base->data, kb);
+    CUDA_CHECK(cudaGetLastError());
+    // As in ggml_cuda_soa_ensure: other streams and contexts read the weight only after the
+    // in-place permutation has finished.
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    base->extra = GGML_CUDA_SOA_PINNED;
+    ggml_cuda_soa_epoch.fetch_add(1, std::memory_order_relaxed);
+}
+
+void ggml_cuda_soa_restore_operands(ggml_backend_cuda_context & ctx, const ggml_tensor * node) {
+    ggml_cuda_soa_restore_gguf(ctx, node, node);
     for (int i = 0; i < GGML_MAX_SRC; ++i) {
-        const ggml_tensor * src = node->src[i];
-        if (src && ggml_cuda_soa_base_marked(src)) {
-            GGML_ABORT("%s: %s node '%s' reads '%s', which holds Q8_0 SoA-repacked bytes; "
-                       "only MUL_MAT and GET_ROWS read that layout", __func__, ggml_op_desc(node), node->name, src->name);
+        if (node->src[i]) {
+            ggml_cuda_soa_restore_gguf(ctx, node, node->src[i]);
         }
     }
 }
@@ -2431,7 +2461,7 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
 
     // Lazy Q8_0 SoA repack, only when an arm below that reads the SoA layout will run
-    // (MMVQ, MMQ, the SoA GEMM). The repack refuses everything but single-GPU sm_120
+    // (MMVQ, MMQ, the SoA GEMM). The repack refuses everything but single-GPU sm_120/GB10
     // contiguous 2-D Q8_0 weight tensors with K % 256 == 0.
     const bool use_mmvq = ggml_cuda_should_use_mmvq(src0->type, cc, ne11);
     const bool use_mmq  = ggml_cuda_should_use_mmq(src0->type, cc, ne11, /*n_experts =*/ 0,
@@ -2440,7 +2470,7 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         ggml_cuda_soa_ensure(ctx, src0);
     }
 
-    // SoA GEMM (sm_120 prefill): Q8_0 SoA-repacked weight at prefill-size ubatches.
+    // SoA GEMM (sm_120 and GB10 prefill): Q8_0 SoA-repacked weight at prefill-size ubatches.
     // Not bitwise (same int8 dots as MMQ, different fp32 rounding points); every
     // other case keeps MMQ. Capture-safe exactly like the MMQ arm it replaces: the quantize,
     // GEMM and reduce launches are pure functions of the input pointers, and the repack
@@ -2694,7 +2724,7 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             case GGML_OP_GET_ROWS:
                 break;
             default:
-                ggml_cuda_soa_check_srcs(dst);
+                ggml_cuda_soa_restore_operands(ctx, dst);
                 break;
         }
     }
@@ -4487,7 +4517,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         }
     }
 
-    // Q8_0 SoA FFN arm (sm_120 prefill): gate/up MUL_MAT pair -> GLU(swiglu) -> ffn_down, where
+    // Q8_0 SoA FFN arm (sm_120 and GB10 prefill): gate/up MUL_MAT pair -> GLU(swiglu) -> ffn_down, where
     // the pair is SoA-eligible and the SoA swiglu arm would serve ffn_down. One dual-tile GEMM
     // computes gate and up for the same columns and emits ffn_down's X image, then ffn_down
     // runs on it; gate, up and the GLU output are never materialized, so they must have no
@@ -4617,7 +4647,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 eligible(node) && eligible(second) && !overlaps_input(node) && !overlaps_input(second) &&
                 ggml_can_fuse_subgraph(cgraph, i, {GGML_OP_MUL_MAT, GGML_OP_MUL_MAT}, {i, i + 1}) &&
                 ggml_cuda_check_fusion_memory_ranges(cgraph, i, 2, out_nodes, 2)) {
-            // SoA-GEMM pair arm (sm_120 prefill): both weights shape-eligible for the
+            // SoA-GEMM pair arm (sm_120 and GB10 prefill): both weights shape-eligible for the
             // fixture-B GEMM -> repack now (lazy repack has not run yet on the fusion
             // path) and serve the pair from the SoA GEMM, X quantized once for the shared
             // input. Otherwise the MMQ pair fusion keeps the pair (runnable twin).
@@ -4638,7 +4668,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     if (ggml_cuda_swiglu_down_fusable(cuda_ctx, cgraph, i)) {
         ggml_tensor * mm = cgraph->nodes[i + 1];
         const ggml_tensor * weight = mm->src[0];
-        // SoA-GEMM swiglu arm (sm_120 prefill): ffn_down shape-eligible for the
+        // SoA-GEMM swiglu arm (sm_120 and GB10 prefill): ffn_down shape-eligible for the
         // fixture-B GEMM -> repack now and serve GLU(swiglu) -> down from the SoA GEMM,
         // silu(gate)*up folded into the X quantizer with the fused MMQ path's math.
         // Otherwise the MMQ swiglu fusion keeps the pair (runnable twin).
@@ -7110,6 +7140,24 @@ static int64_t ggml_backend_cuda_soa_counter(ggml_backend_t backend, const char 
     return -1;
 }
 
+// Test hook (test-backend-ops): 1 when a t-token batch on a Q8_0 weight of n rows by k columns takes the SoA
+// GEMM on this backend's device (ggml_cuda_soa_gemm_shape_ok), 0 when it does not, -1 when the SoA path is
+// disabled or the backend is not CUDA.
+static int64_t ggml_backend_cuda_soa_gemm_takes(ggml_backend_t backend, int64_t n, int64_t k, int64_t t) {
+    if (!ggml_cuda_q8_0_soa_enabled() || !ggml_backend_is_cuda(backend)) {
+        return -1;
+    }
+    const ggml_backend_cuda_context * ctx = (const ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_set_device(ctx->device);
+    ggml_tensor w = {};
+    w.type = GGML_TYPE_Q8_0;
+    w.ne[0] = k;
+    w.ne[1] = n;
+    w.ne[2] = 1;
+    w.ne[3] = 1;
+    return ggml_cuda_soa_gemm_shape_ok(&w, t) ? 1 : 0;
+}
+
 // Test hook (test-backend-ops): how often ggml_cuda_mul_mat took MMQ ("mmq"), the fused Q4_K/Q6_K GEMM ran
 // ("kqf16") and cuBLAS dequantized a quantized weight ("dequant") on this backend. "gb10" is 1 on GB10 and
 // "kqf16_on" is 1 when the fused GEMM is enabled for the device; -1 when the backend is not CUDA or the name is unknown.
@@ -7138,6 +7186,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     GGML_UNUSED(reg);
     if (strcmp(name, "ggml_backend_cuda_soa_counter") == 0) {
         return (void *)ggml_backend_cuda_soa_counter;
+    }
+    if (strcmp(name, "ggml_backend_cuda_soa_gemm_takes") == 0) {
+        return (void *)ggml_backend_cuda_soa_gemm_takes;
     }
     if (strcmp(name, "ggml_backend_cuda_kq_route_counter") == 0) {
         return (void *)ggml_backend_cuda_kq_route_counter;

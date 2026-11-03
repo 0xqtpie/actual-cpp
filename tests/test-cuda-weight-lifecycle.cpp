@@ -149,6 +149,25 @@ int main(int argc, char ** argv) {
         ggml_build_forward_expand(candidate.graph, candidate.output);
         compare(candidate, reference, a, b, "graph writes weights");
     }
+    {
+        fixture candidate(a, 128, 256, 512, true);
+        fixture reference(a, 128, 256, 512, false);
+        fixture sink(a, 128, 256, 512, false);
+        auto data = weights(128, 256, 4);
+        ggml_backend_tensor_set(candidate.weights, data.data(), 0, data.size());
+        ggml_backend_tensor_set(reference.weights, data.data(), 0, data.size());
+        compare(candidate, reference, a, b, "before graph read");
+        auto dequant = ggml_view_2d(candidate.compute_ctx, sink.input, 256, 128, sink.input->nb[1], 0);
+        auto copy = ggml_cpy(candidate.compute_ctx, candidate.weights, dequant);
+        candidate.graph = ggml_new_graph(candidate.compute_ctx);
+        ggml_build_forward_expand(candidate.graph, copy);
+        ggml_build_forward_expand(candidate.graph, candidate.output);
+        compare(candidate, reference, a, b, "graph reads weights");
+        std::vector<float> expected(128*256), actual(128*256);
+        ggml_get_type_traits(GGML_TYPE_Q8_0)->to_float(data.data(), expected.data(), expected.size());
+        ggml_backend_tensor_get(dequant, actual.data(), 0, actual.size()*sizeof(float));
+        GGML_ASSERT(actual == expected);
+    }
     if (pressure) {
         fixture candidate(a, 128, 256, 512, true);
         fixture reference(a, 128, 256, 512, false);
@@ -186,5 +205,5 @@ int main(int argc, char ** argv) {
     }
     ggml_backend_free(b);
     ggml_backend_free(a);
-    printf("PASS: %d lifecycle/fallback cases\n", pressure ? 38 : 35);
+    printf("PASS: %d lifecycle/fallback cases\n", pressure ? 40 : 37);
 }
