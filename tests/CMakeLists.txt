@@ -514,6 +514,25 @@ if (GGML_CUDA)
     llama_test(test-backend-ops NAME test-backend-ops-cuda-q8soa-min-ne11
                ARGS test -b CUDA0 -o MUL_MAT -p "^n=5120,k=5120,t=(64|300)$")
     set_tests_properties(test-backend-ops-cuda-q8soa-min-ne11 PROPERTIES ENVIRONMENT GGML_CUDA_Q8_0_SOA_GEMM_MIN_NE11=1)
+    # the GDN, conv-state and gated-norm cases at the default environment, where GB10 runs the tensor-core GDN kernels
+    # (gdn_rows), the conv-state prefill fusion and the fused RMS norm + SiLU gate projection; the plain
+    # test-backend-ops ctest is excluded there
+    llama_test(test-backend-ops NAME test-backend-ops-cuda-gdn
+               ARGS test -b CUDA0 -o GATED_DELTA_NET,GDN_LAYOUT_EXACT,SSM_CONV_STATE,CONV_CHAIN_EXACT,SSM_CONV)
+    set_tests_properties(test-backend-ops-cuda-gdn PROPERTIES ENVIRONMENT_MODIFICATION
+        "GGML_CUDA_GDN_MMA=unset:;GGML_CUDA_GDN_ROWS=unset:;GGML_CUDA_DISABLE_FUSION=unset:")
+    llama_test(test-backend-ops NAME test-backend-ops-cuda-rms-silu
+               ARGS test -b CUDA0 -o MUL,ADD -p "^rms_silu_projection,")
+    set_tests_properties(test-backend-ops-cuda-rms-silu PROPERTIES ENVIRONMENT_MODIFICATION
+        "GGML_CUDA_DISABLE_FUSION=unset:")
+    # the fp32 chunked/recurrent GDN kernels, the reference twin GB10 no longer runs by default
+    llama_test(test-backend-ops NAME test-backend-ops-cuda-gdn-mma-off
+               ARGS test -b CUDA0 -o GATED_DELTA_NET)
+    set_tests_properties(test-backend-ops-cuda-gdn-mma-off PROPERTIES ENVIRONMENT GGML_CUDA_GDN_MMA=0)
+    # gdn_single<16, 128> on aligned rows, where gdn_rows otherwise runs
+    llama_test(test-backend-ops NAME test-backend-ops-cuda-gdn-rows-off
+               ARGS test -b CUDA0 -o GATED_DELTA_NET,GDN_LAYOUT_EXACT)
+    set_tests_properties(test-backend-ops-cuda-gdn-rows-off PROPERTIES ENVIRONMENT GGML_CUDA_GDN_ROWS=0)
 endif()
 
 if (GGML_RPC)

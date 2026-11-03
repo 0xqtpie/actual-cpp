@@ -25,3 +25,6 @@ void ggml_cuda_op_gated_delta_net_fused(ggml_backend_cuda_context & ctx, ggml_te
 // prompt batches of at least this many tokens take the chunked prefill path, which reads the state without
 // row indirection; the decode-side state gather (ggml-cuda.cu) is refused for them
 #define GGML_CUDA_GDN_CHUNKED_MIN_TOKENS 128
+
+// whether the tensor-core GDN prefill kernels are enabled for a device of compute capability cc (GGML_CUDA_GDN_MMA)
+bool ggml_cuda_gdn_mma_enabled(int cc);

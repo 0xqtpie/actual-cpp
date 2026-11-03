@@ -289,6 +289,89 @@ static __global__ void ssm_conv_state_f32(const ggml_cuda_ssm_conv_state_fusion 
     }
 }
 
+// prefill form of ssm_conv_state_f32: one block per 128 channels x split_n_t tokens, the window of each block
+// (its tokens plus the d_conv-1 before them) read from the cache row and x, same per-output arithmetic
+template <bool apply_silu, size_t split_d_inner, size_t d_conv, int split_n_t>
+static __global__ void ssm_conv_state_long_f32(const ggml_cuda_ssm_conv_state_fusion f, const float * src1_ptr,
+                                               const float * bias_ptr, const int src1_nb1, float * dst_ptr,
+                                               const int dst_nb0, const int dst_nb1, const int64_t n_t) {
+    ggml_cuda_pdl_lc();
+    const float * GGML_CUDA_RESTRICT src1 = src1_ptr;
+    const float * GGML_CUDA_RESTRICT bias = bias_ptr;
+    float       * GGML_CUDA_RESTRICT dst  = dst_ptr;
+    const int     tid  = threadIdx.x;
+    const int     bidy = blockIdx.y;
+    const int     c    = bidy * split_d_inner + tid;
+    const int64_t t0   = (int64_t) blockIdx.z * split_n_t;
+
+    const float * w_block = (const float *) ((const char *) src1 + bidy * split_d_inner * src1_nb1);
+    float *       y_block = (float *) ((char *) dst + bidy * split_d_inner * dst_nb0);
+    const int stride_w = src1_nb1 / sizeof(float);
+    const int stride_y = dst_nb1 / sizeof(float);
+
+    constexpr int window_len = d_conv - 1 + split_n_t;
+    float window[window_len];
+    float w[d_conv] = { 0.0f };
+
+    ggml_cuda_pdl_sync();
+#pragma unroll
+    for (size_t j = 0; j < d_conv; j++) {
+        w[j] = w_block[tid * stride_w + j];
+    }
+    // window index u is concat column t0 + u: columns below d_conv-1 are the cache row, the rest token u-(d_conv-1)
+    const float * row = f.state_src + f.state_rows[0] * f.state_row_stride + c * (int64_t) (d_conv - 1);
+#pragma unroll
+    for (int u = 0; u < window_len; u++) {
+        const int64_t col = t0 + u;
+        const int64_t t   = col - (int64_t) (d_conv - 1);
+        window[u] = col < (int64_t) (d_conv - 1) ? row[col] : (t < n_t ? f.x[t * f.x_stride_t + c * f.x_stride_c] : 0.0f);
+    }
+
+    float b = bias != nullptr ? bias[c] : 0.0f;
+
+#pragma unroll
+    for (int i = 0; i < split_n_t; i++) {
+        if (t0 + i < n_t) {
+            float sumf = 0.0f;
+#pragma unroll
+            for (size_t j = 0; j < d_conv; j++) {
+                sumf += window[i + j] * w[j];
+            }
+            sumf += b;
+            y_block[(t0 + i) * stride_y + tid] = apply_silu ? ggml_cuda_op_silu_single(sumf) : sumf;
+        }
+    }
+
+    // the snapshots may overwrite the cache row read above: only the token-0 block reads it, and each thread
+    // gathers every snapshot of its own channel before writing any
+    if (blockIdx.z != 0) {
+        return;
+    }
+    float v[GGML_CUDA_SSM_CONV_STATE_MAX_SNAP][d_conv - 1];
+#pragma unroll
+    for (int s = 0; s < GGML_CUDA_SSM_CONV_STATE_MAX_SNAP; s++) {
+#pragma unroll
+        for (size_t j = 0; j < d_conv - 1; j++) {
+            v[s][j] = 0.0f;
+            if (s < f.n_snap) {
+                const int64_t col = f.snap_start[s] + (int64_t) j;
+                const int64_t t   = col - (int64_t) (d_conv - 1);
+                v[s][j] = col < (int64_t) (d_conv - 1) ? row[col] : f.x[t * f.x_stride_t + c * f.x_stride_c];
+            }
+        }
+    }
+#pragma unroll
+    for (int s = 0; s < GGML_CUDA_SSM_CONV_STATE_MAX_SNAP; s++) {
+        if (s < f.n_snap) {
+            float * out = f.snap_dst[s] + c * (int64_t) (d_conv - 1);
+#pragma unroll
+            for (size_t j = 0; j < d_conv - 1; j++) {
+                out[j] = v[s][j];
+            }
+        }
+    }
+}
+
 void ggml_cuda_op_ssm_conv_state(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * bias_add_node,
                                  ggml_tensor * silu_dst, const ggml_cuda_ssm_conv_state_fusion & fusion) {
     const struct ggml_tensor * src1 = dst->src[1];  // conv1d.weight
@@ -301,14 +384,29 @@ void ggml_cuda_op_ssm_conv_state(ggml_backend_cuda_context & ctx, ggml_tensor * 
     const int64_t nc  = src1->ne[0];
     const int64_t nr  = dst->src[0]->ne[1];
     const int64_t n_t = out->ne[1];
-    GGML_ASSERT(out->ne[0] == nr && out->ne[2] == 1 && nc == 4 && n_t <= GGML_CUDA_SSM_CONV_STATE_MAX_T);
+    GGML_ASSERT(out->ne[0] == nr && out->ne[2] == 1 && nc == 4);
     GGML_ASSERT(src1->nb[0] == sizeof(float) && out->type == GGML_TYPE_F32);
 
     const int threads = 128;
     GGML_ASSERT(nr % threads == 0);
+    const float * bias_d = fuse_bias ? (const float *) bias->data : nullptr;
+    if (n_t > GGML_CUDA_SSM_CONV_STATE_MAX_T) {
+        constexpr int split_n_t = 32;
+        const dim3 blocks(1, nr / threads, (n_t + split_n_t - 1) / split_n_t);
+        const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks, threads, 0, ctx.stream());
+        if (fuse_silu) {
+            ggml_cuda_kernel_launch(ssm_conv_state_long_f32<true, 128, 4, split_n_t>, launch_params, fusion,
+                                    (const float *) src1->data, bias_d, (int) src1->nb[1], (float *) out->data,
+                                    (int) out->nb[0], (int) out->nb[1], n_t);
+        } else {
+            ggml_cuda_kernel_launch(ssm_conv_state_long_f32<false, 128, 4, split_n_t>, launch_params, fusion,
+                                    (const float *) src1->data, bias_d, (int) src1->nb[1], (float *) out->data,
+                                    (int) out->nb[0], (int) out->nb[1], n_t);
+        }
+        return;
+    }
     const dim3 blocks(1, nr / threads, 1);
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks, threads, 0, ctx.stream());
-    const float * bias_d = fuse_bias ? (const float *) bias->data : nullptr;
     if (fuse_silu) {
         ggml_cuda_kernel_launch(ssm_conv_state_f32<true, 128, 4>, launch_params, fusion, (const float *) src1->data,
                                 bias_d, (int) src1->nb[1], (float *) out->data, (int) out->nb[0], (int) out->nb[1], n_t);

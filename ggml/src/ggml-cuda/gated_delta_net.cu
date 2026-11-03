@@ -952,7 +952,7 @@ static void launch_gated_delta_net(
 
 // on by default on GB10 (DGX Spark), opt-in elsewhere with GGML_CUDA_GDN_MMA=1 (sm_120 included);
 // GGML_CUDA_GDN_MMA=0 keeps the fp32 chunked/recurrent kernels as the reference twin. Unset or empty means default.
-static bool ggml_cuda_gdn_mma_enabled(const int cc) {
+bool ggml_cuda_gdn_mma_enabled(const int cc) {
     static const char * env = getenv("GGML_CUDA_GDN_MMA");
     if (env != nullptr && env[0] != '\0') {
         return atoi(env) != 0;

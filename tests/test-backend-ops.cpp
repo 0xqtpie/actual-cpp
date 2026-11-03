@@ -1164,6 +1164,19 @@ static int64_t cuda_kq_route_counter(ggml_backend_t backend, const char * name) 
     return fn ? fn(backend, name) : -1;
 }
 
+// How often the CUDA graph fusion `name` ran on backend (ggml_backend_cuda_fusion_counter: "ssm_conv_state"; or
+// "gdn_mma_enabled", 1 when the tensor-core GDN kernels are on), or -1 when the backend is not CUDA.
+static int64_t cuda_fusion_counter(ggml_backend_t backend, const char * name) {
+    ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    if (reg == nullptr) {
+        return -1;
+    }
+    using fusion_counter_t = int64_t (*)(ggml_backend_t, const char *);
+    auto fn = (fusion_counter_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_fusion_counter");
+    return fn ? fn(backend, name) : -1;
+}
+
 // Whether a t-token batch on an n x k Q8_0 weight must take the CUDA SoA GEMM: -1 when the backend has no enabled SoA
 // path, otherwise 0 below one 128-token tile on every device, and on GB10 without a GGML_CUDA_Q8_0_SOA_GEMM_*_NE11
 // override the rule the GB10 default ships (from 256 tokens on weights of 2048+ rows, from 2048 below, any t padded to
@@ -1315,6 +1328,11 @@ struct test_case {
     // fused GEMM is enabled: "kqf16" or "mmq"; with it disabled the route must be "mmq". No route ever dequantizes the
     // weight for cuBLAS. nullptr for none; the case is not supported on other devices.
     virtual const char * cuda_kq_route() { return nullptr; }
+    // CUDA graph fusion (cuda_fusion_counter) and how many times it must run on backend1 during this case; nullptr for
+    // none. Not checked off CUDA or with GGML_CUDA_DISABLE_FUSION set.
+    virtual std::pair<const char *, int64_t> cuda_fusion_runs() { return { nullptr, 0 }; }
+    // why backend1 cannot run this case, or nullptr when it can
+    virtual const char * unsupported_reason(ggml_backend_t backend) { GGML_UNUSED(backend); return nullptr; }
     // Metal int8 Q8_0 paths (metal_q8i_counter) that must run on backend1 during this case; not supported
     // when one of them is disabled.
     virtual std::vector<std::string> metal_q8i_paths() { return {}; }
@@ -1484,6 +1502,11 @@ struct test_case {
             return test_status_t::NOT_SUPPORTED;
         }
 
+        if (const char * reason = unsupported_reason(backend1)) {
+            test_result result(ggml_backend_name(backend1), current_op_name, vars(), "test", false, false, reason);
+            print_test_result_locked(output_printer, result);
+            return test_status_t::NOT_SUPPORTED;
+        }
         const std::vector<std::string> required_soa_paths = soa_paths(backend1);
         std::vector<int64_t> soa_before;
         for (const std::string & path : required_soa_paths) {
@@ -1512,6 +1535,11 @@ struct test_case {
             for (int r = 0; r < 3; ++r) {
                 kq_route_before[r] = cuda_kq_route_counter(backend1, kq_route_names[r]);
             }
+        }
+        std::pair<const char *, int64_t> fusion_runs = cuda_fusion_runs();
+        int64_t fusion_before = -1;
+        if (fusion_runs.first != nullptr && getenv("GGML_CUDA_DISABLE_FUSION") == nullptr) {
+            fusion_before = cuda_fusion_counter(backend1, fusion_runs.first);
         }
         const std::vector<std::string> required_q8i_paths = metal_q8i_paths();
         std::vector<int64_t> q8i_before;
@@ -1688,6 +1716,14 @@ struct test_case {
                     printf("[GB10 K-quant route '%s' %s] ", kq_route_names[r], ran ? "ran" : "did not run");
                     soa_ok = false;
                 }
+            }
+        }
+        if (fusion_before >= 0) {
+            const int64_t runs = cuda_fusion_counter(backend1, fusion_runs.first) - fusion_before;
+            if (runs != fusion_runs.second) {
+                printf("[CUDA fusion '%s' ran %lld times, expected %lld] ", fusion_runs.first, (long long) runs,
+                       (long long) fusion_runs.second);
+                soa_ok = false;
             }
         }
         if (tensor_gemm_before >= 0 &&
@@ -4434,16 +4470,19 @@ struct test_gated_delta_net : public test_case {
     const int64_t K; // snapshot slot count: 1 = final-only, >1 = last K states
 
     const bool misaligned_state;
+    const bool misaligned_v; // v rows start 4 bytes past a 16-byte boundary (no 16-byte row copies)
 
     std::string vars() override {
-        return VARS_TO_STR10(type, head_count, head_size, n_seq_tokens, n_seqs, v_repeat, permuted, kda, K, misaligned_state);
+        return VARS_TO_STR11(type, head_count, head_size, n_seq_tokens, n_seqs, v_repeat, permuted, kda, K, misaligned_state, misaligned_v);
     }
 
     test_gated_delta_net(ggml_type type = GGML_TYPE_F32,
             int64_t head_count = 4, int64_t head_size = 16, int64_t n_seq_tokens = 1, int64_t n_seqs = 1,
-            int v_repeat = 1, bool permuted = false, bool kda = false, int64_t K = 1, bool misaligned_state = false)
+            int v_repeat = 1, bool permuted = false, bool kda = false, int64_t K = 1, bool misaligned_state = false,
+            bool misaligned_v = false)
         : type(type), head_count(head_count), head_size(head_size), n_seq_tokens(n_seq_tokens), n_seqs(n_seqs),
-          v_repeat(v_repeat), permuted(permuted), kda(kda), K(K), misaligned_state(misaligned_state) {}
+          v_repeat(v_repeat), permuted(permuted), kda(kda), K(K), misaligned_state(misaligned_state),
+          misaligned_v(misaligned_v) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * q;
@@ -4457,7 +4496,16 @@ struct test_gated_delta_net : public test_case {
         } else {
             q = ggml_new_tensor_4d(ctx, type, head_size, head_count, n_seq_tokens, n_seqs);
             k = ggml_new_tensor_4d(ctx, type, head_size, head_count, n_seq_tokens, n_seqs);
-            v = ggml_new_tensor_4d(ctx, type, head_size, head_count * v_repeat, n_seq_tokens, n_seqs);
+            if (misaligned_v) {
+                const size_t  row_bytes = head_size * ggml_type_size(type);
+                const int64_t n_v       = head_size * head_count * v_repeat * n_seq_tokens * n_seqs;
+                ggml_tensor * storage   = ggml_new_tensor_1d(ctx, type, n_v + 1);
+                v = ggml_view_4d(ctx, storage, head_size, head_count * v_repeat, n_seq_tokens, n_seqs,
+                                 row_bytes, row_bytes * head_count * v_repeat,
+                                 row_bytes * head_count * v_repeat * n_seq_tokens, ggml_type_size(type));
+            } else {
+                v = ggml_new_tensor_4d(ctx, type, head_size, head_count * v_repeat, n_seq_tokens, n_seqs);
+            }
         }
         ggml_set_name(q, "q");
         ggml_set_name(k, "k");
@@ -4706,9 +4754,18 @@ struct test_ssm_conv_state : public test_case {
     const int64_t n_seqs;
     const int64_t n_snap;    // rollback snapshot copies (n_rs_seq + 1)
     const bool    fuse_bias; // ADD(bias) between conv and silu (Mamba-style)
+    // the conv output is placed on qkv_mixed's memory, as an allocator that reuses x's buffer would place it; the
+    // fused kernel reads x while it writes, so the CUDA fusion must refuse and the unfused chain run
+    const bool    alias_out;
+    const int64_t expect_fused; // conv-state fusions the CUDA backend must run for this case; -1 unchecked
 
     std::string vars() override {
-        return VARS_TO_STR6(d_conv, channels, n_tokens, n_seqs, n_snap, fuse_bias);
+        return VARS_TO_STR6(d_conv, channels, n_tokens, n_seqs, n_snap, fuse_bias) +
+               (alias_out ? ",alias_out=1" : "") + (expect_fused >= 0 ? "," + VAR_TO_STR(expect_fused) : "");
+    }
+
+    std::pair<const char *, int64_t> cuda_fusion_runs() override {
+        return { expect_fused >= 0 ? "ssm_conv_state" : nullptr, expect_fused };
     }
 
     std::string op_desc(ggml_tensor * t) override {
@@ -4719,9 +4776,10 @@ struct test_ssm_conv_state : public test_case {
     bool run_whole_graph() override { return true; }
 
     test_ssm_conv_state(int64_t d_conv = 4, int64_t channels = 1024, int64_t n_tokens = 1,
-            int64_t n_seqs = 1, int64_t n_snap = 1, bool fuse_bias = false)
+            int64_t n_seqs = 1, int64_t n_snap = 1, bool fuse_bias = false, bool alias_out = false,
+            int64_t expect_fused = -1)
         : d_conv(d_conv), channels(channels), n_tokens(n_tokens), n_seqs(n_seqs),
-          n_snap(n_snap), fuse_bias(fuse_bias) {}
+          n_snap(n_snap), fuse_bias(fuse_bias), alias_out(alias_out), expect_fused(expect_fused) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         const int64_t d_state   = d_conv - 1;
@@ -4782,6 +4840,11 @@ struct test_ssm_conv_state : public test_case {
         }
         out_conv = ggml_silu(ctx, out_conv);
         ggml_set_name(out_conv, "conv_out");
+        if (alias_out) {
+            GGML_ASSERT(ggml_nbytes(out_conv) == ggml_nbytes(qkv_mixed));
+            out_conv->view_src  = qkv_mixed;
+            out_conv->view_offs = 0;
+        }
         // expand the conv chain before the cache check so the snapshot CPYs sit between the
         // CONCAT and the SSM_CONV in node order, exactly as the model builds it
         if (gf != nullptr) {
@@ -4820,6 +4883,96 @@ struct test_ssm_conv_state : public test_case {
     ggml_tensor * out_conv     = nullptr;
     ggml_tensor * cache_check  = nullptr;
     ggml_tensor * conv_cache   = nullptr;
+};
+
+// GDN_LAYOUT_EXACT: one gated delta net computed twice on identical inputs, the second with v copied to rows 4 bytes
+// past a 16-byte boundary. Where a backend picks its kernel by operand alignment (CUDA's whole-head MMA kernel stages
+// rows with 16-byte copies; misaligned rows keep the shared-memory-state kernel), the two kernels must agree bit for
+// bit. The compared node is the difference, so any nonzero value fails (an NMSE gate cannot see a dropped 2^-11
+// cross term).
+struct test_gdn_layout_exact : public test_case {
+    const int64_t head_count, n_tokens, n_seqs, v_repeat;
+
+    std::string vars() override { return VARS_TO_STR4(head_count, n_tokens, n_seqs, v_repeat); }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "GDN_LAYOUT_EXACT";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return { diff }; }
+
+    // CUDA's fp32 GDN path is not layout-exact by design: on sm_120 and GB10 aligned rows from 128 tokens take the
+    // chunked kernel and misaligned rows the recurrent one
+    const char * unsupported_reason(ggml_backend_t backend) override {
+        return cuda_fusion_counter(backend, "gdn_mma_enabled") == 0 ?
+            "CUDA GDN MMA kernels off (GGML_CUDA_GDN_MMA): only they promise layout-exact results" : nullptr;
+    }
+
+    double max_nmse_err() override { return 0.0; }
+
+    double err(const float * a, const float * b, size_t n) override {
+        double e = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            if (std::isnan(a[i]) || std::isnan(b[i])) {
+                return INFINITY;
+            }
+            e = std::max(e, (double) std::fabs(a[i] - b[i]));
+        }
+        return e;
+    }
+
+    test_gdn_layout_exact(int64_t head_count = 16, int64_t n_tokens = 130, int64_t n_seqs = 1, int64_t v_repeat = 3)
+        : head_count(head_count), n_tokens(n_tokens), n_seqs(n_seqs), v_repeat(v_repeat) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t d = 128, hv = head_count * v_repeat;
+        ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, d, head_count, n_tokens, n_seqs);
+        ggml_tensor * k = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, d, head_count, n_tokens, n_seqs);
+        ggml_tensor * v = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, d, hv, n_tokens, n_seqs);
+        ggml_tensor * g = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, hv, n_tokens, n_seqs);
+        ggml_tensor * beta  = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, hv, n_tokens, n_seqs);
+        ggml_tensor * state = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, d, d, hv, n_seqs);
+        ggml_set_name(q, "q");
+        ggml_set_name(k, "k");
+        ggml_set_name(v, "v");
+        ggml_set_name(g, "g");
+        ggml_set_name(beta, "beta");
+        ggml_set_name(state, "state");
+        q = ggml_l2_norm(ctx, q, 1e-6f);
+        k = ggml_l2_norm(ctx, k, 1e-6f);
+
+        ggml_tensor * storage = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ggml_nelements(v) + 1);
+        ggml_set_name(storage, "v_storage");
+        ggml_tensor * v_mis = ggml_view_4d(ctx, storage, d, hv, n_tokens, n_seqs, v->nb[1], v->nb[2], v->nb[3], sizeof(float));
+        v_mis = ggml_cpy(ctx, v, v_mis);
+
+        ggml_tensor * a = ggml_gated_delta_net(ctx, q, k, v, g, beta, state, 1);
+        ggml_tensor * b = ggml_gated_delta_net(ctx, q, k, v_mis, g, beta, state, 1);
+        diff = ggml_sub(ctx, a, b);
+        ggml_set_name(diff, "out");
+        return diff;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (ggml_is_view_op(t->op)) { continue; }
+            if (strcmp(t->name, "g") == 0) {
+                init_tensor_uniform(t, -20.0f, -1e-4f);
+            } else if (strcmp(t->name, "beta") == 0) {
+                init_tensor_uniform(t, 0.0f, 1.0f);
+            } else if (strcmp(t->name, "v") == 0) {
+                init_tensor_uniform(t, -0.3f, 5.0f);
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+
+  private:
+    ggml_tensor * diff = nullptr;
 };
 
 // CONV_CHAIN_EXACT: the GDN conv chain of test_ssm_conv_state (concat(state, qkv^T) -> SSM_CONV -> SILU plus the
@@ -13329,6 +13482,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, 2047, 2, 3));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 48, 128, 2048, 1, 2));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 48, 128, 2047, 1, 1));
+    // whole-head kernel with S^T in registers and cp.async row staging; misaligned v keeps the shared-state twin
+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128,   77, 2, 3));
+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, 4100, 1, 3));
+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128,  130, 1, 3, false, false, 1, false, /*misaligned_v=*/true));
+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128,  130, 2, 3, false, false, 1, true,  true));
+    for (int64_t n_tokens : { 64, 130, 2048 }) {
+        test_cases.emplace_back(new test_gdn_layout_exact(16, n_tokens, 1, 3));
+    }
+    test_cases.emplace_back(new test_gdn_layout_exact(16, 77, 2, 2));
+    test_cases.emplace_back(new test_gdn_layout_exact(16, 130, 4, 3)); // 384 head blocks: whole heads on 5090-class sm_120 too
 
     // K > 1: output keeps the last min(n_tokens, K) per-token snapshots, ordered most-recent-first
     // (slot 0 = final state, slot s = state s tokens back).
@@ -13392,6 +13555,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_ssm_conv_state(4, 1024,   64, 1, /*n_snap=*/3));
     test_cases.emplace_back(new test_ssm_conv_state(4, 1024,   33, 1, 1, /*fuse_bias=*/true));
     test_cases.emplace_back(new test_ssm_conv_state(4, 10240, 512, 1));
+    // prefill conv-state kernel: one partial token tile, many tiles with a ragged tail and rollback snapshots
+    test_cases.emplace_back(new test_ssm_conv_state(4, 1024,   31, 1));
+    test_cases.emplace_back(new test_ssm_conv_state(4, 10240, 2050, 1, /*n_snap=*/3));
+    // output on x's memory: the fusion must refuse (0 runs); the twins without the alias show it runs (1)
+    for (bool fuse_bias : { false, true }) {
+        test_cases.emplace_back(new test_ssm_conv_state(4, 1024, 100, 1, 1, fuse_bias, /*alias_out=*/false, 1));
+        test_cases.emplace_back(new test_ssm_conv_state(4, 1024, 100, 1, 1, fuse_bias, /*alias_out=*/true, 0));
+    }
     // the same chain compared bitwise against the backend's own unfused path (prefill, token tails, odd channel
     // tiles, multiple sequences, snapshots), with qkv rewritten after the concat, and per-node graphs
     for (int64_t n_seqs : { 1, 3 }) {

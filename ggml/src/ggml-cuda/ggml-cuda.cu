@@ -3610,32 +3610,46 @@ static bool ggml_cuda_gdn_state_getrows_skippable(const ggml_cgraph * cgraph, in
 
 // SSM_CONV whose input is CONCAT(reshape(GET_ROWS(conv cache, rows)), transpose(x)) and whose CONCAT also
 // feeds the conv-cache snapshot CPYs: one kernel at the SSM_CONV reads the cache row and x directly and
-// writes the snapshots, so the GET_ROWS, CONCAT and CPY launches are skipped. Single sequence only.
+// writes the snapshots, so the GET_ROWS, CONCAT and CPY launches are skipped. Single sequence only, decode
+// and prefill (a prefill CONCAT is a full copy of x).
 struct ggml_cuda_ssm_conv_state_match {
     int gr_idx;
     int concat_idx;
     int n_cpy;
     int cpy_idx[GGML_CUDA_SSM_CONV_STATE_MAX_SNAP];
+    int n_fused;  // trailing nodes the kernel also computes: 2 for ADD(bias) + SILU, 1 for SILU, 0 for none
     ggml_cuda_ssm_conv_state_fusion fusion;
 };
 
-static bool ggml_cuda_match_ssm_conv_state(const ggml_cgraph * cgraph, int conv_idx, ggml_cuda_ssm_conv_state_match & m) {
-    const ggml_tensor * conv = cgraph->nodes[conv_idx];
+static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
+                               int                                       node_idx,
+                               std::initializer_list<enum ggml_op>       ops,
+                               std::initializer_list<enum ggml_unary_op> unary_ops);
+
+// the node-local conditions of ggml_cuda_match_ssm_conv_state: an SSM_CONV with a 4-wide f32 kernel over
+// CONCAT(state, transpose(x)) of one sequence, at least one new token and a whole number of 128-channel blocks
+static bool ggml_cuda_ssm_conv_state_shape_ok(const ggml_tensor * conv) {
     if (conv->op != GGML_OP_SSM_CONV || conv->src[1]->ne[0] != 4 || conv->src[1]->type != GGML_TYPE_F32) {
         return false;
     }
     const ggml_tensor * cat = conv->src[0];
-    if (cat->op != GGML_OP_CONCAT || ggml_get_op_params_i32(cat, 0) != 0 || cat->type != GGML_TYPE_F32 ||
-        cat->view_src != nullptr || (cat->flags & GGML_TENSOR_FLAG_OUTPUT) || !ggml_is_contiguous(cat) ||
-        cat->ne[2] != 1 || cat->ne[3] != 1) {
+    return cat->op == GGML_OP_CONCAT && ggml_get_op_params_i32(cat, 0) == 0 && cat->type == GGML_TYPE_F32 &&
+           cat->ne[2] == 1 && cat->ne[3] == 1 && cat->ne[0] > 3 && cat->ne[1] % 128 == 0 &&
+           cat->src[1] != nullptr && cat->src[1]->op == GGML_OP_TRANSPOSE;
+}
+
+static bool ggml_cuda_match_ssm_conv_state(const ggml_cgraph * cgraph, int conv_idx, ggml_cuda_ssm_conv_state_match & m) {
+    const ggml_tensor * conv = cgraph->nodes[conv_idx];
+    if (!ggml_cuda_ssm_conv_state_shape_ok(conv)) {
+        return false;
+    }
+    const ggml_tensor * cat = conv->src[0];
+    if (cat->view_src != nullptr || (cat->flags & GGML_TENSOR_FLAG_OUTPUT) || !ggml_is_contiguous(cat)) {
         return false;
     }
     const int64_t d_state = 3;
     const int64_t nr      = cat->ne[1];
     const int64_t n_t     = cat->ne[0] - d_state;
-    if (n_t < 1 || n_t > GGML_CUDA_SSM_CONV_STATE_MAX_T || nr % 128 != 0) {
-        return false;
-    }
     // src0: reshape(s) of the GET_ROWS
     const ggml_tensor * t = cat->src[0];
     if (t->ne[0] != d_state || t->ne[1] != nr) {
@@ -3744,6 +3758,15 @@ static bool ggml_cuda_match_ssm_conv_state(const ggml_cgraph * cgraph, int conv_
                 return false;
             }
         }
+    }
+    // the kernel reads x and the cache while it writes its output (token tiles in parallel, the snapshots last), so
+    // the tensor it writes must not overlap either
+    m.n_fused = ggml_cuda_can_fuse(cgraph, conv_idx, { GGML_OP_SSM_CONV, GGML_OP_ADD, GGML_OP_UNARY }, { GGML_UNARY_OP_SILU }) ? 2 :
+                ggml_cuda_can_fuse(cgraph, conv_idx, { GGML_OP_SSM_CONV, GGML_OP_UNARY }, { GGML_UNARY_OP_SILU })              ? 1 : 0;
+    const ggml_tensor * out = cgraph->nodes[conv_idx + m.n_fused];
+    if (ggml_cuda_node_writes_into(out, xt) || ggml_cuda_node_writes_into(out, gr->src[0]) ||
+            ggml_cuda_node_writes_into(out, gr->src[1])) {
+        return false;
     }
     m.fusion.state_src        = (const float *) gr->src[0]->data;
     m.fusion.state_rows       = (const int32_t *) gr->src[1]->data;
@@ -4265,6 +4288,11 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
     return false;
 }
 
+// sm_120 and GB10: the fused kernel reproduces the unfused RMS_NORM*w and SILU*MUL bit for bit
+static bool ggml_cuda_rms_silu_projection_enabled(const int cc) {
+    return cc == GGML_CUDA_CC_BLACKWELL || cc == GGML_CUDA_CC_DGX_SPARK;
+}
+
 static bool ggml_cuda_has_rms_silu_projection(const ggml_cgraph * graph, int i) {
     if (i + 5 >= graph->n_nodes) {
         return false;
@@ -4444,7 +4472,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     ggml_tensor * node = cgraph->nodes[i];
 
     if (ggml_cuda_has_rms_silu_projection(cgraph, i) &&
-            ggml_cuda_info().devices[cuda_ctx->device].cc == GGML_CUDA_CC_BLACKWELL &&
+            ggml_cuda_rms_silu_projection_enabled(ggml_cuda_info().devices[cuda_ctx->device].cc) &&
             cuda_ctx->stream_context().concurrent_events.empty() && cuda_ctx->curr_stream_no == 0) {
         ggml_tensor * weighted = cgraph->nodes[i + 1];
         ggml_tensor * projection = cgraph->nodes[i + 2];
@@ -4740,11 +4768,12 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     if (node->op == GGML_OP_SSM_CONV) {
         ggml_cuda_ssm_conv_state_match m;
         if (ggml_cuda_match_ssm_conv_state(cgraph, i, m)) {
-            if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SSM_CONV, GGML_OP_ADD, GGML_OP_UNARY }, { GGML_UNARY_OP_SILU })) {
+            cuda_ctx->ssm_conv_state_fusions++;
+            if (m.n_fused == 2) {
                 ggml_cuda_op_ssm_conv_state(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2], m.fusion);
                 return 2;
             }
-            if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SSM_CONV, GGML_OP_UNARY }, { GGML_UNARY_OP_SILU })) {
+            if (m.n_fused == 1) {
                 ggml_cuda_op_ssm_conv_state(*cuda_ctx, node, nullptr, cgraph->nodes[i + 1], m.fusion);
                 return 1;
             }
@@ -5947,7 +5976,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     static const bool disable_fusion = getenv("GGML_CUDA_DISABLE_FUSION") != nullptr && std::atoi(getenv("GGML_CUDA_DISABLE_FUSION"));
     if (!disable_fusion && params && params->add_alloc_dep) {
-        const bool rms_silu_projection = ggml_cuda_info().devices[cuda_ctx->device].cc == GGML_CUDA_CC_BLACKWELL;
+        const bool rms_silu_projection = ggml_cuda_rms_silu_projection_enabled(ggml_cuda_info().devices[cuda_ctx->device].cc);
         for (int i = 0; rms_silu_projection && i + 5 < cgraph->n_nodes; ++i) {
             if (!ggml_cuda_has_rms_silu_projection(cgraph, i)) {
                 continue;
@@ -5959,6 +5988,15 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
             // Runtime fusion defers these reads until after the intervening projection.
             params->add_alloc_dep(params->user_data, norm->src[0], out);
             params->add_alloc_dep(params->user_data, weight, out);
+        }
+        for (int i = 0; i < cgraph->n_nodes; ++i) {
+            // The fused conv-state SSM_CONV reads x where the CONCAT read it: keep x alive until the conv so the
+            // allocator cannot place the nodes between them (snapshot CPYs, the state GET_ROWS) on it. Only where
+            // the fusion can match, since the longer lifetime can raise the compute buffer.
+            const ggml_tensor * conv = cgraph->nodes[i];
+            if (ggml_cuda_ssm_conv_state_shape_ok(conv)) {
+                params->add_alloc_dep(params->user_data, conv->src[0]->src[1], cgraph->nodes[i]);
+            }
         }
         for (int i = 0; i < cgraph->n_nodes; ++i) {
             // Keep the inputs of the fused gate/up/GLU MMQ kernel alive until the GLU so that they
@@ -7182,8 +7220,28 @@ static int64_t ggml_backend_cuda_kq_route_counter(ggml_backend_t backend, const 
     return -1;
 }
 
+// Test hook (test-backend-ops): how often a CUDA graph fusion `name` ran on this backend ("ssm_conv_state": the
+// conv-state SSM_CONV kernel), or 1/0 for whether the tensor-core GDN kernels are enabled ("gdn_mma_enabled"); -1 when
+// the backend is not CUDA or the name is unknown.
+static int64_t ggml_backend_cuda_fusion_counter(ggml_backend_t backend, const char * name) {
+    if (!ggml_backend_is_cuda(backend)) {
+        return -1;
+    }
+    const ggml_backend_cuda_context * ctx = (const ggml_backend_cuda_context *) backend->context;
+    if (strcmp(name, "ssm_conv_state") == 0) {
+        return ctx->ssm_conv_state_fusions;
+    }
+    if (strcmp(name, "gdn_mma_enabled") == 0) {
+        return ggml_cuda_gdn_mma_enabled(ggml_cuda_info().devices[ctx->device].cc);
+    }
+    return -1;
+}
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
+    if (strcmp(name, "ggml_backend_cuda_fusion_counter") == 0) {
+        return (void *)ggml_backend_cuda_fusion_counter;
+    }
     if (strcmp(name, "ggml_backend_cuda_soa_counter") == 0) {
         return (void *)ggml_backend_cuda_soa_counter;
     }

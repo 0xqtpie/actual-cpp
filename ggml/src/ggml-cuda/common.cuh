@@ -1760,6 +1760,8 @@ struct ggml_backend_cuda_context {
     // through ggml_backend_cuda_soa_counter
     int64_t soa_counters[GGML_CUDA_SOA_COUNTER_COUNT] = {};
     int64_t kq_route_counters[GGML_CUDA_KQ_ROUTE_COUNT] = {};
+    // conv-state SSM_CONV fusions run (ggml_backend_cuda_fusion_counter "ssm_conv_state")
+    int64_t ssm_conv_state_fusions = 0;
     // true while ggml_cuda_mul_mat_id dispatches per-expert slices through
     // ggml_cuda_mul_mat: those src1 tensors are stack frames, not graph nodes,
     // so they must not publish (a later fallback's stack frame could land at
