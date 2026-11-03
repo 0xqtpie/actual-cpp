@@ -25,6 +25,10 @@ int llama_batched_bench(int argc, char ** argv) {
 
     common_init();
 
+    // batched-bench never drafts: the embedded-MTP auto rule would only load the MTP head and run every
+    // decode step in recurrent-rollback snapshot mode, which is not what plain batched decode costs
+    params.aci_spec_auto = false;
+
     if (!common_params_parse(argc, argv, params, LLAMA_EXAMPLE_BENCH, print_usage)) {
         return 1;
     }

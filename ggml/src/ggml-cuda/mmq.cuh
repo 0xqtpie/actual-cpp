@@ -1530,9 +1530,16 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
     const int ntiles_dst = ntx * nty * ntzw;
     const int tiles_nwaves = (ntiles_dst + nsm - 1) / nsm;
     const int tiles_efficiency_percent = 100 * ntiles_dst / (nsm*tiles_nwaves);
-    const dim3 block_nums_stream_k(GGML_CUDA_CC_IS_NVIDIA(cc) && tiles_efficiency_percent >= 90 ? ntiles_dst : nsm, 1, 1);
 
     GGML_ASSERT(ntiles_dst * blocks_per_ne00_fd.z < (1 << 30)); // Assert that variable kbc will not overflow.
+
+    // Blocks beyond the number of K_vram iterations get no work but still cost a launch slot and a fixup pass.
+    // The cap is applied only when every iteration is full: each non-empty block then covers exactly one iteration
+    // with or without the cap, so the partial sums and the fixup order are unchanged (bitwise).
+    const int  nwork          = ntiles_dst * ((args.ncols_x + config.K_vram - 1) / config.K_vram);
+    const bool full_iters     = args.ncols_x % config.K_vram == 0;
+    const int  nblocks_stream = full_iters ? std::min(nsm, nwork) : nsm;
+    const dim3 block_nums_stream_k(GGML_CUDA_CC_IS_NVIDIA(cc) && tiles_efficiency_percent >= 90 ? ntiles_dst : nblocks_stream, 1, 1);
 
     const bool fixup_needed = ntiles_dst % block_nums_stream_k.x != 0;
 

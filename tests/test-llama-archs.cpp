@@ -71,7 +71,7 @@ static void set_tensor_data(struct ggml_tensor * tensor, void * userdata) {
 }
 
 static void usage(char ** argv) {
-    printf("Usage: %s [-a/--arch arch] [-s/--seed seed] [-v/--verbose] [--extract-test] [--backend-sampling-test] [--ssm-ab-test] [--nextn-src-test]\n", argv[0]);
+    printf("Usage: %s [-a/--arch arch] [-s/--seed seed] [-v/--verbose] [--extract-test] [--backend-sampling-test] [--ssm-ab-test] [--nextn-src-test] [--multi-seq-mm-test]\n", argv[0]);
 }
 
 static std::vector<llama_token> get_tokens(const uint32_t n_tokens, const uint32_t n_vocab, const size_t seed){
@@ -631,6 +631,112 @@ static bool arch_supported(const llm_arch arch) {
 #endif // GGML_USE_WEBGPU
 
     return true;
+}
+
+// A projection whose activations arrive as [n_embd, n_seq_tokens, n_seqs] makes the backends treat each sequence as
+// its own matrix-vector product and re-read the weight once per sequence, so batched decode slows with every added
+// stream. Every MUL_MAT on a weight must therefore see its activations as one 2-D [n_embd, n_tokens] matrix when a
+// ubatch spans several sequences.
+struct weight_mm_capture {
+    std::vector<std::string> broadcast;
+    int n_weight_mm = 0;
+};
+
+static bool weight_mm_eval_cb(struct ggml_tensor * t, bool ask, void * user_data) {
+    if (!ask || t->op != GGML_OP_MUL_MAT) {
+        return false;
+    }
+    const ggml_tensor * w = t->src[0]->view_src ? t->src[0]->view_src : t->src[0];
+    if (w->buffer == nullptr || ggml_backend_buffer_get_usage(w->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+        return false;
+    }
+    auto * cap = (weight_mm_capture *) user_data;
+    cap->n_weight_mm++;
+    const ggml_tensor * x = t->src[1];
+    if (x->ne[2] * x->ne[3] > 1 && w->ne[2] * w->ne[3] == 1) {
+        cap->broadcast.push_back(std::string(ggml_get_name(t)) + " (" + w->name + ", src1 " +
+            std::to_string(x->ne[0]) + "x" + std::to_string(x->ne[1]) + "x" + std::to_string(x->ne[2]) + "x" +
+            std::to_string(x->ne[3]) + ")");
+    }
+    return false;
+}
+
+static int test_multi_seq_weight_mm(const llm_arch target_arch, const size_t seed) {
+    llama_log_set([](ggml_log_level /*level*/, const char * /*text*/, void * /*user_data*/) {}, nullptr);
+
+    const uint32_t n_seqs = 4;
+    int n_fail = 0;
+    int n_checked = 0;
+    for (const llm_arch arch : llm_arch_all()) {
+        if (target_arch != LLM_ARCH_UNKNOWN && arch != target_arch) {
+            continue;
+        }
+        if (arch == LLM_ARCH_UNKNOWN || !arch_supported(arch) || arch == LLM_ARCH_EAGLE3 || arch == LLM_ARCH_DFLASH) {
+            continue;
+        }
+        if (!llm_arch_is_recurrent(arch) && !llm_arch_is_hybrid(arch)) {
+            continue; // only recurrent memory splits a ubatch into equal per-sequence slices
+        }
+        // The Qwen gated-delta-net family is held to the rule by default. Other recurrent archs still build
+        // per-sequence projections (mamba-style ssm_in/ssm_out, lfm2 shortconv); check one with -a ARCH.
+        const bool gdn_qwen = arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_QWEN3NEXT ||
+                              arch == LLM_ARCH_QWEN4EXP;
+        if (target_arch == LLM_ARCH_UNKNOWN && !gdn_qwen) {
+            continue;
+        }
+        const bool moe = moe_mandatory(arch);
+        gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, moe);
+
+        llama_model_params model_params = llama_model_default_params();
+        model_params.progress_callback = silent_model_load_progress;
+        std::vector<ggml_backend_dev_t> devs = { nullptr }; // CPU: the property is in the graph, not a backend
+        model_params.devices = devs.data();
+        size_t tmp = seed;
+        llama_model_ptr model(llama_model_init_from_user(gguf_ctx.get(), set_tensor_data, &tmp, model_params));
+        if (!model) {
+            throw std::runtime_error("failed to create llama model");
+        }
+
+        for (const uint32_t n_seq_tokens : { 1u, 2u }) {
+            weight_mm_capture cap;
+            llama_context_params ctx_params = llama_context_default_params();
+            ctx_params.n_ctx = 0;
+            ctx_params.n_seq_max = n_seqs;
+            ctx_params.n_threads = 4;
+            ctx_params.n_threads_batch = 4;
+            ctx_params.n_ubatch = 64;
+            ctx_params.cb_eval = weight_mm_eval_cb;
+            ctx_params.cb_eval_user_data = &cap;
+            llama_context_ptr lctx(llama_init_from_model(model.get(), ctx_params));
+            if (!lctx) {
+                throw std::runtime_error("failed to create llama context");
+            }
+
+            const std::vector<llama_token> tokens = get_tokens(n_seqs * n_seq_tokens, 128, seed);
+            llama_batch batch = llama_batch_init(n_seqs * n_seq_tokens, 0, 1);
+            for (uint32_t s = 0; s < n_seqs; s++) {
+                for (uint32_t i = 0; i < n_seq_tokens; i++) {
+                    common_batch_add(batch, tokens[s * n_seq_tokens + i], i, { (llama_seq_id) s }, i == n_seq_tokens - 1);
+                }
+            }
+            const int ret = llama_decode(lctx.get(), batch);
+            llama_batch_free(batch);
+            if (ret != 0) {
+                throw std::runtime_error(std::string("failed to decode a multi-sequence batch for ") + llm_arch_name(arch));
+            }
+
+            const bool ok = cap.n_weight_mm > 0 && cap.broadcast.empty();
+            printf("%-14s n_seqs=%u n_seq_tokens=%u weight_mul_mats=%d per_sequence=%zu %s\n", llm_arch_name(arch), n_seqs,
+                n_seq_tokens, cap.n_weight_mm, cap.broadcast.size(), ok ? "OK" : "FAIL");
+            for (size_t i = 0; i < cap.broadcast.size() && i < 4; i++) {
+                printf("    %s\n", cap.broadcast[i].c_str());
+            }
+            n_fail += !ok;
+            n_checked++;
+        }
+    }
+    printf("multi_seq_weight_mm: %d configs, %s\n", n_checked, n_fail == 0 && n_checked > 0 ? "OK" : "FAIL");
+    return n_fail == 0 && n_checked > 0 ? 0 : 1;
 }
 
 static int save_models(const llm_arch target_arch, const size_t seed, const ggml_log_level log_level, const std::string & dir) {
@@ -1364,6 +1470,7 @@ int main(int argc, char ** argv) {
     bool backend_sampling_test = false;
     bool ssm_ab_test = false;
     bool nextn_src_test = false;
+    bool multi_seq_mm_test = false;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-a") == 0 || strcmp(argv[i], "--arch") == 0) {
@@ -1407,6 +1514,10 @@ int main(int argc, char ** argv) {
             nextn_src_test = true;
             continue;
         }
+        if (strcmp(argv[i], "--multi-seq-mm-test") == 0) {
+            multi_seq_mm_test = true;
+            continue;
+        }
         if (strcmp(argv[i], "-o") == 0 || strcmp(argv[i], "--out") == 0) {
             if (i + 1 < argc) {
                 out = argv[++i];
@@ -1433,6 +1544,9 @@ int main(int argc, char ** argv) {
         }
         if (nextn_src_test) {
             return test_nextn_src(seed, log_level);
+        }
+        if (multi_seq_mm_test) {
+            return test_multi_seq_weight_mm(arch, seed);
         }
         return test_backends(arch, seed, log_level);
     } catch (const std::exception & err) {
