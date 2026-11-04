@@ -1282,6 +1282,9 @@ struct ggml_cuda_graph {
         void *   node_src_data_ptrs[GGML_MAX_SRC];
         int64_t  node_src_ne[GGML_MAX_SRC][GGML_MAX_DIMS];
         size_t   node_src_nb[GGML_MAX_SRC][GGML_MAX_DIMS];
+        // extra of each source's base tensor, which holds the Q8_0 SoA layout mark: a weight freed and recreated at the
+        // address of a repacked one holds GGUF bytes although its address, shape, strides and struct address match
+        void *   node_src_base_extra[GGML_MAX_SRC];
     };
     std::vector<node_properties> node_props;
 
@@ -1441,6 +1444,21 @@ struct ggml_cuda_stream_context {
     void reset() {
         concurrent_events.clear();
     }
+};
+
+// prefill activation-format fusion counters; names in ggml_backend_cuda_fusion_counter
+enum ggml_cuda_pf_counter {
+    GGML_CUDA_PF_F16_SHARED_HIT,      // f16 MUL_MAT input served from the shared conversion
+    GGML_CUDA_PF_F16_SHARED_PUBLISH,  // shared conversion written for an input with 2+ MUL_MAT readers
+    GGML_CUDA_PF_SWIGLU_F16,          // swiglu written in f16 as the next MUL_MAT's input
+    GGML_CUDA_PF_KQF16_GLU,           // fused Q4_K gate/up + swiglu GEMM feeding ffn_down
+    GGML_CUDA_PF_RMS_SILU_PROJECTION, // RMS_NORM * w * silu(projection) as one kernel after the projection
+    GGML_CUDA_PF_F16_NORM_EMIT,       // ADD + RMS_NORM + MUL also wrote the shared f16 image of its output
+    GGML_CUDA_PF_SOA_NORM_EMIT,       // ADD + RMS_NORM + MUL also wrote the SoA GEMM X image of its output
+    GGML_CUDA_PF_SOA_FFN_X_HIT,       // the SoA FFN arm read a cached X image instead of quantizing
+    GGML_CUDA_PF_SOA_X_HIT,           // a plain SoA GEMM read a cached X image instead of quantizing
+    GGML_CUDA_PF_Q4K_X_HIT,           // an int8 Q4_K GEMM (plain or FFN arm) read a cached X image instead of quantizing
+    GGML_CUDA_PF_COUNT,
 };
 
 // Q8_0 SoA path counters (soa.cuh); names in ggml_cuda_soa_counter_name
@@ -1710,6 +1728,19 @@ struct ggml_backend_cuda_context {
             ne10      = 0;
             ne11      = 0;
         }
+        // Entry written by a fused producer of src1 (shared_f16_emit). It becomes the entry when the walk reaches the
+        // next node, so the invalidation checks of the nodes that producer consumed (whose memory may overlap its
+        // output, e.g. an in-place MUL on the RMS_NORM result) run against the old entry, as for any other node.
+        const ggml_tensor * pending_src1 = nullptr;
+        void commit_pending() {
+            if (pending_src1 != nullptr) {
+                src1         = pending_src1;
+                src1_data    = pending_src1->data;
+                ne10         = pending_src1->ne[0];
+                ne11         = pending_src1->ne[1];
+                pending_src1 = nullptr;
+            }
+        }
     } shared_f16_convert;
     // bumped at every graph evaluation walk (ggml-cuda.cu); entries created in
     // an older walk are never matched, so recycled tensor addresses cannot alias
@@ -1734,6 +1765,8 @@ struct ggml_backend_cuda_context {
         int64_t            ne11       = 0;  // number of rows (M)
         void             * buffer      = nullptr;  // dedicated device buffer (cudaMalloc)
         size_t            buffer_size = 0;         // capacity in bytes
+        // the image also holds the int8 Q4_K GEMM's block-sum plane (xs, mmq-q4k-gemm.cuh) after xq / xd
+        bool               has_xs      = false;
         std::vector<std::pair<void *, size_t>> retired;
 
         // Same stale-bytes hazard and O(1) host-side test as
@@ -1753,6 +1786,18 @@ struct ggml_backend_cuda_context {
             ne10      = 0;
             ne11      = 0;
         }
+        // Entry written by a fused producer of src1 (soa_x_emit), committed when the walk reaches the next node; same
+        // reasoning as shared_f16_convert_cache::pending_src1.
+        const ggml_tensor * pending_src1 = nullptr;
+        void commit_pending() {
+            if (pending_src1 != nullptr) {
+                src1         = pending_src1;
+                src1_data    = pending_src1->data;
+                ne10         = pending_src1->ne[0];
+                ne11         = pending_src1->ne[1];
+                pending_src1 = nullptr;
+            }
+        }
     } soa_x_quant;
     // bumped together with the other shared-activation generations
     uint64_t soa_x_quant_generation = 0;
@@ -1771,6 +1816,21 @@ struct ggml_backend_cuda_context {
     // backend's own CUDA graph capture (ggml-cuda.cu); device memory managed
     // outside the stream (cudaMalloc) must not be allocated or grown then
     bool cuda_graph_capture_active = false;
+    // prefill activation-format fusions run (ggml_backend_cuda_fusion_counter, names in ggml-cuda.cu)
+    int64_t pf_fusion_counters[GGML_CUDA_PF_COUNT] = {};
+    // {producer, MUL_MAT src1} for inputs whose first MUL_MAT reader runs the fused Q4_K/Q6_K f16 GEMM: the
+    // multi-reader inputs (producer == src1) and single-reader inputs read through a RESHAPE of a MUL (producer = the
+    // MUL). A fused norm computing the producer (ADD + RMS_NORM + MUL, RMS_NORM * w * silu) also writes the src1 f16
+    // image into shared_f16_convert.
+    std::vector<std::pair<const ggml_tensor *, const ggml_tensor *>> shared_f16_emit;
+    // the same for inputs whose first MUL_MAT reader runs the Q8_0 SoA GEMM: the fused norm writes the SoA X image into
+    // soa_x_quant (GB10)
+    struct x_emit_entry {
+        const ggml_tensor * producer;
+        const ggml_tensor * src1;
+        bool                q4k;  // the first reader runs the int8 Q4_K GEMM: the image also needs its xs plane
+    };
+    std::vector<x_emit_entry> soa_x_emit;
 };
 
 struct ggml_cuda_mm_fusion_args_host {

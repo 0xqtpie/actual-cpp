@@ -1796,6 +1796,95 @@ static bool ggml_cuda_kqf16_layout_ok(const ggml_tensor * src0, const ggml_tenso
         (src1_f16 != nullptr || (ggml_is_contiguous(src1) && src1->type == GGML_TYPE_F32));
 }
 
+// Shared f16 activation conversion: when several mul_mats in one graph evaluation read the same f32 tensor as src1
+// (gate/up, fused qkv + gate, ...), convert it once into a dedicated buffer and let every consumer read the same
+// bytes. The conversion is a pure elementwise function of input bytes written once before any consumer runs, so this
+// is bitwise identical to per-op conversion. Returns the f16 image (converted now on a miss), or nullptr when src1 is
+// not a candidate and the caller converts per op. See common.cuh shared_f16_convert_cache for the CUDA-graph and
+// pool-lifetime constraints. emit: the caller writes the image (it is published without a conversion, and a cached
+// entry for src1 is not reused).
+static half * ggml_cuda_shared_f16_src1(ggml_backend_cuda_context & ctx, const ggml_tensor * src1, bool emit = false) {
+    // only verified on NVIDIA: no CI lane exercises HIP or MUSA on a device
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    GGML_UNUSED(ctx); GGML_UNUSED(src1); GGML_UNUSED(emit);
+    return nullptr;
+#else
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    const size_t ts = sizeof(float);
+    const int64_t ne10 = src1->ne[0], ne11 = src1->ne[1];
+    auto & sc = ctx.shared_f16_convert;
+    const int64_t nelems = ggml_nelements(src1);
+    const bool shared_candidate =
+        src1->type == GGML_TYPE_F32 &&
+        !ctx.mul_mat_id_fallback_active &&
+        ctx.curr_stream_no == 0 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
+        ggml_is_contiguously_allocated(src1) && src1->nb[0] == ts &&
+        src1->nb[1] == ts*ne10 && src1->nb[2] == ts*ne10*ne11 &&
+        src1->nb[3] == ts*ne10*ne11 && ne11 >= 128 &&
+        (cc == GGML_CUDA_CC_BLACKWELL || cc == GGML_CUDA_CC_DGX_SPARK) &&
+        std::find(ctx.shared_f16_multi_src1.begin(), ctx.shared_f16_multi_src1.end(), src1) !=
+            ctx.shared_f16_multi_src1.end();
+    if (!shared_candidate) {
+        return nullptr;
+    }
+    if (!emit && sc.src1 == src1 && sc.src1_data == src1->data &&
+            sc.generation == ctx.shared_f16_convert_generation &&
+            sc.ne10 == ne10 && sc.ne11 == ne11 &&
+            sc.buffer && sc.buffer_size >= (size_t) nelems) {
+        ctx.pf_fusion_counters[GGML_CUDA_PF_F16_SHARED_HIT]++;
+        return (half *) sc.buffer;
+    }
+    if (sc.buffer_size < (size_t) nelems) {
+        if (ctx.cuda_graph_capture_active) {
+            // would need growth during capture: use the per-op pool conversion this time (identical results, one
+            // extra launch for later consumers)
+            return nullptr;
+        }
+        // grow at least 2x so the retired buffers together stay smaller than the live one
+        const size_t new_size = std::max((size_t) nelems, 2*sc.buffer_size);
+        void * new_buffer = nullptr;
+        CUDA_CHECK(cudaMalloc(&new_buffer, new_size*sizeof(half)));
+        if (sc.buffer != nullptr) {
+            sc.retired.push_back({sc.buffer, sc.buffer_size});
+        }
+        sc.buffer      = new_buffer;
+        sc.buffer_size = new_size;
+    }
+    ctx.pf_fusion_counters[GGML_CUDA_PF_F16_SHARED_PUBLISH]++;
+    if (emit) {
+        sc.invalidate();
+        sc.generation   = ctx.shared_f16_convert_generation;
+        sc.pending_src1 = src1;
+        return (half *) sc.buffer;
+    }
+    const to_fp16_cuda_t convert_func = ggml_get_to_fp16_cuda(GGML_TYPE_F32);
+    GGML_ASSERT(convert_func != nullptr);
+    convert_func(src1->data, (half *) sc.buffer, nelems, ctx.stream());
+    sc.src1       = src1;
+    sc.src1_data  = src1->data;
+    sc.generation = ctx.shared_f16_convert_generation;
+    sc.ne10       = ne10;
+    sc.ne11       = ne11;
+    return (half *) sc.buffer;
+#endif
+}
+
+// The shared f16 image buffer of `out` for a producer that writes the image itself (ADD + RMS_NORM + MUL), already
+// published as the cache entry, or nullptr when `out` is not in shared_f16_emit or the cache cannot take it.
+static half * ggml_cuda_shared_f16_emit_target(ggml_backend_cuda_context & ctx, const ggml_tensor * out) {
+    const auto it = std::find_if(ctx.shared_f16_emit.begin(), ctx.shared_f16_emit.end(),
+                                 [out](const auto & e) { return e.first == out; });
+    if (it == ctx.shared_f16_emit.end() || ggml_nelements(it->second) != ggml_nelements(out) ||
+            it->second->data != out->data) {
+        return nullptr;
+    }
+    half * image = ggml_cuda_shared_f16_src1(ctx, it->second, /*emit =*/ true);
+    if (image != nullptr) {
+        ctx.pf_fusion_counters[GGML_CUDA_PF_F16_NORM_EMIT]++;
+    }
+    return image;
+}
+
 template<ggml_type compute_type>
 static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
         const half * src1_f16 = nullptr) {
@@ -1885,79 +1974,10 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
     } else if (src1->type == compute_type) {
         src1_ptr = (const cuda_t *) src1->data;
     } else {
-        // Shared f16 activation conversion: when several mul_mats in one graph
-        // evaluation read the same f32 tensor as src1 (gate/up, fused qkv +
-        // gate, ...), convert it once into a dedicated buffer and let every
-        // consumer read the same bytes. The conversion is a pure elementwise
-        // function of input bytes written once before any consumer runs, so
-        // this is bitwise identical to per-op conversion. F16 compute path
-        // only; see common.cuh shared_f16_convert_cache for the CUDA-graph
-        // and pool-lifetime constraints.
-        bool shared_f16_hit = false;
-        bool shared_f16_publish = false;
         if constexpr (compute_type == GGML_TYPE_F16) {
-            // only verified on NVIDIA: no CI lane exercises HIP or MUSA on a device
-#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
-            constexpr bool shared_f16_enabled = false;
-#else
-            constexpr bool shared_f16_enabled = true;
-#endif
-            auto & sc = ctx.shared_f16_convert;
-            const int64_t nelems = ggml_nelements(src1);
-            const bool shared_candidate = shared_f16_enabled &&
-                src1->type == GGML_TYPE_F32 &&
-                !ctx.mul_mat_id_fallback_active &&
-                ctx.curr_stream_no == 0 && ne12 == 1 && ne13 == 1 &&
-                ggml_is_contiguously_allocated(src1) &&
-                src1->nb[1] == src1_ts*ne10 && src1->nb[2] == src1_ts*ne10*ne11 &&
-                src1->nb[3] == src1_ts*ne10*ne11*ne12*ne13 && ne11 >= 128 &&
-                ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_BLACKWELL &&
-                std::find(ctx.shared_f16_multi_src1.begin(), ctx.shared_f16_multi_src1.end(), src1) !=
-                    ctx.shared_f16_multi_src1.end();
-
-            if (shared_candidate &&
-                    sc.src1 == src1 && sc.src1_data == src1->data &&
-                    sc.generation == ctx.shared_f16_convert_generation &&
-                    sc.ne10 == ne10 && sc.ne11 == ne11 &&
-                    sc.buffer && sc.buffer_size >= (size_t) nelems) {
-                shared_f16_hit = true;
-            } else if (shared_candidate) {
-                if (sc.buffer_size < (size_t) nelems) {
-                    if (!ctx.cuda_graph_capture_active) {
-                        // grow at least 2x so the retired buffers together stay
-                        // smaller than the live one
-                        const size_t new_size = std::max((size_t) nelems, 2*sc.buffer_size);
-                        void * new_buffer = nullptr;
-                        CUDA_CHECK(cudaMalloc(&new_buffer, new_size*sizeof(half)));
-                        if (sc.buffer != nullptr) {
-                            sc.retired.push_back({sc.buffer, sc.buffer_size});
-                        }
-                        sc.buffer      = new_buffer;
-                        sc.buffer_size = new_size;
-                        shared_f16_publish = true;
-                    }
-                    // else: would need growth during capture: use the per-op
-                    // pool conversion this time (identical results, one extra
-                    // launch for later consumers)
-                } else {
-                    shared_f16_publish = true;
-                }
-            }
-            if (shared_f16_hit) {
-                src1_ptr = (const cuda_t *) sc.buffer;
-            } else if (shared_f16_publish) {
-                const auto convert_func = traits::convert(src1->type);
-                GGML_ASSERT(convert_func != nullptr);
-                convert_func(src1->data, (half *) sc.buffer, nelems, main_stream);
-                src1_ptr = (const cuda_t *) sc.buffer;
-                sc.src1       = src1;
-                sc.src1_data  = src1->data;
-                sc.generation = ctx.shared_f16_convert_generation;
-                sc.ne10       = ne10;
-                sc.ne11       = ne11;
-            }
+            src1_ptr = ggml_cuda_shared_f16_src1(ctx, src1);
         }
-        if (!shared_f16_hit && !shared_f16_publish) {
+        if (src1_ptr == nullptr) {
             src1_alloc.alloc(ggml_nelements(src1));
 
             if (ggml_is_contiguously_allocated(src1)) {
@@ -3307,7 +3327,9 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
 
         for (int j = 0; j < GGML_MAX_SRC; ++j) {
             if (cgraph->nodes[i]->src[j]) {
-                prop.node_src_data_ptrs[j] = cgraph->nodes[i]->src[j]->data;
+                const ggml_tensor * src = cgraph->nodes[i]->src[j];
+                prop.node_src_data_ptrs[j] = src->data;
+                prop.node_src_base_extra[j] = (src->view_src ? src->view_src : src)->extra;
                 memcpy(prop.node_src_ne[j], cgraph->nodes[i]->src[j]->ne, sizeof(prop.node_src_ne[j]));
                 memcpy(prop.node_src_nb[j], cgraph->nodes[i]->src[j]->nb, sizeof(prop.node_src_nb[j]));
             }
@@ -4382,7 +4404,9 @@ static bool ggml_cuda_has_rms_silu_projection(const ggml_cgraph * graph, int i) 
         gate->src[0] == projection && silu->src[0] == gate && ggml_get_unary_op(silu) == GGML_UNARY_OP_SILU &&
         ((out->src[0] == weighted && out->src[1] == silu) || (out->src[1] == weighted && out->src[0] == silu)) &&
         ggml_are_same_shape(norm, weighted) && ggml_are_same_shape(norm, out) && ggml_are_same_shape(norm, gate) &&
-        projection->src[0] && projection->src[1] && projection->src[0]->type == GGML_TYPE_Q8_0 &&
+        projection->src[0] && projection->src[1] &&
+        (projection->src[0]->type == GGML_TYPE_Q8_0 || projection->src[0]->type == GGML_TYPE_Q4_K ||
+         projection->src[0]->type == GGML_TYPE_Q6_K) &&
         projection->src[0] != norm && projection->src[0] != weighted &&
         projection->src[1] != norm && projection->src[1] != weighted &&
         ggml_can_fuse_subgraph(graph, i,
@@ -4596,7 +4620,14 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             // The projection runs first, so its output must not reuse inputs whose normalization is deferred.
             const bool ok = ggml_cuda_compute_forward(*cuda_ctx, projection);
             GGML_ASSERT(ok);
-            ggml_cuda_op_rms_norm_silu_gate(*cuda_ctx, node, weight, gate, out);
+            cuda_ctx->pf_fusion_counters[GGML_CUDA_PF_RMS_SILU_PROJECTION]++;
+            ggml_cuda_norm_emit emit;
+            if ((emit.f16 = ggml_cuda_shared_f16_emit_target(*cuda_ctx, out)) != nullptr) {
+                emit.kind = NORM_EMIT_F16;
+            } else if (ggml_cuda_soa_x_emit_target(*cuda_ctx, out, 0, &emit.xq, &emit.xd, &emit.xs, &emit.mp, &emit.k)) {
+                emit.kind = NORM_EMIT_SOA_Q8;
+            }
+            ggml_cuda_op_rms_norm_silu_gate(*cuda_ctx, node, weight, gate, out, emit);
             return 5;
         }
     }
@@ -4739,6 +4770,67 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         }
     }
 
+    // Fused Q4_K gate/up + swiglu on GB10: gate/up MUL_MAT pair -> GLU(swiglu) -> ffn_down, all three on the fused
+    // Q4_K/Q6_K f16 GEMM. One GEMM decodes gate and up rows into the same tile and writes ffn_down's f16 input
+    // (f16(silu(gate) * up), the value the swiglu -> f16 arm below writes), then ffn_down runs on it; gate, up and the
+    // GLU output are never materialized, so they must have no reader outside these four nodes. Bitwise to the unfused
+    // nodes: same per-output MMA sequence (ggml_cuda_kqf16_glu_supported refuses stream-K shapes), same epilogue math.
+    // ffn_down must not end the graph: ggml_backend_sched with an eval callback (llama-imatrix) computes graph views
+    // that end at the node the callback reads, together with that node's sources, which this fusion never writes.
+    if (node->op == GGML_OP_MUL_MAT && i + 4 < cgraph->n_nodes &&
+            cgraph->nodes[i + 1]->op == GGML_OP_MUL_MAT && cgraph->nodes[i + 2]->op == GGML_OP_GLU &&
+            cgraph->nodes[i + 3]->op == GGML_OP_MUL_MAT &&
+            ggml_cuda_info().devices[cuda_ctx->device].cc == GGML_CUDA_CC_DGX_SPARK) {
+        ggml_tensor * glu  = cgraph->nodes[i + 2];
+        ggml_tensor * gate = glu->src[0];
+        ggml_tensor * up   = glu->src[1];
+        ggml_tensor * down = cgraph->nodes[i + 3];
+        const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+        const bool pair = (gate == cgraph->nodes[i] && up == cgraph->nodes[i + 1]) ||
+                          (gate == cgraph->nodes[i + 1] && up == cgraph->nodes[i]);
+        auto on_device = [&](const ggml_tensor * tensor) {
+            if (!tensor->buffer) {
+                return false;
+            }
+            const auto buft = ggml_backend_buffer_get_type(tensor->buffer);
+            return ggml_backend_buft_is_cuda(buft) &&
+                ((const ggml_backend_cuda_buffer_type_context *) buft->context)->device == cuda_ctx->device;
+        };
+        // mirrors ggml_cuda_mul_mat's routing to ggml_cuda_mul_mat_cublas -> the fused Q4_K/Q6_K GEMM
+        auto takes_kqf16 = [&](const ggml_tensor * mm, const ggml_tensor * src1) {
+            const ggml_tensor * w = mm->src[0];
+            const int64_t ne11 = src1->ne[1];
+            return !mm->src[2] && mm->type == GGML_TYPE_F32 && ggml_is_contiguous(mm) &&
+                ggml_get_op_params_i32(mm, 1) == GGML_HINT_NONE && on_device(w) && on_device(mm) &&
+                !ggml_cuda_should_use_mmvq(w->type, cc, ne11) &&
+                !ggml_cuda_should_use_mmq(w->type, cc, ne11, /*n_experts =*/ 0, ggml_cuda_kqf16_takes(w, src1, mm, cc)) &&
+                ggml_cuda_kqf16_takes(w, src1, mm, cc);
+        };
+        if (pair && glu->src[1] != nullptr && ggml_get_glu_op(glu) == GGML_GLU_OP_SWIGLU &&
+                ggml_get_op_params_i32(glu, 1) == 0 && glu->type == GGML_TYPE_F32 && ggml_is_contiguous(glu) &&
+                ggml_are_same_shape(glu, gate) && gate->op == GGML_OP_MUL_MAT && up->op == GGML_OP_MUL_MAT &&
+                gate->src[1] == up->src[1] && down->src[1] == glu &&
+                getenv("GGML_CUDA_CUBLAS_COMPUTE_TYPE") == nullptr &&
+                ggml_cuda_kqf16_glu_supported(gate->src[0], up->src[0], gate->src[1]->ne[1], cc) &&
+                takes_kqf16(gate, gate->src[1]) && takes_kqf16(up, up->src[1]) && takes_kqf16(down, glu) &&
+                ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU, GGML_OP_MUL_MAT }, { i + 3 })) {
+            const ggml_tensor * x = gate->src[1];
+            cuda_ctx->pf_fusion_counters[GGML_CUDA_PF_KQF16_GLU]++;
+            ggml_cuda_pool_alloc<half> x_f16(cuda_ctx->pool());
+            const half * x16 = ggml_cuda_shared_f16_src1(*cuda_ctx, x);
+            if (x16 == nullptr) {
+                x_f16.alloc(ggml_nelements(x));
+                const to_fp16_cuda_t convert_func = ggml_get_to_fp16_cuda(GGML_TYPE_F32);
+                convert_func(x->data, x_f16.get(), ggml_nelements(x), cuda_ctx->stream());
+                x16 = x_f16.get();
+            }
+            ggml_cuda_pool_alloc<half> h(cuda_ctx->pool(), ggml_nelements(glu));
+            ggml_cuda_kqf16_glu(*cuda_ctx, gate->src[0], up->src[0], x16, x->ne[0], h.get(), glu->ne[0], x->ne[1]);
+            ggml_cuda_mul_mat_cublas_impl<GGML_TYPE_F16>(*cuda_ctx, down->src[0], glu, down, h.get());
+            return 3;
+        }
+    }
+
     // Upstream fused gate/up + GLU MMQ kernel (#29948): one launch for both matmuls with the
     // GLU applied in the write-back. Checked before the Q8_0 pair fusion below: it covers more
     // types and also removes the GLU kernel. Stays behind ggml_cuda_should_use_mmq so Q4_K at
@@ -4875,14 +4967,16 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         }
     }
 
-    // swiglu -> f16 cuBLAS ffn_down on sm_120: write the GLU output in f16 straight into the
+    // swiglu -> f16 cuBLAS ffn_down on sm_120 and GB10: write the GLU output in f16 straight into the
     // cuBLAS src1 buffer instead of f32 + a separate f32->f16 conversion. Mirrors the
     // ggml_cuda_mul_mat / ggml_cuda_mul_mat_cublas routing so it only fires where master
-    // would run ggml_cuda_mul_mat_cublas_impl<GGML_TYPE_F16> on a contiguous src1.
-    if (node->op == GGML_OP_GLU && ggml_get_glu_op(node) == GGML_GLU_OP_SWIGLU &&
+    // would run ggml_cuda_mul_mat_cublas_impl<GGML_TYPE_F16> on a contiguous src1. The MUL_MAT must not end the
+    // graph: an eval callback (llama-imatrix) reads the f32 GLU output after a graph view that ends there.
+    if (node->op == GGML_OP_GLU && ggml_get_glu_op(node) == GGML_GLU_OP_SWIGLU && i + 2 < cgraph->n_nodes &&
             node->type == GGML_TYPE_F32 && ggml_is_contiguous(node) &&
             node->ne[2] == 1 && node->ne[3] == 1 &&
-            ggml_cuda_info().devices[cuda_ctx->device].cc == GGML_CUDA_CC_BLACKWELL &&
+            (ggml_cuda_info().devices[cuda_ctx->device].cc == GGML_CUDA_CC_BLACKWELL ||
+             ggml_cuda_info().devices[cuda_ctx->device].cc == GGML_CUDA_CC_DGX_SPARK) &&
             getenv("GGML_CUDA_CUBLAS_COMPUTE_TYPE") == nullptr &&
             ggml_can_fuse_subgraph(cgraph, i, {GGML_OP_GLU, GGML_OP_MUL_MAT}, {i + 1})) {
         ggml_tensor * mm = cgraph->nodes[i + 1];
@@ -4908,8 +5002,10 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 !ggml_cuda_should_use_mmvf(weight->type, cc, weight->ne, weight->nb, ne11) &&
                 !ggml_cuda_should_use_mmf(weight->type, cc, warp_size, weight->ne, weight->nb, ne11, /*mul_mat_id =*/ false) &&
                 !ggml_cuda_should_use_mmvq(weight->type, cc, ne11) &&
-                !ggml_cuda_should_use_mmq(weight->type, cc, ne11, /*n_experts =*/ 0) &&
+                !ggml_cuda_should_use_mmq(weight->type, cc, ne11, /*n_experts =*/ 0,
+                    cc == GGML_CUDA_CC_DGX_SPARK && ggml_cuda_kqf16_takes(weight, node, mm, cc)) &&
                 ggml_cuda_check_fusion_memory_ranges(cgraph, i, 2, out_nodes, 1)) {
+            cuda_ctx->pf_fusion_counters[GGML_CUDA_PF_SWIGLU_F16]++;
             ggml_cuda_pool_alloc<half> src1_f16(cuda_ctx->pool(), ggml_nelements(node));
             ggml_cuda_op_swiglu_f16_out(*cuda_ctx, node, src1_f16.get());
             ggml_cuda_mul_mat_cublas_impl<GGML_TYPE_F16>(*cuda_ctx, weight, node, mm, src1_f16.get());
@@ -5655,7 +5751,14 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     }
 
     if (cuda_ctx->stream_context().concurrent_events.empty() && ggml_cuda_can_fuse_add_rms_norm(cgraph, i)) {
-        ggml_cuda_op_add_rms_norm_fused(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2]);
+        ggml_cuda_norm_emit emit;
+        if ((emit.f16 = ggml_cuda_shared_f16_emit_target(*cuda_ctx, cgraph->nodes[i + 2])) != nullptr) {
+            emit.kind = NORM_EMIT_F16;
+        } else if (ggml_cuda_soa_x_emit_target(*cuda_ctx, cgraph->nodes[i + 2], cgraph->nodes[i + 2]->ne[0],
+                                               &emit.xq, &emit.xd, &emit.xs, &emit.mp, &emit.k)) {
+            emit.kind = NORM_EMIT_SOA_Q8;
+        }
+        ggml_cuda_op_add_rms_norm_fused(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2], emit);
         return 2;
     }
 
@@ -5778,9 +5881,11 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 sf.src1_data = nullptr;
                 sf.ne10 = 0;
                 sf.ne11 = 0;
+                sf.pending_src1 = nullptr;
                 cuda_ctx->shared_f16_convert_generation++;
 
                 auto & sx = cuda_ctx->soa_x_quant;
+                sx.pending_src1 = nullptr;
                 sx.src1 = nullptr;
                 sx.src1_data = nullptr;
                 sx.ne10 = 0;
@@ -5800,12 +5905,66 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                         break;
                     }
                 }
+                auto & emit = cuda_ctx->shared_f16_emit;
+                emit.clear();
+                auto & soa_emit = cuda_ctx->soa_x_emit;
+                soa_emit.clear();
                 if (first_mm >= 0 && cgraph->nodes[first_mm]->src[1]->ne[1] >= 128) {
-                    std::unordered_map<const ggml_tensor *, int> uses;
+                    const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+                    std::unordered_map<const ggml_tensor *, const ggml_tensor *> first_reader;
+                    // 1: the reader runs the fused Q4_K/Q6_K f16 GEMM, 2: the Q8_0 SoA GEMM, 3: the int8 Q4_K GEMM (as a
+                    // plain MUL_MAT or in its FFN arm, both gated like ggml_cuda_mul_mat's route), 0: none of them
+                    const auto emit_route = [cc](const ggml_tensor * mm) {
+                        const int64_t ne11 = mm->src[1]->ne[1];
+                        if (cc == GGML_CUDA_CC_DGX_SPARK && mm->src[0]->ne[1] >= 2048 &&
+                                ggml_cuda_should_use_q4k_gemm(mm->src[0], mm->src[1], mm)) {
+                            return 3;
+                        }
+                        const bool kqf16 = cc == GGML_CUDA_CC_DGX_SPARK &&
+                            ggml_cuda_kqf16_takes(mm->src[0], mm->src[1], mm, cc);
+                        if (kqf16 && !ggml_cuda_should_use_mmvq(mm->src[0]->type, cc, ne11) &&
+                                !ggml_cuda_should_use_mmq(mm->src[0]->type, cc, ne11, 0, kqf16)) {
+                            return 1;
+                        }
+                        if (cc == GGML_CUDA_CC_DGX_SPARK && mm->src[1]->type == GGML_TYPE_F32 &&
+                                mm->type == GGML_TYPE_F32 && ggml_cuda_soa_gemm_shape_ok(mm->src[0], ne11)) {
+                            return 2;
+                        }
+                        return 0;
+                    };
                     for (int j = first_mm; j < cgraph->n_nodes; ++j) {
                         const ggml_tensor * n = cgraph->nodes[j];
-                        if (n->op == GGML_OP_MUL_MAT && ++uses[n->src[1]] == 2) {
+                        if (n->op != GGML_OP_MUL_MAT) {
+                            continue;
+                        }
+                        auto it = first_reader.find(n->src[1]);
+                        if (it == first_reader.end()) {
+                            first_reader.emplace(n->src[1], n);
+                        } else if (it->second != nullptr) {
                             multi.push_back(n->src[1]);
+                            // the image is only worth writing early when the first reader takes the GEMM it feeds
+                            const int route = emit_route(it->second);
+                            if (route == 1) {
+                                emit.push_back({n->src[1], n->src[1]});
+                            } else if (route == 2 || route == 3) {
+                                soa_emit.push_back({n->src[1], n->src[1], route == 3});
+                            }
+                            it->second = nullptr;
+                        }
+                    }
+                    // single-reader inputs that are a RESHAPE of a MUL (the gated-norm output feeding ssm_out): the
+                    // fused norm computing the MUL writes the image, so the reader skips its conversion
+                    for (const auto & [src1, mm] : first_reader) {
+                        if (mm == nullptr || src1->op != GGML_OP_RESHAPE || src1->src[0] == nullptr ||
+                                src1->src[0]->op != GGML_OP_MUL || src1->data != src1->src[0]->data) {
+                            continue;
+                        }
+                        const int route = emit_route(mm);
+                        if (route == 1) {
+                            multi.push_back(src1);
+                            emit.push_back({src1->src[0], src1});
+                        } else if (route == 2 || route == 3) {
+                            soa_emit.push_back({src1->src[0], src1, route == 3});
                         }
                     }
                 }
@@ -5930,9 +6089,11 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 if (cuda_ctx->mmvq_shared_quant.invalidates(node)) {
                     cuda_ctx->mmvq_shared_quant.invalidate();
                 }
+                cuda_ctx->shared_f16_convert.commit_pending();
                 if (cuda_ctx->shared_f16_convert.invalidates(node)) {
                     cuda_ctx->shared_f16_convert.invalidate();
                 }
+                cuda_ctx->soa_x_quant.commit_pending();
                 if (cuda_ctx->soa_x_quant.invalidates(node)) {
                     cuda_ctx->soa_x_quant.invalidate();
                 }
@@ -7409,6 +7570,12 @@ static int64_t ggml_backend_cuda_fusion_counter(ggml_backend_t backend, const ch
     }
     if (strcmp(name, "gdn_mma_enabled") == 0) {
         return ggml_cuda_gdn_mma_enabled(ggml_cuda_info().devices[ctx->device].cc);
+    }
+    static const char * const pf_names[GGML_CUDA_PF_COUNT] = { "f16_shared_hit", "f16_shared_publish", "swiglu_f16", "kqf16_glu", "rms_silu_projection", "f16_norm_emit", "soa_norm_emit", "soa_ffn_x_hit", "soa_x_hit", "q4k_x_hit" };
+    for (int i = 0; i < GGML_CUDA_PF_COUNT; ++i) {
+        if (strcmp(name, pf_names[i]) == 0) {
+            return ctx->pf_fusion_counters[i];
+        }
     }
     return -1;
 }

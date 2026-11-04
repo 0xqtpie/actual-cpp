@@ -739,6 +739,7 @@ void ggml_cuda_mul_mat_soa_gemm(ggml_backend_cuda_context & ctx, const ggml_tens
             sq.generation == ctx.soa_x_quant_generation && sq.buffer &&
             sq.ne10 == K && sq.ne11 == M) {
         shared_quant_hit = true;
+        ctx.pf_fusion_counters[GGML_CUDA_PF_SOA_X_HIT]++;
     }
     bool shared_quant_publish = false;
     if (cache_candidate && !shared_quant_hit) {
@@ -786,8 +787,67 @@ void ggml_cuda_mul_mat_soa_gemm(ggml_backend_cuda_context & ctx, const ggml_tens
         sq.ne10       = K;
         sq.ne11       = M;
         sq.generation = ctx.soa_x_quant_generation;
+        sq.has_xs     = false;
     }
     ggml_cuda_mul_mat_soa_gemm_run(ctx, src0, (float *) dst->data, xq, xd, Mp, M, soa_gemm_split_m(M), N, K, row_bytes, nsm, stream);
+}
+
+bool ggml_cuda_soa_x_emit_target(ggml_backend_cuda_context & ctx, const ggml_tensor * out, int64_t row_len,
+                                 int8_t ** xq, float ** xd, half ** xs, int64_t * mp, int64_t * k) {
+    const auto it = std::find_if(ctx.soa_x_emit.begin(), ctx.soa_x_emit.end(),
+                                 [out](const auto & e) { return e.producer == out; });
+    if (it == ctx.soa_x_emit.end()) {
+        return false;
+    }
+    const ggml_tensor * src1 = it->src1;
+    const bool want_xs = it->q4k;
+    const int64_t K = src1->ne[0], M = src1->ne[1];
+    if ((row_len > 0 && K != row_len) || (want_xs && K % 256 != 0) || src1->type != GGML_TYPE_F32 || !ggml_is_contiguous(src1) ||
+            src1->ne[2] != 1 || src1->ne[3] != 1 || K % 32 != 0 || src1->data != out->data || ggml_nelements(src1) != ggml_nelements(out) || !ggml_is_contiguous(out) ||
+            M > SOA_GEMM_SLICE_M || ctx.curr_stream_no != 0 || ctx.mul_mat_id_fallback_active) {
+        return false;
+    }
+    auto & sq = ctx.soa_x_quant;
+    const int64_t Mp = soa_gemm_pad_m(M);
+    const size_t x_bytes = (size_t) Mp * K + (size_t) Mp * (K / 32) * (sizeof(float) + (want_xs ? sizeof(half) : 0));
+    if (sq.buffer_size < x_bytes) {
+        if (ctx.cuda_graph_capture_active) {
+            return false;
+        }
+        // grow at least 2x so the retired buffers together stay smaller than the live one
+        const size_t new_size = std::max(x_bytes, 2 * sq.buffer_size);
+        void * new_buffer = nullptr;
+        CUDA_CHECK(cudaMalloc(&new_buffer, new_size));
+        if (sq.buffer != nullptr) {
+            sq.retired.push_back({sq.buffer, sq.buffer_size});
+        }
+        sq.buffer      = new_buffer;
+        sq.buffer_size = new_size;
+    }
+    int8_t * q = (int8_t *) sq.buffer;
+    float  * d = (float *) (q + (size_t) Mp * K);
+    half   * s = want_xs ? (half *) (d + (size_t) Mp * (K / 32)) : nullptr;
+    if (Mp > M) {
+        // padding rows: q = 0, d = 0 (and s = 0), as quantize_row_q8_x_fxb / quantize_row_q8_x_q4g write them
+        CUDA_CHECK(cudaMemsetAsync(q + (size_t) M * K, 0, (size_t) (Mp - M) * K, ctx.stream()));
+        CUDA_CHECK(cudaMemset2DAsync(d + M, (size_t) Mp * sizeof(float), 0, (size_t) (Mp - M) * sizeof(float),
+                                     (size_t) (K / 32), ctx.stream()));
+        if (want_xs) {
+            CUDA_CHECK(cudaMemset2DAsync(s + (size_t) M * 8, (size_t) Mp * 8 * sizeof(half), 0,
+                                         (size_t) (Mp - M) * 8 * sizeof(half), (size_t) (K / 256), ctx.stream()));
+        }
+    }
+    sq.invalidate();
+    sq.generation   = ctx.soa_x_quant_generation;
+    sq.has_xs       = want_xs;
+    sq.pending_src1 = src1;
+    ctx.pf_fusion_counters[GGML_CUDA_PF_SOA_NORM_EMIT]++;
+    *xq = q;
+    *xd = d;
+    *xs = s;
+    *mp = Mp;
+    *k  = K;
+    return true;
 }
 
 // Pair arm (gate/up on one shared input): the caller owns the X quantization so both
@@ -859,14 +919,25 @@ void ggml_cuda_mul_mat_soa_gemm_ffn(ggml_backend_cuda_context & ctx, const ggml_
     const int64_t Mslice = soa_gemm_split_m(M);
     const size_t x_slice_bytes = (size_t) Mslice * K + (size_t) Mslice * (K / 32) * sizeof(float);
     const int64_t n_slices = (M + SOA_GEMM_SLICE_M - 1) / SOA_GEMM_SLICE_M;
-    ggml_cuda_pool_alloc<int8_t> xq_a(ctx.pool(), x_slice_bytes * n_slices);
-    GGML_ASSERT(xq_a.ptr != nullptr);
+    // one slice whose image a fused producer of the input already wrote (soa_x_emit): read it from the cache
+    const auto & sq = ctx.soa_x_quant;
+    const bool cached = n_slices == 1 && input->op != GGML_OP_NONE && ctx.curr_stream_no == 0 &&
+        !ctx.mul_mat_id_fallback_active && sq.src1 == input && sq.src1_data == input->data &&
+        sq.generation == ctx.soa_x_quant_generation && sq.buffer && sq.ne10 == K && sq.ne11 == M;
+    ggml_cuda_pool_alloc<int8_t> xq_a(ctx.pool());
+    if (cached) {
+        ctx.pf_fusion_counters[GGML_CUDA_PF_SOA_FFN_X_HIT]++;
+    } else {
+        xq_a.alloc(x_slice_bytes * n_slices);
+        GGML_ASSERT(xq_a.ptr != nullptr);
+    }
+    int8_t * x_image = cached ? (int8_t *) sq.buffer : xq_a.ptr;
     ggml_cuda_pool_alloc<int8_t> hq_a(ctx.pool(), (size_t) Mslice * F + (size_t) Mslice * (F / 32) * sizeof(float));
     GGML_ASSERT(hq_a.ptr != nullptr);
-    for (int64_t m0 = 0; m0 < M; m0 += SOA_GEMM_SLICE_M) {
+    for (int64_t m0 = 0; m0 < M && !cached; m0 += SOA_GEMM_SLICE_M) {
         const int64_t Ms = std::min<int64_t>(SOA_GEMM_SLICE_M, M - m0);
         const int64_t Msp = soa_gemm_pad_m(Ms);
-        int8_t * xq = xq_a.ptr + (m0 / SOA_GEMM_SLICE_M) * x_slice_bytes;
+        int8_t * xq = x_image + (m0 / SOA_GEMM_SLICE_M) * x_slice_bytes;
         quantize_row_q8_x_fxb<false><<<dim3((unsigned) Msp, (unsigned) ((K / 32 + 31) / 32)), 256, 0, stream>>>(
             (const float *) input->data + (size_t) m0 * K, xq, (float *) (xq + (size_t) Msp * K), (int) K, (int) Msp, (int) Ms);
         CUDA_CHECK(cudaGetLastError());
@@ -876,7 +947,7 @@ void ggml_cuda_mul_mat_soa_gemm_ffn(ggml_backend_cuda_context & ctx, const ggml_
     for (int64_t m0 = 0; m0 < M; m0 += SOA_GEMM_SLICE_M) {
         const int64_t Ms = std::min<int64_t>(SOA_GEMM_SLICE_M, M - m0);
         const int64_t Msp = soa_gemm_pad_m(Ms);
-        const int8_t * xq = xq_a.ptr + (m0 / SOA_GEMM_SLICE_M) * x_slice_bytes;
+        const int8_t * xq = x_image + (m0 / SOA_GEMM_SLICE_M) * x_slice_bytes;
         const float  * xd = (const float *) (xq + (size_t) Msp * K);
         int8_t * hq = hq_a.ptr;
         float  * hd = (float *) (hq + (size_t) Msp * F);

@@ -203,9 +203,12 @@ static __device__ __forceinline__ void sk_partial_in(float (&acc)[4][8][4], cons
 }
 
 // Runs superblocks [sb0, sb1) of one tile into acc (zeroed here).
-template <bool PLANT>
+// GLU: the tile's 128 B rows are 64 rows of gate W and the same 64 rows of up W2 (see kq_f16_glu_gemm), w0 counts
+// rows of both (output column w0 / 2).
+template <bool PLANT, bool GLU = false>
 static __device__ __forceinline__ void q4k_tile(float (&acc)[4][8][4], const half * X, int64_t ldx, const uint8_t * W,
-                                                int M, int K, half * dump, int tok0, int w0, int sb0, int sb1) {
+                                                int M, int K, half * dump, int tok0, int w0, int sb0, int sb1,
+                                                const uint8_t * W2 = nullptr) {
     extern __shared__ __align__(128) uint8_t kqf16_sm[];
     const uint32_t sA0 = smem_u32(kqf16_sm);
     const uint32_t sB0 = sA0 + 4 * SA_BYTES;
@@ -227,7 +230,11 @@ static __device__ __forceinline__ void q4k_tile(float (&acc)[4][8][4], const hal
 
     // pair p = stages 2p (low nibbles) and 2p+1 (high) of qs[32*(p&3) ..] of block p>>2; raw slot p % 3 holds the
     // block header and this pair's 32 qs bytes of every row
-    const uint8_t * wrow = W + (int64_t) (w0 + drow) * nb * Q4K_BYTES;
+    // GLU: B row r is gate (r & 8 == 0) or up row w0 / 2 + 8 * (r >> 4) + (r & 7), so mma n tiles 2p and 2p + 1 of a
+    // warp hold the gate and up values of the same 8 output columns in the same thread
+    const uint8_t * wrow = GLU ?
+        ((drow & 8) ? W2 : W) + (int64_t) (w0 / 2 + 8 * (drow >> 4) + (drow & 7)) * nb * Q4K_BYTES :
+        W + (int64_t) (w0 + drow) * nb * Q4K_BYTES;
     auto issue_raw = [&](int p) {
         const uint8_t * blk = wrow + (p >> 2) * Q4K_BYTES;
         const uint32_t dst = sR0 + (p % 3) * Q4_RAW_BYTES + drow * Q4_RAW_ROW;
@@ -501,6 +508,48 @@ kq_f16_gemm(const half * __restrict__ X, int64_t ldx, const uint8_t * __restrict
     (void) X; (void) ldx; (void) W; (void) D; (void) ldd; (void) M; (void) N; (void) K; (void) dump; (void) sp;
 #ifdef NO_DEVICE_CODE
     NO_DEVICE_CODE;   // the host gate (cp_async_available) never dispatches to an image without the kernel body
+#endif
+#endif
+}
+
+// Fused gate/up + GLU for Q4_K: H[t][c] = Epi()(G[t][c], U[t][c]) as f16 (round to nearest), where G and U are the
+// f32 values kq_f16_gemm<false, false> stores for gate weight Wg and up weight Wu (N rows each). Each CTA decodes 64
+// rows of both into one 128-row B tile, so every output runs the same superblock loop, MMA sequence and k order as in
+// kq_f16_gemm and G, U are bit-identical to it in plain mode (no stream-K split here: the caller only fuses shapes that
+// plan() runs plain). Tiles: 2 * N / BW weight tiles of 64 output columns.
+template <class Epi>
+__global__ void __launch_bounds__(NTH, 1)
+kq_f16_glu_gemm(const half * __restrict__ X, int64_t ldx, const uint8_t * __restrict__ Wg, const uint8_t * __restrict__ Wu,
+                half * __restrict__ H, int64_t ldh, int M, int N, int K, int tfast) {
+#ifdef KQF16_DEVICE
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int wt = warp & 3, ww = warp >> 2;
+    const int nb = K / QK, NW = 2 * N / BW, NT = (M + BT - 1) / BT;
+    const int tile = blockIdx.x;
+    const int tok0 = (tfast ? tile % NT : tile / NW) * BT;
+    const int w0 = (tfast ? tile / NT : tile % NW) * BW;
+    float acc[4][8][4];
+    q4k_tile<false, true>(acc, X, ldx, Wg, M, K, nullptr, tok0, w0, 0, nb, Wu);
+    const int g = lane >> 2, t4 = lane & 3;
+    const Epi epi;
+#pragma unroll
+    for (int mi = 0; mi < 4; mi++)
+#pragma unroll
+        for (int p = 0; p < 4; p++) {
+            const int t = tok0 + 64 * wt + 16 * mi + g;
+            const int c = w0 / 2 + 32 * ww + 8 * p + 2 * t4;
+            const float (&G)[4] = acc[mi][2 * p], (&U)[4] = acc[mi][2 * p + 1];
+            if (t < M) {
+                *(half2 *) (H + (int64_t) t * ldh + c) = __halves2half2(__float2half_rn(epi(G[0], U[0])), __float2half_rn(epi(G[1], U[1])));
+            }
+            if (t + 8 < M) {
+                *(half2 *) (H + (int64_t) (t + 8) * ldh + c) = __halves2half2(__float2half_rn(epi(G[2], U[2])), __float2half_rn(epi(G[3], U[3])));
+            }
+        }
+#else
+    (void) X; (void) ldx; (void) Wg; (void) Wu; (void) H; (void) ldh; (void) M; (void) N; (void) K; (void) tfast;
+#ifdef NO_DEVICE_CODE
+    NO_DEVICE_CODE;
 #endif
 #endif
 }

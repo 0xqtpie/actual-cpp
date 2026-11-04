@@ -753,12 +753,30 @@ static void q4g_run(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, f
     }
 }
 
+// The X image of `input` that a fused producer already wrote in this graph walk (ggml_cuda_soa_x_emit_target with the
+// xs plane), or nullptr. One slice only; the image is the producer's pure function of the input bytes.
+static int8_t * q4g_cached_x(ggml_backend_cuda_context & ctx, const ggml_tensor * input, int64_t K, int64_t M) {
+    const auto & sq = ctx.soa_x_quant;
+    if (M > Q4G_SLICE_M || input->op == GGML_OP_NONE || ctx.curr_stream_no != 0 || ctx.mul_mat_id_fallback_active ||
+            sq.src1 != input || sq.src1_data != input->data || sq.generation != ctx.soa_x_quant_generation ||
+            sq.buffer == nullptr || !sq.has_xs || sq.ne10 != K || sq.ne11 != M) {
+        return nullptr;
+    }
+    ctx.pf_fusion_counters[GGML_CUDA_PF_Q4K_X_HIT]++;
+    return (int8_t *) sq.buffer;
+}
+
 void ggml_cuda_mul_mat_q4k_gemm(ggml_backend_cuda_context & ctx, const ggml_tensor * src0,
                                 const ggml_tensor * src1, ggml_tensor * dst) {
     GGML_ASSERT(src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && src0->ne[0] == src1->ne[0]);
     const int M = (int) src1->ne[1], N = (int) src0->ne[1], K = (int) src0->ne[0];
     q4g_counters[0]++;
     cudaStream_t stream = ctx.stream();
+    if (int8_t * cached = q4g_cached_x(ctx, src1, K, M)) {
+        const int Mp = (int) q4g_pad_m(M);
+        q4g_run(ctx, src0, (float *) dst->data, q4g_x_at(cached, Mp, K), Mp, M, q4g_split_m(M), N, K, stream);
+        return;
+    }
     const int Mslice = q4g_split_m(M);
     ggml_cuda_pool_alloc<int8_t> x_a(ctx.pool(), q4g_x_bytes(Mslice, K));
     for (int m0 = 0; m0 < M; m0 += Q4G_SLICE_M) {
@@ -794,15 +812,17 @@ void ggml_cuda_mul_mat_q4k_gemm_ffn(ggml_backend_cuda_context & ctx, const ggml_
     const int64_t Mslice = q4g_split_m(M);
     const size_t x_slice_bytes = q4g_x_bytes(Mslice, K);
     const int64_t n_slices = (M + Q4G_SLICE_M - 1) / Q4G_SLICE_M;
-    ggml_cuda_pool_alloc<int8_t> x_a(ctx.pool(), x_slice_bytes * n_slices);
+    int8_t * cached = q4g_cached_x(ctx, input, K, M);
+    ggml_cuda_pool_alloc<int8_t> x_a(ctx.pool());
+    int8_t * x_image = cached ? cached : x_a.alloc(x_slice_bytes * n_slices);
     // f16 route: every slice writes its rows of one [M][F] buffer and one kqf16 call runs ffn_down on all M rows,
     // exactly the call (and stream-K plan) of the unfused route
     ggml_cuda_pool_alloc<int8_t> h_a(ctx.pool(), down_int8 ? q4g_x_bytes(Mslice, F) : (size_t) n_slices * Mslice * F * sizeof(half));
-    for (int64_t m0 = 0; m0 < M; m0 += Q4G_SLICE_M) {
+    for (int64_t m0 = 0; m0 < M && cached == nullptr; m0 += Q4G_SLICE_M) {
         const int64_t Ms = std::min<int64_t>(Q4G_SLICE_M, M - m0);
         const int64_t Msp = q4g_pad_m(Ms);
         q4g_quantize<false>((const float *) input->data + (size_t) m0 * K, nullptr,
-                            q4g_x_at(x_a.ptr + (m0 / Q4G_SLICE_M) * x_slice_bytes, Msp, K), (int) K, (int) Msp, (int) Ms, stream);
+                            q4g_x_at(x_image + (m0 / Q4G_SLICE_M) * x_slice_bytes, Msp, K), (int) K, (int) Msp, (int) Ms, stream);
     }
     if (down_int8) {
         CUDA_SET_SHARED_MEMORY_LIMIT((mmq_q4k_gemm_kernel<GGML_CUDA_Q4K_GEMM_PLANT, true, Q4G_EMIT_Q8>), Q4G_SMEM_BYTES);
@@ -813,7 +833,7 @@ void ggml_cuda_mul_mat_q4k_gemm_ffn(ggml_backend_cuda_context & ctx, const ggml_
     for (int64_t m0 = 0; m0 < M; m0 += Q4G_SLICE_M) {
         const int64_t Ms = std::min<int64_t>(Q4G_SLICE_M, M - m0);
         const int64_t Msp = q4g_pad_m(Ms);
-        const q4g_x_image xi = q4g_x_at(x_a.ptr + (m0 / Q4G_SLICE_M) * x_slice_bytes, Msp, K);
+        const q4g_x_image xi = q4g_x_at(x_image + (m0 / Q4G_SLICE_M) * x_slice_bytes, Msp, K);
         // padding rows have q = 0, d = 0, s = 0, so their emitted swiglu rows are zeros as well
         dim3 grid((unsigned) ((Msp / Q4G_BM) * (F / Q4G_DUAL_BN)), 1);
         if (down_int8) {

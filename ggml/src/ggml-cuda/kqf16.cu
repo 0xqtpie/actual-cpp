@@ -1,4 +1,5 @@
 #include "kqf16-mm.cuh"
+#include "unary.cuh"
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 #include "kqf16.cuh"
@@ -79,6 +80,47 @@ void ggml_cuda_kqf16_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor 
         CUDA_SET_SHARED_MEMORY_LIMIT((kqf16::kq_f16_gemm<false, false>), kqf16::smem_bytes(false));
     }
     kqf16::launch(q6, x, ldx, src0->data, dst, ldd, M, N, K, sp, stream);
+    CUDA_CHECK(cudaGetLastError());
+#endif
+}
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// unary_gated_op_kernel<op_silu, float>'s value: silu(gate) * up
+struct kqf16_swiglu_epi {
+    __device__ __forceinline__ float operator()(float gate, float up) const { return ggml_cuda_op_silu_single(gate) * up; }
+};
+#endif
+
+bool ggml_cuda_kqf16_glu_supported(const ggml_tensor * gate, const ggml_tensor * up, int64_t ne11, int cc) {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    GGML_UNUSED(gate); GGML_UNUSED(up); GGML_UNUSED(ne11); GGML_UNUSED(cc);
+    return false;
+#else
+    if (cc != GGML_CUDA_CC_DGX_SPARK || gate->type != GGML_TYPE_Q4_K || up->type != GGML_TYPE_Q4_K ||
+            !ggml_are_same_shape(gate, up) || !ggml_cuda_kqf16_supported(gate, ne11, cc) ||
+            !ggml_cuda_kqf16_supported(up, ne11, cc)) {
+        return false;
+    }
+    // bit-identical to the two unfused GEMMs only when those run plain (no stream-K split)
+    const int nsm = ggml_cuda_info().devices[ggml_cuda_get_device()].nsm;
+    return kqf16::plan((int) ne11, (int) gate->ne[1], nsm).sk_ctas == 0;
+#endif
+}
+
+void ggml_cuda_kqf16_glu(ggml_backend_cuda_context & ctx, const ggml_tensor * gate, const ggml_tensor * up,
+                         const half * x, int64_t ldx, half * dst, int64_t ldd, int64_t ne11) {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    GGML_UNUSED(ctx); GGML_UNUSED(gate); GGML_UNUSED(up); GGML_UNUSED(x); GGML_UNUSED(ldx); GGML_UNUSED(dst);
+    GGML_UNUSED(ldd); GGML_UNUSED(ne11);
+    GGML_ABORT("kqf16 is CUDA-only");
+#else
+    GGML_ASSERT(ldx % 8 == 0 && (uintptr_t) x % 16 == 0 && ldd % 2 == 0 && (uintptr_t) dst % 4 == 0);
+    const int M = (int) ne11, N = (int) gate->ne[1], K = (int) gate->ne[0];
+    const int T = (2 * N / kqf16::BW) * ((M + kqf16::BT - 1) / kqf16::BT);
+    CUDA_SET_SHARED_MEMORY_LIMIT((kqf16::kq_f16_glu_gemm<kqf16_swiglu_epi>), kqf16::smem_bytes(false));
+    kqf16::kq_f16_glu_gemm<kqf16_swiglu_epi><<<T, kqf16::NTH, kqf16::smem_bytes(false), ctx.stream()>>>(
+        x, ldx, (const uint8_t *) gate->data, (const uint8_t *) up->data, dst, ldd, M, N, K,
+        ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_DGX_SPARK);
     CUDA_CHECK(cudaGetLastError());
 #endif
 }

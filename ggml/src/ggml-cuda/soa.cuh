@@ -82,3 +82,24 @@ void ggml_cuda_soa_get_tensor(cudaStream_t stream, const ggml_tensor * t, void *
 // write that covers the whole base tensor only clears the mark; a partial write first
 // restores GGUF bytes on the device (stream-ordered). Aborts while the stream captures.
 void ggml_cuda_soa_prepare_write(cudaStream_t stream, const ggml_tensor * t, size_t offset, size_t size);
+
+// Per-32-block X quantization of the SoA GEMM image for writers other than quantize_row_q8_x_fxb (fused norms), with
+// its math so the bytes are the same: d_inv = 127/amax, q = roundf(x*d_inv) (half away from zero), d = 1/d_inv;
+// amax == 0 -> q = 0, d = 0. amax is the block's fmaxf(0, |x|) maximum (any order: fmaxf is exact and drops NaN).
+static __device__ __forceinline__ int8_t soa_x_quant_value(float x, float amax) {
+    const float d_inv = 127.0f / amax;
+    return amax == 0.0f ? (int8_t) 0 : (int8_t) roundf(x * d_inv);
+}
+static __device__ __forceinline__ float soa_x_quant_scale(float amax) {
+    const float d_inv = 127.0f / amax;
+    return amax == 0.0f ? 0.0f : 1.0f / d_inv;
+}
+// sum of the block's q over the warp that holds it (one element per lane), exact in int
+static __device__ __forceinline__ int soa_x_quant_block_sum(int8_t q) {
+    int sum = q;
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        sum += __shfl_xor_sync(0xFFFFFFFFu, sum, offset, 32);
+    }
+    return sum;
+}

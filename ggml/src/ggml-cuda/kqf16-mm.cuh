@@ -16,3 +16,11 @@ bool ggml_cuda_kqf16_supported(const ggml_tensor * src0, int64_t ne11, int cc);
 // dst[t][w] (f32, row stride ldd) = sum_k x[t][k] (f16, row stride ldx) * dequant(src0)[w][k], t < ne11.
 void ggml_cuda_kqf16_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const half * x, int64_t ldx,
                              float * dst, int64_t ldd, int64_t ne11);
+
+// Fused gate/up + swiglu (GB10): both weights Q4_K with the same shape, each supported, and a token count at which
+// the unfused GEMMs run plain, so the fused values are bit-identical to them.
+bool ggml_cuda_kqf16_glu_supported(const ggml_tensor * gate, const ggml_tensor * up, int64_t ne11, int cc);
+
+// dst[t][c] (f16, row stride ldd) = f16(silu(G[t][c]) * U[t][c]), G and U = ggml_cuda_kqf16_mul_mat of x with gate / up.
+void ggml_cuda_kqf16_glu(ggml_backend_cuda_context & ctx, const ggml_tensor * gate, const ggml_tensor * up,
+                         const half * x, int64_t ldx, half * dst, int64_t ldd, int64_t ne11);

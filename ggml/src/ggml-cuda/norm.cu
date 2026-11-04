@@ -1,5 +1,6 @@
 #include "norm.cuh"
 #include "unary.cuh"
+#include "soa.cuh"
 #include <cstdint>
 
 template <int block_size>
@@ -159,8 +160,11 @@ static __global__ void rms_norm_f32(const float * x,
     }
 }
 
+// EMIT: also write the output as a MUL_MAT input image (ggml_cuda_norm_emit); for NORM_EMIT_SOA_Q8 each warp holds
+// one 32-element block (emit.k % 32 == 0 and every row starts at a multiple of 128)
+template <int EMIT = NORM_EMIT_NONE>
 static __global__ void rms_norm_silu_gate_128(const float * x, const float * weight, const float * gate,
-                                             float * dst, float eps) {
+                                             float * dst, float eps, const ggml_cuda_norm_emit emit) {
     ggml_cuda_pdl_lc();
     const size_t offset = size_t(blockIdx.x)*128;
     const int col = threadIdx.x;
@@ -172,16 +176,47 @@ static __global__ void rms_norm_silu_gate_128(const float * x, const float * wei
     sum = block_reduce<block_reduce_method::SUM, 128>(sum, sums);
     const float scale = rsqrtf(sum/128 + eps);
     const float normalized = scale*value*weight[col];
-    dst[offset + col] = ggml_cuda_op_silu_single(gate[offset + col])*normalized;
+    const float v = ggml_cuda_op_silu_single(gate[offset + col])*normalized;
+    dst[offset + col] = v;
+    if constexpr (EMIT == NORM_EMIT_F16) {
+        emit.f16[offset + col] = __float2half_rn(v);
+    } else if constexpr (EMIT == NORM_EMIT_SOA_Q8) {
+        float amax = fmaxf(0.0f, fabsf(v));
+#pragma unroll
+        for (int mask = 16; mask > 0; mask >>= 1) {
+            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, mask, 32));
+        }
+        const int64_t i = int64_t(offset) + col;
+        const int8_t q = soa_x_quant_value(v, amax);
+        emit.xq[i] = q;
+        const int sum = emit.xs ? soa_x_quant_block_sum(q) : 0;
+        if ((col & 31) == 0) {
+            const int64_t b = (i % emit.k) / 32, row = i / emit.k;
+            emit.xd[b * emit.mp + row] = soa_x_quant_scale(amax);
+            if (emit.xs) {
+                emit.xs[((b / 8) * emit.mp + row) * 8 + b % 8] = __float2half_rn(soa_x_quant_scale(amax) * (float) sum);
+            }
+        }
+    }
 }
 
 void ggml_cuda_op_rms_norm_silu_gate(ggml_backend_cuda_context & ctx, const ggml_tensor * norm,
-                                    const ggml_tensor * weight, const ggml_tensor * gate, ggml_tensor * dst) {
+                                    const ggml_tensor * weight, const ggml_tensor * gate, ggml_tensor * dst,
+                                    const ggml_cuda_norm_emit & emit) {
     const auto rows = static_cast<unsigned int>(ggml_nelements(dst)/128);
     const ggml_cuda_kernel_launch_params params = {dim3(rows), dim3(128), 32*sizeof(float), ctx.stream()};
-    ggml_cuda_kernel_launch(rms_norm_silu_gate_128, params,
-        static_cast<const float *>(norm->src[0]->data), static_cast<const float *>(weight->data),
-        static_cast<const float *>(gate->data), static_cast<float *>(dst->data), ggml_get_op_params_f32(norm, 0));
+    const auto launch = [&](auto kernel) {
+        ggml_cuda_kernel_launch(kernel, params,
+            static_cast<const float *>(norm->src[0]->data), static_cast<const float *>(weight->data),
+            static_cast<const float *>(gate->data), static_cast<float *>(dst->data), ggml_get_op_params_f32(norm, 0),
+            emit);
+    };
+    GGML_ASSERT(emit.kind != NORM_EMIT_SOA_Q8 || (emit.k > 0 && emit.k % 32 == 0));
+    switch (emit.kind) {
+        case NORM_EMIT_F16:    launch(rms_norm_silu_gate_128<NORM_EMIT_F16>);    break;
+        case NORM_EMIT_SOA_Q8: launch(rms_norm_silu_gate_128<NORM_EMIT_SOA_Q8>); break;
+        default:               launch(rms_norm_silu_gate_128<>);                 break;
+    }
 }
 
 template <int block_size, int columns = 0>
@@ -240,12 +275,16 @@ void ggml_cuda_op_add_rms_norm_mul(ggml_backend_cuda_context & ctx, ggml_tensor 
 }
 
 // residual ADD followed by RMS_NORM * weight: same arithmetic as k_bin_bcast(op_add) then
-// rms_norm_f32<block_size, true>, with the sum kept in a register between the two
-template <int block_size>
+// rms_norm_f32<block_size, true>, with the sum kept in a register between the two.
+// EMIT also writes the MUL output as a MUL_MAT input image (ggml_cuda_norm_emit): NORM_EMIT_F16 rounded to f16 like the
+// f32 -> f16 convert kernel, NORM_EMIT_SOA_Q8 as the SoA GEMM's X image (quantize_row_q8_x_fxb's math; ncols % 32 == 0,
+// so the 32 lanes of a warp hold the 32 columns of one block).
+template <int block_size, int EMIT = NORM_EMIT_NONE>
 static __global__ void add_rms_norm_mul_f32(const float * a, const float * b, float * sum_dst, float * dst,
                                             const int ncols, const float eps, const float * mul,
                                             const int64_t mul_stride_row, const uint3 mul_ncols_packed,
-                                            const uint3 mul_nrows_packed) {
+                                            const uint3 mul_nrows_packed, const ggml_cuda_norm_emit emit) {
+    static_assert(EMIT != NORM_EMIT_SOA_Q8 || block_size % 32 == 0, "a Q8 block must be one warp");
     ggml_cuda_pdl_lc();
     const int row = blockIdx.x;
     const int tid = threadIdx.x;
@@ -273,7 +312,27 @@ static __global__ void add_rms_norm_mul_f32(const float * a, const float * b, fl
 
     for (int col = tid; col < ncols; col += block_size) {
         const int mul_col = fastmodulo(col, mul_ncols_packed);
-        dst[col]          = scale * sum_dst[col] * mul[mul_col];
+        const float v     = scale * sum_dst[col] * mul[mul_col];
+        dst[col]          = v;
+        if constexpr (EMIT == NORM_EMIT_F16) {
+            emit.f16[int64_t(row)*ncols + col] = __float2half_rn(v);
+        } else if constexpr (EMIT == NORM_EMIT_SOA_Q8) {
+            float amax = fmaxf(0.0f, fabsf(v));
+#pragma unroll
+            for (int offset = 16; offset > 0; offset >>= 1) {
+                amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, offset, 32));
+            }
+            const int8_t q = soa_x_quant_value(v, amax);
+            emit.xq[int64_t(row)*ncols + col] = q;
+            const int sum = emit.xs ? soa_x_quant_block_sum(q) : 0;
+            if ((tid & 31) == 0) {
+                const int64_t b = col / 32;
+                emit.xd[b*emit.mp + row] = soa_x_quant_scale(amax);
+                if (emit.xs) {
+                    emit.xs[((b / 8)*emit.mp + row)*8 + b % 8] = __float2half_rn(soa_x_quant_scale(amax) * (float) sum);
+                }
+            }
+        }
     }
 }
 
@@ -850,7 +909,7 @@ void ggml_cuda_op_l2_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 }
 
 void ggml_cuda_op_add_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * add, ggml_tensor * rms_norm,
-                                     ggml_tensor * mul_tensor) {
+                                     ggml_tensor * mul_tensor, const ggml_cuda_norm_emit & emit) {
     float eps = 0.0f;
     memcpy(&eps, rms_norm->op_params, sizeof(float));
     GGML_ASSERT(eps >= 0.0f);
@@ -867,15 +926,23 @@ void ggml_cuda_op_add_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tenso
     float * sum_dst = (float *) add->data;
     float * dst     = (float *) mul_tensor->data;
     const float * mul = (const float *) mul_src->data;
+    const auto launch = [&](auto kernel, int block_size) {
+        const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params{blocks_num, dim3(block_size, 1, 1), 32 * sizeof(float), ctx.stream()};
+        ggml_cuda_kernel_launch(kernel, launch_params, a, b, sum_dst, dst, ncols, eps, mul,
+                                mul_stride_row, mul_ncols_packed, mul_nrows_packed, emit);
+    };
+    GGML_ASSERT(emit.kind != NORM_EMIT_SOA_Q8 || ncols % 32 == 0);
     if (ncols < 1024) {
-        const dim3 block_dims(256, 1, 1);
-        const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params{blocks_num, block_dims, 32 * sizeof(float), ctx.stream()};
-        ggml_cuda_kernel_launch(add_rms_norm_mul_f32<256>, launch_params, a, b, sum_dst, dst, ncols, eps, mul,
-                                mul_stride_row, mul_ncols_packed, mul_nrows_packed);
+        switch (emit.kind) {
+            case NORM_EMIT_F16:    launch(add_rms_norm_mul_f32<256, NORM_EMIT_F16>, 256);    break;
+            case NORM_EMIT_SOA_Q8: launch(add_rms_norm_mul_f32<256, NORM_EMIT_SOA_Q8>, 256); break;
+            default:               launch(add_rms_norm_mul_f32<256>, 256);                   break;
+        }
     } else {
-        const dim3 block_dims(1024, 1, 1);
-        const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params{blocks_num, block_dims, 32 * sizeof(float), ctx.stream()};
-        ggml_cuda_kernel_launch(add_rms_norm_mul_f32<1024>, launch_params, a, b, sum_dst, dst, ncols, eps, mul,
-                                mul_stride_row, mul_ncols_packed, mul_nrows_packed);
+        switch (emit.kind) {
+            case NORM_EMIT_F16:    launch(add_rms_norm_mul_f32<1024, NORM_EMIT_F16>, 1024);    break;
+            case NORM_EMIT_SOA_Q8: launch(add_rms_norm_mul_f32<1024, NORM_EMIT_SOA_Q8>, 1024); break;
+            default:               launch(add_rms_norm_mul_f32<1024>, 1024);                   break;
+        }
     }
 }

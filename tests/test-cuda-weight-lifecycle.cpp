@@ -82,6 +82,92 @@ static void compare(fixture & candidate, fixture & reference, ggml_backend_t a, 
     printf("PASS %s\n", name);
 }
 
+// A weight freed and recreated at the same host and device addresses (ggml_context memory and buffer offset reused, as
+// malloc and the allocator do) after both backends captured CUDA graphs that read the old, Q8_0 SoA-repacked weight. The
+// graph keys, node structs, data pointers, shapes and strides all match, and recreating a tensor changes no layout epoch,
+// so only the weight's layout state tells the graphs apart: the new weight holds GGUF bytes and neither backend may replay
+// the old SoA kernels on them.
+static void recreated_at_same_address(ggml_backend_t a, ggml_backend_t b) {
+    constexpr int rows = 128, cols = 256, width = 512;
+    std::vector<uint8_t> wmem(ggml_tensor_overhead()*2), cmem(ggml_tensor_overhead()*4 + ggml_graph_overhead());
+    ggml_context * wctx = ggml_init({wmem.size(), wmem.data(), true});
+    ggml_context * cctx = ggml_init({cmem.size(), cmem.data(), true});
+    ggml_tensor * w = ggml_new_tensor_2d(wctx, GGML_TYPE_Q8_0, cols, rows);
+    ggml_tensor * x = ggml_new_tensor_2d(cctx, GGML_TYPE_F32, cols, width);
+    ggml_tensor * y = ggml_mul_mat(cctx, w, x);
+    ggml_cgraph * graph = ggml_new_graph(cctx);
+    ggml_build_forward_expand(graph, y);
+    ggml_backend_buffer_t wbuf = ggml_backend_alloc_ctx_tensors(wctx, a);
+    ggml_backend_buffer_t cbuf = ggml_backend_alloc_ctx_tensors(cctx, a);
+    GGML_ASSERT(wbuf && cbuf);
+    ggml_backend_buffer_set_usage(wbuf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    void * const w_data = w->data, * const x_data = x->data, * const y_data = y->data;
+    const ggml_tensor * const node = y;
+
+    fixture reference(a, rows, cols, width, false);
+    std::vector<float> input(size_t(cols)*width);
+    for (size_t i = 0; i < input.size(); ++i) {
+        input[i] = std::sin(float(i%193)*0.031f);
+    }
+    auto check = [&](ggml_backend_t backend, const std::vector<float> & expected, const char * name) {
+        GGML_ASSERT(ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS);
+        ggml_backend_synchronize(backend);
+        std::vector<float> actual(ggml_nelements(y));
+        ggml_backend_tensor_get(y, actual.data(), 0, ggml_nbytes(y));
+        double error = 0, scale = 0;
+        for (size_t j = 0; j < actual.size(); ++j) {
+            if (!std::isfinite(actual[j])) {
+                fprintf(stderr, "%s: non-finite output at %zu\n", name, j);
+                GGML_ABORT("weight recreated at a repacked weight's address read with a stale layout");
+            }
+            error += double(actual[j] - expected[j])*(actual[j] - expected[j]);
+            scale += double(expected[j])*expected[j];
+        }
+        if (error > 1e-10*std::max(1.0, scale)) {
+            fprintf(stderr, "%s: normalized squared error %.9g\n", name, error/std::max(1.0, scale));
+            GGML_ABORT("weight recreated at a repacked weight's address read with a stale layout");
+        }
+    };
+
+    auto data = weights(rows, cols, 5);
+    ggml_backend_tensor_set(x, input.data(), 0, input.size()*sizeof(float));
+    ggml_backend_tensor_set(w, data.data(), 0, data.size());
+    ggml_backend_tensor_set(reference.weights, data.data(), 0, data.size());
+    auto expected = reference.run(a);
+    // a: eager (repacks), b: eager, a: eager, b: captures, a: captures, b: replays
+    for (int i = 0; i < 6; ++i) {
+        check(i%2 ? b : a, expected, "same-address recreation, first weight");
+    }
+
+    ggml_free(cctx);
+    ggml_free(wctx);
+    wctx = ggml_init({wmem.size(), wmem.data(), true});
+    cctx = ggml_init({cmem.size(), cmem.data(), true});
+    w = ggml_new_tensor_2d(wctx, GGML_TYPE_Q8_0, cols, rows);
+    x = ggml_new_tensor_2d(cctx, GGML_TYPE_F32, cols, width);
+    y = ggml_mul_mat(cctx, w, x);
+    graph = ggml_new_graph(cctx);
+    ggml_build_forward_expand(graph, y);
+    GGML_ASSERT(y == node);
+    GGML_ASSERT(ggml_backend_tensor_alloc(wbuf, w, w_data) == GGML_STATUS_SUCCESS);
+    GGML_ASSERT(ggml_backend_tensor_alloc(cbuf, x, x_data) == GGML_STATUS_SUCCESS);
+    GGML_ASSERT(ggml_backend_tensor_alloc(cbuf, y, y_data) == GGML_STATUS_SUCCESS);
+
+    data = weights(rows, cols, 6);
+    ggml_backend_tensor_set(x, input.data(), 0, input.size()*sizeof(float));
+    ggml_backend_tensor_set(w, data.data(), 0, data.size());
+    ggml_backend_tensor_set(reference.weights, data.data(), 0, data.size());
+    expected = reference.run(a);
+    for (int i = 0; i < 4; ++i) {
+        check(i%2 ? a : b, expected, "same-address recreation, second weight");
+    }
+    ggml_backend_buffer_free(cbuf);
+    ggml_backend_buffer_free(wbuf);
+    ggml_free(cctx);
+    ggml_free(wctx);
+    printf("PASS same-address recreation\n");
+}
+
 int main(int argc, char ** argv) {
     const bool pressure = argc == 2 && std::strcmp(argv[1], "--pressure") == 0;
     ggml_backend_load_all();
@@ -185,6 +271,7 @@ int main(int argc, char ** argv) {
         ggml_backend_buffer_free(pressure_buffer);
         compare(candidate, reference, a, b, "after memory pressure");
     }
+    recreated_at_same_address(a, b);
     for (int width : {1, 511, 512, 513}) {
         fixture candidate(a, 128, 256, width, true);
         fixture reference(a, 128, 256, width, false);
@@ -205,5 +292,5 @@ int main(int argc, char ** argv) {
     }
     ggml_backend_free(b);
     ggml_backend_free(a);
-    printf("PASS: %d lifecycle/fallback cases\n", pressure ? 40 : 37);
+    printf("PASS: %d lifecycle/fallback cases\n", pressure ? 41 : 38);
 }

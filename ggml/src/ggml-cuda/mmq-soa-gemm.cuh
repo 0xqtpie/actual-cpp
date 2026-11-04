@@ -43,3 +43,12 @@ void ggml_cuda_mul_mat_soa_gemm_ffn(ggml_backend_cuda_context & ctx, const ggml_
 // same math as the fused MMQ path's quantize_mmq_q8_1<..., true>.
 void ggml_cuda_mul_mat_soa_gemm_swiglu(ggml_backend_cuda_context & ctx, const ggml_tensor * src0,
                                        const ggml_tensor * glu, ggml_tensor * dst);
+
+// Fused producers of an SoA GEMM input (GB10): when `out` is a producer in soa_x_emit and its MUL_MAT input fits one
+// slice, reserves the soa_x_quant image (padding rows zeroed), publishes it as the pending entry for that input and
+// returns its xq / xd / padded row count / row length k; the caller then writes the input's rows with
+// quantize_row_q8_x_fxb's math. When the input's first reader runs the int8 Q4_K GEMM, *xs is the image's block-sum
+// plane (quantize_row_q8_x_q4g's layout, which shares xq / xd and the 128-row padding), else nullptr. row_len > 0:
+// refuse unless the input's rows are row_len long.
+bool ggml_cuda_soa_x_emit_target(ggml_backend_cuda_context & ctx, const ggml_tensor * out, int64_t row_len,
+                                 int8_t ** xq, float ** xd, half ** xs, int64_t * mp, int64_t * k);

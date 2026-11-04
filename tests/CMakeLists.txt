@@ -508,6 +508,15 @@ if (GGML_CUDA)
                ARGS test -b CUDA0 -o MUL_MAT -p "q4k|one_hot")
     set_tests_properties(test-backend-ops-cuda-q4ksoa PROPERTIES ENVIRONMENT_MODIFICATION
         "GGML_CUDA_Q4K_SOA=unset:;GGML_CUDA_Q4K_SOA_MIN_NE11=unset:;GGML_TEST_Q4K_REQUIRED=set:1")
+    # the GB10 prefill activation-format fusion cases (shared images, norm emission, fused gate/up GEMMs, cache keys) at
+    # the default environment and with the int8 Q4_K GEMM off, where the fused Q4_K f16 GEMM takes the Q4_K blocks
+    llama_test(test-backend-ops NAME test-backend-ops-cuda-pf
+               ARGS test -b CUDA0 -o MUL_MAT -p "pf_|kqf16_ffn,|rms_silu_projection")
+    set_tests_properties(test-backend-ops-cuda-pf PROPERTIES ENVIRONMENT_MODIFICATION
+        "GGML_CUDA_Q4K_SOA=unset:;GGML_CUDA_Q4K_SOA_MIN_NE11=unset:")
+    llama_test(test-backend-ops NAME test-backend-ops-cuda-pf-q4k-off
+               ARGS test -b CUDA0 -o MUL_MAT -p "pf_|kqf16_ffn,|rms_silu_projection")
+    set_tests_properties(test-backend-ops-cuda-pf-q4k-off PROPERTIES ENVIRONMENT GGML_CUDA_Q4K_SOA=0)
     # the Q8_0 MUL_MAT cases with the Q8_0 SoA layout forced off, so the GGUF-layout MMQ/MMVQ readers stay covered
     # on GB10, where the layout is the default
     llama_test(test-backend-ops NAME test-backend-ops-cuda-q8soa-off
