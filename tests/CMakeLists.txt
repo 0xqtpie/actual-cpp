@@ -497,10 +497,17 @@ llama_build_and_test(test-backend-ops.cpp)
 if (GGML_CUDA)
     llama_test(test-backend-ops NAME test-backend-ops-cuda-kqf16
                ARGS test -b CUDA0 -o MUL_MAT -p "type_a=q[46]_K")
-    set_tests_properties(test-backend-ops-cuda-kqf16 PROPERTIES ENVIRONMENT GGML_CUDA_Q4K_F16_FUSED=1)
+    set_tests_properties(test-backend-ops-cuda-kqf16 PROPERTIES ENVIRONMENT "GGML_CUDA_Q4K_F16_FUSED=1;GGML_CUDA_Q4K_SOA=0")
     llama_test(test-backend-ops NAME test-backend-ops-cuda-kqf16-off
                ARGS test -b CUDA0 -o MUL_MAT -p "type_a=q[46]_K")
-    set_tests_properties(test-backend-ops-cuda-kqf16-off PROPERTIES ENVIRONMENT GGML_CUDA_Q4K_F16_FUSED=0)
+    set_tests_properties(test-backend-ops-cuda-kqf16-off PROPERTIES ENVIRONMENT "GGML_CUDA_Q4K_F16_FUSED=0;GGML_CUDA_Q4K_SOA=0")
+    # the int8 Q4_K GEMM cases (plain, ragged, sliced, FFN arms, views) at the default environment, its default route
+    # on GB10; the two kqf16 tests above force it off so kqf16 and MMQ stay covered there. GGML_TEST_Q4K_REQUIRED
+    # turns a disabled GEMM on GB10 into a failure instead of "not supported"
+    llama_test(test-backend-ops NAME test-backend-ops-cuda-q4ksoa
+               ARGS test -b CUDA0 -o MUL_MAT -p "q4k|one_hot")
+    set_tests_properties(test-backend-ops-cuda-q4ksoa PROPERTIES ENVIRONMENT_MODIFICATION
+        "GGML_CUDA_Q4K_SOA=unset:;GGML_CUDA_Q4K_SOA_MIN_NE11=unset:;GGML_TEST_Q4K_REQUIRED=set:1")
     # the Q8_0 MUL_MAT cases with the Q8_0 SoA layout forced off, so the GGUF-layout MMQ/MMVQ readers stay covered
     # on GB10, where the layout is the default
     llama_test(test-backend-ops NAME test-backend-ops-cuda-q8soa-off

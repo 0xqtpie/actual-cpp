@@ -280,6 +280,19 @@ dequantize-to-f16 + cuBLAS route. Unset or empty means the default; `0`, `off` o
 device and any other value enables it. On GB10 an op the kernel declines (for example Q6_K with K not a multiple of
 1024, N not a multiple of 128, or `GGML_PREC_F32`) stays on MMQ. `GGML_CUDA_FORCE_CUBLAS` builds never use it.
 
+#### GGML_CUDA_Q4K_SOA
+
+int8 tensor-core Q4_K prefill GEMM on GB10 (DGX Spark), on by default. It reads the GGUF Q4_K bytes in place (no
+repack, no extra memory) with int8 q8_1-class activations, like MMQ, and takes contiguous Q4_K weights (N and K
+multiples of 256) for batches of 256 tokens or more, padding ragged batches to whole 128-token tiles. The gate/up pair
+of an FFN block runs as one fused tile with SwiGLU applied in its output, at any such width. Every other Q4_K matmul,
+including a Q4_K ffn_down, takes it only for weights of 2048 or more rows. It replaces kqf16
+(`GGML_CUDA_Q4K_F16_FUSED`) and MMQ for those weights; Q6_K weights, views and narrower single Q4_K weights (K/V
+projections) keep their route.
+`0`, `off` or `false` (any case) disables it; it needs exactly one CUDA device. `GGML_CUDA_Q4K_SOA_MIN_NE11`
+overrides the minimum batch (never below 128 tokens). HIP, MUSA, `GGML_CUDA_FORCE_MMQ` and `GGML_CUDA_FORCE_CUBLAS`
+builds never use it.
+
 #### GGML_CUDA_Q8_0_SOA
 
 Q8_0 structure-of-arrays weight layout: on first use each contiguous Q8_0 weight is repacked in place (no extra

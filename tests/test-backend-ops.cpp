@@ -1138,6 +1138,25 @@ static int64_t soa_path_counter(ggml_backend_t backend, const char * name) {
     return fn ? fn(backend, name) : -1;
 }
 
+// Count of runs of the CUDA int8 Q4_K GEMM path `name` ("gemm", "ffn", "ffn_f16", "swiglu"), or -1 when the backend
+// has no enabled int8 Q4_K GEMM (not CUDA, not GB10, or GGML_CUDA_Q4K_SOA=0).
+static int64_t q4k_path_counter(ggml_backend_t backend, const char * name) {
+    ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    if (reg == nullptr) {
+        return -1;
+    }
+    using q4k_counter_t = int64_t (*)(ggml_backend_t, const char *);
+    auto fn = (q4k_counter_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_q4k_counter");
+    return fn ? fn(backend, name) : -1;
+}
+
+// The int8 Q4_K GEMM's minimum batch (mmq-q4k-gemm.cu ggml_cuda_q4k_gemm_shape_ok).
+static int64_t q4k_min_ne11() {
+    const char * env = getenv("GGML_CUDA_Q4K_SOA_MIN_NE11");
+    return env ? std::max<int64_t>(std::atoll(env), 128) : 256;
+}
+
 // 1 when a t-token batch on an n x k Q8_0 weight takes the CUDA SoA GEMM on backend (the minimum batch and the
 // ragged-batch rule are per device), 0 when it does not, -1 when the backend has no enabled SoA path.
 static int64_t soa_gemm_takes(ggml_backend_t backend, int64_t n, int64_t k, int64_t t) {
@@ -1162,6 +1181,12 @@ static int64_t cuda_kq_route_counter(ggml_backend_t backend, const char * name) 
     using kq_route_counter_t = int64_t (*)(ggml_backend_t, const char *);
     auto fn = (kq_route_counter_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_kq_route_counter");
     return fn ? fn(backend, name) : -1;
+}
+
+// GGML_TEST_Q4K_REQUIRED set and backend on GB10: a case that checks the int8 Q4_K GEMM fails, instead of being not
+// supported, when the GEMM is disabled, so a ctest that sets it cannot pass with the path off.
+static bool q4k_required(ggml_backend_t backend) {
+    return getenv("GGML_TEST_Q4K_REQUIRED") != nullptr && cuda_kq_route_counter(backend, "gb10") == 1;
 }
 
 // How often the CUDA graph fusion `name` ran on backend (ggml_backend_cuda_fusion_counter: "ssm_conv_state"; or
@@ -1324,6 +1349,14 @@ struct test_case {
     // CUDA Q8_0 SoA paths (counter names of ggml_backend_cuda_soa_counter) that must run on
     // backend1 during this case. Without an enabled SoA path the case is not supported.
     virtual std::vector<std::string> soa_paths(ggml_backend_t backend) { GGML_UNUSED(backend); return {}; }
+
+    // CUDA int8 Q4_K GEMM paths (q4k_path_counter names) that must run on backend1 during this case. Without an
+    // enabled int8 Q4_K GEMM the case is not supported.
+    virtual std::vector<std::string> q4k_paths() { return {}; }
+
+    // CUDA int8 Q4_K GEMM paths and the exact number of runs each must make on backend1 during this case while the
+    // GEMM is enabled (0: the path must not run). Not checked when it is disabled, unless q4k_required.
+    virtual std::vector<std::pair<std::string, int64_t>> q4k_runs() { return {}; }
     // GB10 K-quant MUL_MAT route (cuda_kq_route_counter) every MUL_MAT of this case must take on backend1 while the
     // fused GEMM is enabled: "kqf16" or "mmq"; with it disabled the route must be "mmq". No route ever dequantizes the
     // weight for cuBLAS. nullptr for none; the case is not supported on other devices.
@@ -1519,6 +1552,37 @@ struct test_case {
             }
             soa_before.push_back(count);
         }
+        const std::vector<std::string> required_q4k_paths = q4k_paths();
+        std::vector<int64_t> q4k_before;
+        for (const std::string & path : required_q4k_paths) {
+            const int64_t count = q4k_path_counter(backend1, path.c_str());
+            if (count < 0) {
+                // supported = required: a required path that is off prints and counts as FAIL, not "not supported"
+                const bool required = q4k_required(backend1);
+                if (required) {
+                    printf("[int8 Q4_K GEMM disabled on GB10 under GGML_TEST_Q4K_REQUIRED] ");
+                }
+                test_result result(ggml_backend_name(backend1), current_op_name, vars(), "test", required, false,
+                                   required ? "int8 Q4_K GEMM disabled on GB10 under GGML_TEST_Q4K_REQUIRED"
+                                            : "int8 Q4_K GEMM disabled (needs CUDA GB10 without GGML_CUDA_Q4K_SOA=0)");
+                print_test_result_locked(output_printer, result);
+                return required ? test_status_t::FAIL : test_status_t::NOT_SUPPORTED;
+            }
+            q4k_before.push_back(count);
+        }
+        const std::vector<std::pair<std::string, int64_t>> exact_q4k_runs = q4k_runs();
+        std::vector<int64_t> q4k_runs_before;
+        for (const auto & run : exact_q4k_runs) {
+            const int64_t count = q4k_path_counter(backend1, run.first.c_str());
+            if (count < 0 && q4k_required(backend1)) {
+                printf("[int8 Q4_K GEMM disabled on GB10 under GGML_TEST_Q4K_REQUIRED] ");
+                test_result result(ggml_backend_name(backend1), current_op_name, vars(), "test", true, false,
+                                   "int8 Q4_K GEMM disabled on GB10 under GGML_TEST_Q4K_REQUIRED");
+                print_test_result_locked(output_printer, result);
+                return test_status_t::FAIL;
+            }
+            q4k_runs_before.push_back(count);
+        }
         const char * kq_route = cuda_kq_route();
         static const char * const kq_route_names[] = { "mmq", "kqf16", "dequant" };
         int64_t kq_route_before[3] = {};
@@ -1700,6 +1764,23 @@ struct test_case {
         for (size_t i = 0; i < required_soa_paths.size(); ++i) {
             if (soa_path_counter(backend1, required_soa_paths[i].c_str()) <= soa_before[i]) {
                 printf("[Q8_0 SoA path '%s' did not run] ", required_soa_paths[i].c_str());
+                soa_ok = false;
+            }
+        }
+        for (size_t i = 0; i < required_q4k_paths.size(); ++i) {
+            if (q4k_path_counter(backend1, required_q4k_paths[i].c_str()) <= q4k_before[i]) {
+                printf("[int8 Q4_K path '%s' did not run] ", required_q4k_paths[i].c_str());
+                soa_ok = false;
+            }
+        }
+        for (size_t i = 0; i < exact_q4k_runs.size(); ++i) {
+            if (q4k_runs_before[i] < 0) {
+                continue;
+            }
+            const int64_t runs = q4k_path_counter(backend1, exact_q4k_runs[i].first.c_str()) - q4k_runs_before[i];
+            if (runs != exact_q4k_runs[i].second) {
+                printf("[int8 Q4_K path '%s' ran %lld times, expected %lld] ", exact_q4k_runs[i].first.c_str(),
+                       (long long) runs, (long long) exact_q4k_runs[i].second);
                 soa_ok = false;
             }
         }
@@ -5340,8 +5421,19 @@ struct test_mul_mat_kq_exact : public test_case {
             cuda_kq_route_counter(backend, "gb10") == 1 && cuda_kq_route_counter(backend, "kqf16_on") == 1;
     }
 
+    // The int8 Q4_K GEMM (GB10 default) takes a but not a_view: q8 activations on both sides, so like the
+    // GB10 fused-vs-MMQ case the difference is only bounded; its exactness proof is the lab fixture's CPU twin.
+    bool q4k_shape() const { return type_a == GGML_TYPE_Q4_K && m >= 2048 && n >= q4k_min_ne11(); }
+    bool q4k_takes(ggml_backend_t backend) const { return q4k_shape() && q4k_path_counter(backend, "gemm") >= 0; }
+
+    // exactly one GEMM run per graph: a takes it, the view of a must not
+    std::vector<std::pair<std::string, int64_t>> q4k_runs() override {
+        return q4k_shape() ? std::vector<std::pair<std::string, int64_t>>{ { "gemm", 1 } }
+                           : std::vector<std::pair<std::string, int64_t>>{};
+    }
+
     // fused - MMQ on GB10: |diff| of one-hot products stays well under 1e-2 (q8_1 rounding of 1.0)
-    double max_nmse_err(ggml_backend_t backend) override { return gb10_fused(backend) ? 1e-2 : 0.0; }
+    double max_nmse_err(ggml_backend_t backend) override { return gb10_fused(backend) || q4k_takes(backend) ? 1e-2 : 0.0; }
 
     // max |a - b|: any nonzero output fails
     double err(const float * a, const float * b, size_t n) override {
@@ -5354,7 +5446,7 @@ struct test_mul_mat_kq_exact : public test_case {
 
     bool post_compute_check(ggml_backend_t backend, ggml_context * ctx, ggml_context * ctx_weights) override {
         GGML_UNUSED(ctx_weights);
-        if (!gb10_fused(backend)) {
+        if (!gb10_fused(backend) || q4k_takes(backend)) {
             return true;
         }
         ggml_tensor * a  = ggml_get_tensor(ctx, "a");
@@ -6342,6 +6434,178 @@ struct test_mul_mat_q8_0_soa_ffn : public test_case {
         GGML_UNUSED(tensor);
         return ggml_op_name(GGML_OP_MUL_MAT);
     }
+};
+
+// int8 Q4_K GEMM (CUDA GB10 default; mmq-q4k-gemm.cu) against the CPU reference: a plain Q4_K MUL_MAT
+// of n >= 2048 rows at t >= the minimum batch must take the GEMM (ragged t is padded to 128-token tiles, t > 2048
+// runs as 2048-token slices). In perf mode it is also the crossover probe against MMQ / kqf16 (flag unset).
+struct test_mul_mat_q4k_gemm : public test_case {
+    const int64_t n, k, t;
+
+    std::string vars() override { return "q4k_gemm," + VARS_TO_STR3(n, k, t); }
+    double max_nmse_err() override { return 5e-4; }
+    uint64_t op_flops(ggml_tensor * tensor) override { GGML_UNUSED(tensor); return 2 * n * k * t; }
+
+    test_mul_mat_q4k_gemm(int64_t n, int64_t k, int64_t t) : n(n), k(k), t(t) {}
+
+    bool use_weight_context() override { return true; }
+
+    std::vector<std::string> q4k_paths() override {
+        return n >= 2048 && t >= q4k_min_ne11() ? std::vector<std::string>{ "gemm" } : std::vector<std::string>{};
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override { GGML_UNUSED(ctx); GGML_ABORT("needs the weight context"); }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, t);
+        ggml_set_name(a, "a");
+        ggml_tensor * w = ggml_new_tensor_2d(ctx_weights, GGML_TYPE_Q4_K, k, n);
+        ggml_set_name(w, "w");
+        ggml_tensor * out = ggml_mul_mat(ctx, w, a);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    std::string op_desc(ggml_tensor * tensor) override { GGML_UNUSED(tensor); return ggml_op_name(GGML_OP_MUL_MAT); }
+};
+
+// A view of a Q4_K weight that passes every other gate of the int8 Q4_K GEMM (rows 256..256+n of an (n+256)-row weight,
+// 2048+ rows, 16-B aligned) must not take it: it keeps master's GB10 route, MMQ (views never take kqf16), with the
+// GEMM on or off, against the CPU reference.
+struct test_mul_mat_q4k_view : public test_case {
+    const int64_t n, k, t;
+
+    std::string vars() override { return "q4k_view," + VARS_TO_STR3(n, k, t); }
+    double max_nmse_err() override { return 5e-4; }
+
+    test_mul_mat_q4k_view(int64_t n, int64_t k, int64_t t) : n(n), k(k), t(t) {}
+
+    bool use_weight_context() override { return true; }
+
+    std::vector<std::pair<std::string, int64_t>> q4k_runs() override { return { { "gemm", 0 } }; }
+    const char * cuda_kq_route() override { return "mmq"; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override { GGML_UNUSED(ctx); GGML_ABORT("needs the weight context"); }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, t);
+        ggml_set_name(a, "a");
+        ggml_tensor * w = ggml_new_tensor_2d(ctx_weights, GGML_TYPE_Q4_K, k, n + 256);
+        ggml_set_name(w, "w");
+        ggml_tensor * w_view = ggml_view_2d(ctx, w, k, n, w->nb[1], 256 * w->nb[1]);
+        ggml_set_name(w_view, "w_view");
+        ggml_tensor * out = ggml_mul_mat(ctx, w_view, a);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    std::string op_desc(ggml_tensor * tensor) override { GGML_UNUSED(tensor); return ggml_op_name(GGML_OP_MUL_MAT); }
+};
+
+// int8 Q4_K FFN arm: Q4_K gate/up -> swiglu -> ffn_down (Q4_K: int8 X image, Q6_K: f16 rows for kqf16) against the
+// CPU reference. gate_out marks gate as a graph output, which forces the plain GEMMs (and the swiglu arm for Q4_K).
+struct test_mul_mat_q4k_ffn : public test_case {
+    const int64_t n_embd, n_ff, t;
+    const ggml_type down_type;
+    const bool gate_out;
+
+    std::string vars() override { return "q4k_ffn," + VARS_TO_STR5(n_embd, n_ff, t, down_type, gate_out); }
+    double max_nmse_err() override { return 5e-4; }
+    uint64_t op_flops(ggml_tensor * tensor) override { GGML_UNUSED(tensor); return 6 * n_embd * n_ff * t; }
+
+    test_mul_mat_q4k_ffn(int64_t n_embd, int64_t n_ff, int64_t t, ggml_type down_type, bool gate_out = false)
+        : n_embd(n_embd), n_ff(n_ff), t(t), down_type(down_type), gate_out(gate_out) {}
+
+    bool use_weight_context() override { return true; }
+
+    std::vector<std::string> q4k_paths() override {
+        if (t < q4k_min_ne11()) {
+            return {};
+        }
+        if (gate_out) {
+            return down_type == GGML_TYPE_Q4_K ? std::vector<std::string>{ "gemm", "swiglu" } : std::vector<std::string>{ "gemm" };
+        }
+        // a Q6_K ffn_down below 2048 tokens is not kqf16's: the GLU arm writes the f32 GLU output for its MMQ
+        return { down_type == GGML_TYPE_Q4_K ? "ffn" : t >= 2048 ? "ffn_f16" : "ffn_f32" };
+    }
+
+
+    ggml_tensor * build_graph(ggml_context * ctx) override { GGML_UNUSED(ctx); GGML_ABORT("needs the weight context"); }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, t);
+        ggml_set_name(x, "x");
+        ggml_tensor * w_gate = ggml_new_tensor_2d(ctx_weights, GGML_TYPE_Q4_K, n_embd, n_ff);
+        ggml_set_name(w_gate, "w_gate");
+        ggml_tensor * w_up = ggml_new_tensor_2d(ctx_weights, GGML_TYPE_Q4_K, n_embd, n_ff);
+        ggml_set_name(w_up, "w_up");
+        ggml_tensor * w_down = ggml_new_tensor_2d(ctx_weights, down_type, n_ff, n_embd);
+        ggml_set_name(w_down, "w_down");
+        ggml_tensor * gate = ggml_mul_mat(ctx, w_gate, x);
+        ggml_set_name(gate, "gate");
+        if (gate_out) {
+            ggml_set_output(gate);
+        }
+        ggml_tensor * up = ggml_mul_mat(ctx, w_up, x);
+        ggml_set_name(up, "up");
+        ggml_tensor * h = ggml_swiglu_split(ctx, gate, up);
+        ggml_set_name(h, "h");
+        ggml_tensor * out = ggml_mul_mat(ctx, w_down, h);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    bool run_whole_graph() override { return true; }
+    std::string op_desc(ggml_tensor * tensor) override { GGML_UNUSED(tensor); return ggml_op_name(GGML_OP_MUL_MAT); }
+};
+
+// int8 Q4_K FFN arm against the unfused arms, bit for bit (Q4_K ffn_down): copy 1 fuses into the dual gate/up tile
+// that emits down's int8 X image; copy 2 marks its gate as an output, which forces two plain GEMMs, the swiglu
+// quantizer and a plain down GEMM. out = y1 - y2 must be exactly 0. t = 3072 is a 2048 slice plus a 1024 tail.
+// The Q6_K variant compares the dual tile's f16 rows with the GLU kernel + f16 conversion feeding the same kqf16 GEMM.
+struct test_mul_mat_q4k_ffn_exact : public test_case {
+    const int64_t n_embd, n_ff, t;
+    const ggml_type down_type;
+
+    std::string vars() override { return "q4k_ffn_exact," + VARS_TO_STR4(n_embd, n_ff, t, down_type); }
+    double max_nmse_err() override { return 0.0; }
+    double err(const float * a, const float * b, size_t n) override { return soa_test_max_abs_diff(a, b, n); }
+
+    test_mul_mat_q4k_ffn_exact(int64_t n_embd, int64_t n_ff, int64_t t, ggml_type down_type)
+        : n_embd(n_embd), n_ff(n_ff), t(t), down_type(down_type) {}
+
+    bool use_weight_context() override { return true; }
+
+    std::vector<std::string> q4k_paths() override {
+        return down_type == GGML_TYPE_Q4_K ? std::vector<std::string>{ "ffn", "gemm", "swiglu" }
+                                           : std::vector<std::string>{ "ffn_f16", "gemm" };
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override { GGML_UNUSED(ctx); GGML_ABORT("needs the weight context"); }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, t);
+        ggml_set_name(x, "x");
+        ggml_tensor * w_gate = ggml_new_tensor_2d(ctx_weights, GGML_TYPE_Q4_K, n_embd, n_ff);
+        ggml_tensor * w_up = ggml_new_tensor_2d(ctx_weights, GGML_TYPE_Q4_K, n_embd, n_ff);
+        ggml_tensor * w_down = ggml_new_tensor_2d(ctx_weights, down_type, n_ff, n_embd);
+        ggml_tensor * y[2];
+        for (int c = 0; c < 2; ++c) {
+            ggml_tensor * gate = ggml_mul_mat(ctx, w_gate, x);
+            if (c == 1) {
+                ggml_set_output(gate);
+            }
+            ggml_tensor * up = ggml_mul_mat(ctx, w_up, x);
+            ggml_tensor * h = ggml_swiglu_split(ctx, gate, up);
+            y[c] = ggml_mul_mat(ctx, w_down, h);
+        }
+        ggml_tensor * out = ggml_sub(ctx, y[0], y[1]);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    bool run_whole_graph() override { return true; }
+    std::string op_desc(ggml_tensor * tensor) override { GGML_UNUSED(tensor); return ggml_op_name(GGML_OP_MUL_MAT); }
 };
 
 // SoA FFN arm against the unfused arms, bit for bit: two copies of the FFN block on the same
@@ -12374,6 +12638,27 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat_q8_0_soa_ffn_exact(2048, 4096, t));
     }
     test_cases.emplace_back(new test_mul_mat_q8_0_soa_ffn(2048, 12032, 64));
+    // int8 Q4_K GEMM (GB10 default): plain, ragged (2044, 2100: padded tail slice), 2 slices, split-K
+    // (k = 17408 at n = 2048), and the FFN arm with Q4_K and Q6_K ffn_down
+    for (int64_t t : {256, 300, 1000, 2044, 2048, 2100, 4096}) {
+        test_cases.emplace_back(new test_mul_mat_q4k_gemm(2048, 5120, t));
+    }
+    test_cases.emplace_back(new test_mul_mat_q4k_gemm(2048, 17408, 2048));
+    test_cases.emplace_back(new test_mul_mat_q4k_gemm(5120, 6144, 2048));
+    for (ggml_type dt : {GGML_TYPE_Q4_K, GGML_TYPE_Q6_K}) {
+        for (int64_t t : {512, 700, 2044, 2048, 3072}) {
+            test_cases.emplace_back(new test_mul_mat_q4k_ffn(2048, 4096, t, dt));
+        }
+        test_cases.emplace_back(new test_mul_mat_q4k_ffn(2048, 4096, 2048, dt, true));
+        test_cases.emplace_back(new test_mul_mat_q4k_ffn_exact(2048, 4096, 3072, dt));
+    }
+    // gate/up narrower than 2048 rows still take the dual tile (no row floor there; faster than master's route)
+    for (int64_t t : {512, 2048}) {
+        test_cases.emplace_back(new test_mul_mat_q4k_ffn(2048, 1536, t, GGML_TYPE_Q4_K));
+    }
+    for (int64_t t : {512, 2048}) {
+        test_cases.emplace_back(new test_mul_mat_q4k_view(2048, 5120, t));
+    }
     test_cases.emplace_back(new test_get_rows_q8_0_soa());
     test_cases.emplace_back(new test_q8_0_soa_tensor_io());
     // CUDA-graph interactions of the SoA layout: replay across a weight layout change
@@ -13759,6 +14044,21 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
             test_cases.emplace_back(new test_mul_mat_q8_0_soa_gemm(nk.first, nk.second, t));
         }
         test_cases.emplace_back(new test_mul_mat_q8_0_soa_ffn(5120, 17408, t));
+    }
+    // Qwen3.8-27B Q4_K_M projections and FFN blocks for the int8 Q4_K GEMM crossover: the GB10 default with
+    // GGML_CUDA_Q4K_SOA_MIN_NE11=128 against GGML_CUDA_Q4K_SOA=0 (MMQ below 2048 tokens, kqf16 from 2048).
+    for (int64_t t : {256, 512, 768, 1024, 1536, 2044, 2048}) {
+        for (auto nk : std::vector<std::pair<int64_t, int64_t>>{{6144, 5120}, {5120, 6144}, {12288, 5120}, {10240, 5120}, {5120, 17408}}) {
+            test_cases.emplace_back(new test_mul_mat_q4k_gemm(nk.first, nk.second, t));
+        }
+        test_cases.emplace_back(new test_mul_mat_q4k_ffn(5120, 17408, t, GGML_TYPE_Q4_K));
+        test_cases.emplace_back(new test_mul_mat_q4k_ffn(5120, 17408, t, GGML_TYPE_Q6_K));
+    }
+    // FFN blocks narrower than 2048 rows: the dual tile against GGML_CUDA_Q4K_SOA=0
+    for (int64_t t : {512, 2048}) {
+        for (int64_t n_ff : {1024, 1536}) {
+            test_cases.emplace_back(new test_mul_mat_q4k_ffn(2048, n_ff, t, GGML_TYPE_Q4_K));
+        }
     }
 
     // Qwen3.8-27B linear-attention layer at a 2048-token ubatch (16 q/k heads, 48 v heads, head 128)

@@ -32,6 +32,7 @@
 #include "ggml-cuda/mmq.cuh"
 #include "ggml-cuda/mmq-soa-gemm.cuh"
 #include "ggml-cuda/kqf16-mm.cuh"
+#include "ggml-cuda/mmq-q4k-gemm.cuh"
 #include "ggml-cuda/mmvf.cuh"
 #include "ggml-cuda/mmvq.cuh"
 #include "ggml-cuda/norm.cuh"
@@ -2471,6 +2472,13 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         ggml_cuda_soa_ensure(ctx, src0);
     }
 
+    // int8 Q4_K GEMM (GB10 default, GGML_CUDA_Q4K_SOA=0 disables it): reads the GGUF Q4_K bytes in place, q8 activations. Weights of fewer
+    // than 2048 rows (K/V projections) keep kqf16, which is faster there.
+    if (src0->ne[1] >= 2048 && ggml_cuda_should_use_q4k_gemm(src0, src1, dst)) {
+        ggml_cuda_mul_mat_q4k_gemm(ctx, src0, src1, dst);
+        return;
+    }
+
     // SoA GEMM (sm_120 and GB10 prefill): Q8_0 SoA-repacked weight at prefill-size ubatches.
     // Not bitwise (same int8 dots as MMQ, different fp32 rounding points); every
     // other case keeps MMQ. Capture-safe exactly like the MMQ arm it replaces: the quantize,
@@ -4520,6 +4528,34 @@ static bool ggml_cuda_swiglu_down_fusable(ggml_backend_cuda_context * cuda_ctx, 
         ggml_cuda_check_fusion_memory_ranges(cgraph, i, 2, out_nodes, 1);
 }
 
+// GLU(swiglu) -> MUL_MAT with an int8-Q4_K (q4k_down) or kqf16 ffn_down that the int8 Q4_K FFN / swiglu arms can
+// feed: same node, layout and memory-range rules as ggml_cuda_swiglu_down_fusable, without the Q8_0 / MMQ routing.
+static bool ggml_cuda_q4k_swiglu_down_fusable(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, int i,
+                                              bool & q4k_down) {
+    const ggml_tensor * node = cgraph->nodes[i];
+    if (!ggml_cuda_q4k_gemm_enabled() || i + 1 >= cgraph->n_nodes ||
+            !(node->op == GGML_OP_GLU && ggml_get_glu_op(node) == GGML_GLU_OP_SWIGLU && node->type == GGML_TYPE_F32 &&
+              node->src[1] && ggml_is_contiguous(node) && node->ne[0] % 4 == 0 && node->ne[2] == 1 && node->ne[3] == 1 &&
+              ggml_can_fuse_subgraph(cgraph, i, {GGML_OP_GLU, GGML_OP_MUL_MAT}, {i + 1}))) {
+        return false;
+    }
+    const ggml_tensor * mm = cgraph->nodes[i + 1];
+    const ggml_tensor * weight = mm->src[0];
+    const ggml_tensor * gate = node->src[0];
+    const ggml_tensor * up = node->src[1];
+    const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+    const int out_nodes[] = {i + 1};
+    if (!(mm->src[1] == node && !mm->src[2] && mm->type == GGML_TYPE_F32 && ggml_is_contiguous(mm) &&
+          gate->type == GGML_TYPE_F32 && up->type == GGML_TYPE_F32 && ggml_is_contiguous(gate) && ggml_is_contiguous(up) &&
+          ggml_are_same_shape(gate, node) && ggml_are_same_shape(up, node) &&
+          ggml_get_op_params_i32(mm, 1) == GGML_HINT_NONE &&
+          ggml_cuda_check_fusion_memory_ranges(cgraph, i, 2, out_nodes, 1))) {
+        return false;
+    }
+    q4k_down = ggml_cuda_q4k_gemm_shape_ok(weight, node->ne[1]) && weight->ne[1] >= 2048;
+    return q4k_down || (weight->type == GGML_TYPE_Q6_K && ggml_cuda_kqf16_takes(weight, node, mm, cc));
+}
+
 static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
 
     static bool disable_fusion = getenv("GGML_CUDA_DISABLE_FUSION") != nullptr && std::atoi(getenv("GGML_CUDA_DISABLE_FUSION"));
@@ -4600,6 +4636,68 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 ggml_can_fuse_subgraph(cgraph, i, {GGML_OP_ADD, GGML_OP_RMS_NORM, GGML_OP_MUL}, {i, i + 2})) {
             ggml_cuda_op_add_rms_norm_mul(*cuda_ctx, node, norm, out, weight);
             return 2;
+        }
+    }
+
+    // int8 Q4_K FFN arm (GB10 default, GGML_CUDA_Q4K_SOA=0 disables it): gate/up Q4_K MUL_MAT pair -> GLU(swiglu) -> ffn_down. One dual-tile
+    // int8 GEMM computes gate and up for the same columns and emits ffn_down's input: the int8 X image for a Q4_K
+    // ffn_down (int8 Q4_K GEMM) or f16 rows for a Q6_K ffn_down (kqf16). gate, up and the GLU output are never
+    // materialized, so ggml_can_fuse_subgraph must show no reader outside these four nodes. gate/up have no 2048-row
+    // floor: the dual tile is as fast as or faster than master's route at 1024 and 1536 rows (perf q4k_ffn n_ff=1024/1536).
+    if (node->op == GGML_OP_MUL_MAT && i + 3 < cgraph->n_nodes && ggml_cuda_q4k_gemm_enabled() &&
+            cgraph->nodes[i + 2]->op == GGML_OP_GLU && cgraph->nodes[i + 3]->op == GGML_OP_MUL_MAT) {
+        const ggml_tensor * glu  = cgraph->nodes[i + 2];
+        const ggml_tensor * gate = glu->src[0];
+        const ggml_tensor * up   = glu->src[1];
+        ggml_tensor * down = cgraph->nodes[i + 3];
+        const bool ok = (gate == cgraph->nodes[i] && up == cgraph->nodes[i + 1]) ||
+                        (gate == cgraph->nodes[i + 1] && up == cgraph->nodes[i]);
+        bool q4k_down = false;
+        if (ok && gate->op == GGML_OP_MUL_MAT && up->op == GGML_OP_MUL_MAT && !gate->src[2] && !up->src[2] &&
+                gate->src[1] == up->src[1] && down->src[1] == glu &&
+                ggml_get_op_params_i32(gate, 1) == GGML_HINT_NONE && ggml_get_op_params_i32(up, 1) == GGML_HINT_NONE &&
+                ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU, GGML_OP_MUL_MAT }, { i + 3 })) {
+            const ggml_tensor * input = up->src[1];
+            const bool input_ok = input->type == GGML_TYPE_F32 && ggml_is_contiguous(input) &&
+                input->ne[2] == 1 && input->ne[3] == 1 && input->ne[0] % 32 == 0 &&
+                gate->type == GGML_TYPE_F32 && up->type == GGML_TYPE_F32;
+            if (input_ok && ggml_cuda_q4k_gemm_shape_ok(gate->src[0], input->ne[1]) &&
+                    ggml_cuda_q4k_gemm_shape_ok(up->src[0], input->ne[1]) &&
+                    ggml_cuda_q4k_gemm_ffn_ok(gate->src[0], up->src[0], input->ne[1]) &&
+                    ggml_cuda_q4k_swiglu_down_fusable(cuda_ctx, cgraph, i + 2, q4k_down)) {
+                ggml_cuda_mul_mat_q4k_gemm_ffn(*cuda_ctx, gate->src[0], up->src[0], input, down->src[0], down);
+                return 3;
+            }
+        }
+    }
+
+    // int8 Q4_K GLU arm: Q4_K gate/up MUL_MAT pair -> GLU(swiglu) whose consumer the FFN arm above cannot feed (e.g. a
+    // Q6_K ffn_down below kqf16's 2048 tokens, which stays on MMQ). The dual tile writes the f32 GLU output itself;
+    // gate and up are never materialized.
+    if (node->op == GGML_OP_MUL_MAT && i + 2 < cgraph->n_nodes && ggml_cuda_q4k_gemm_enabled() &&
+            cgraph->nodes[i + 2]->op == GGML_OP_GLU) {
+        ggml_tensor * glu  = cgraph->nodes[i + 2];
+        const ggml_tensor * gate = glu->src[0];
+        const ggml_tensor * up   = glu->src[1];
+        const bool ok = (gate == cgraph->nodes[i] && up == cgraph->nodes[i + 1]) ||
+                        (gate == cgraph->nodes[i + 1] && up == cgraph->nodes[i]);
+        int glu_out[] = { i + 2 };
+        if (ok && gate && up && gate->op == GGML_OP_MUL_MAT && up->op == GGML_OP_MUL_MAT && !gate->src[2] && !up->src[2] &&
+                gate->src[1] == up->src[1] && ggml_get_glu_op(glu) == GGML_GLU_OP_SWIGLU && glu->type == GGML_TYPE_F32 &&
+                ggml_is_contiguous(glu) && glu->ne[2] == 1 && glu->ne[3] == 1 &&
+                gate->type == GGML_TYPE_F32 && up->type == GGML_TYPE_F32 &&
+                ggml_are_same_shape(gate, glu) && ggml_are_same_shape(up, glu) &&
+                ggml_get_op_params_i32(gate, 1) == GGML_HINT_NONE && ggml_get_op_params_i32(up, 1) == GGML_HINT_NONE &&
+                ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU }, { i + 2 }) &&
+                ggml_cuda_check_fusion_memory_ranges(cgraph, i, 3, glu_out, 1)) {
+            const ggml_tensor * input = up->src[1];
+            if (input->type == GGML_TYPE_F32 && ggml_is_contiguous(input) && input->ne[2] == 1 && input->ne[3] == 1 &&
+                    input->ne[0] % 32 == 0 && ggml_cuda_q4k_gemm_shape_ok(gate->src[0], input->ne[1]) &&
+                    ggml_cuda_q4k_gemm_shape_ok(up->src[0], input->ne[1]) &&
+                    ggml_cuda_q4k_gemm_ffn_ok(gate->src[0], up->src[0], input->ne[1])) {
+                ggml_cuda_mul_mat_q4k_gemm_glu(*cuda_ctx, gate->src[0], up->src[0], input, glu);
+                return 2;
+            }
         }
     }
 
@@ -4748,6 +4846,14 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 ggml_cuda_mul_mat_q_pair(*cuda_ctx, node, second);
                 return 1;
             }
+        }
+    }
+
+    {
+        bool q4k_down = false;
+        if (ggml_cuda_q4k_swiglu_down_fusable(cuda_ctx, cgraph, i, q4k_down) && q4k_down) {
+            ggml_cuda_mul_mat_q4k_gemm_swiglu(*cuda_ctx, cgraph->nodes[i + 1]->src[0], node, cgraph->nodes[i + 1]);
+            return 1;
         }
     }
 
@@ -7230,6 +7336,11 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t 
 // Test hook (test-backend-ops): how often the Q8_0 SoA path `name` (see
 // ggml_cuda_soa_counter_names) ran on this backend; -1 when the SoA path is disabled,
 // the backend is not CUDA or the name is unknown.
+// Test hook (test-backend-ops): runs of the int8 Q4_K GEMM path `name` (mmq-q4k-gemm.cuh), -1 when it is disabled.
+static int64_t ggml_backend_cuda_q4k_counter(ggml_backend_t backend, const char * name) {
+    return ggml_backend_is_cuda(backend) ? ggml_cuda_q4k_gemm_counter(name) : -1;
+}
+
 static int64_t ggml_backend_cuda_soa_counter(ggml_backend_t backend, const char * name) {
     if (!ggml_cuda_q8_0_soa_enabled() || !ggml_backend_is_cuda(backend)) {
         return -1;
@@ -7306,6 +7417,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     GGML_UNUSED(reg);
     if (strcmp(name, "ggml_backend_cuda_fusion_counter") == 0) {
         return (void *)ggml_backend_cuda_fusion_counter;
+    }
+    if (strcmp(name, "ggml_backend_cuda_q4k_counter") == 0) {
+        return (void *)ggml_backend_cuda_q4k_counter;
     }
     if (strcmp(name, "ggml_backend_cuda_soa_counter") == 0) {
         return (void *)ggml_backend_cuda_soa_counter;
