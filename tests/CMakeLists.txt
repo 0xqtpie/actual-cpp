@@ -516,6 +516,15 @@ if (GGML_CUDA)
     llama_test(test-backend-ops NAME test-backend-ops-cuda-q8soa-min-ne11
                ARGS test -b CUDA0 -o MUL_MAT -p "^n=5120,k=5120,t=(64|300)$")
     set_tests_properties(test-backend-ops-cuda-q8soa-min-ne11 PROPERTIES ENVIRONMENT GGML_CUDA_Q8_0_SOA_GEMM_MIN_NE11=1)
+    # the multi-sequence GDN state gather cases with the GDN launched one sequence at a time, ascending and
+    # descending: every (writer, reader) sequence pair runs writer-first in one of the two, so a write-back row
+    # the gather fails to protect is caught on every run instead of when the scheduler happens to order it
+    llama_test(test-backend-ops NAME test-backend-ops-cuda-gdn-seq-asc
+               ARGS test -b CUDA0 -o GDN_STATE_GATHER)
+    set_tests_properties(test-backend-ops-cuda-gdn-seq-asc PROPERTIES ENVIRONMENT GGML_CUDA_GDN_SEQ_ORDER=asc)
+    llama_test(test-backend-ops NAME test-backend-ops-cuda-gdn-seq-desc
+               ARGS test -b CUDA0 -o GDN_STATE_GATHER)
+    set_tests_properties(test-backend-ops-cuda-gdn-seq-desc PROPERTIES ENVIRONMENT GGML_CUDA_GDN_SEQ_ORDER=desc)
     # the GDN, conv-state and gated-norm cases at the default environment, where GB10 runs the tensor-core GDN kernels
     # (gdn_rows), the conv-state prefill fusion and the fused RMS norm + SiLU gate projection; the plain
     # test-backend-ops ctest is excluded there

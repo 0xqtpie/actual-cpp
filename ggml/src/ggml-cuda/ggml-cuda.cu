@@ -61,6 +61,7 @@
 #include "ggml-cuda/wkv.cuh"
 #include "ggml-cuda/gla.cuh"
 #include "ggml-cuda/gated_delta_net.cuh"
+#include "ggml-cuda/gated-delta-net-mma.cuh"
 #include "ggml-cuda/dsv4-hc.cuh"
 #include "ggml-cuda/set.cuh"
 #include "ggml-cuda/set-rows.cuh"
@@ -3493,8 +3494,9 @@ static int ggml_cuda_try_gdn_cache_fusion(
 }
 
 // GET_ROWS that copies one recurrent-state row per sequence for a later gated_delta_net (through
-// reshapes only): the gdn kernel can read the cache row itself, so the copy is skipped. Limited to a
-// single sequence, where each warp reads its state shard before writing any snapshot over it.
+// reshapes only): the gdn kernel can read the cache rows itself, so the copy is skipped. Each warp reads
+// its state shard before writing any state over it, which makes a sequence's own write-back safe; the
+// write-back of other sequences is handled by ggml_cuda_gdn_state_gather_plan.
 static int32_t ggml_cuda_tensor_use_count(const ggml_cgraph * cgraph, const ggml_tensor * t) {
     const size_t hash_pos = ggml_hash_find(&cgraph->visited_hash_set, t);
     if (!ggml_bitset_get(cgraph->visited_hash_set.used, hash_pos)) {
@@ -3512,9 +3514,11 @@ static const ggml_tensor * ggml_cuda_root_of(const ggml_tensor * t) {
 
 // returns the GET_ROWS feeding gdn's state (or nullptr), validating the whole chain
 static const ggml_tensor * ggml_cuda_gdn_state_getrows(const ggml_cgraph * cgraph, const ggml_tensor * gdn) {
-    if (gdn->op != GGML_OP_GATED_DELTA_NET || gdn->src[2]->ne[3] != 1) {
+    if (gdn->op != GGML_OP_GATED_DELTA_NET) {
         return nullptr;
     }
+    // row s of the GET_ROWS is the state of sequence s
+    const int64_t n_seqs = gdn->src[2]->ne[3];
     const ggml_tensor * t = gdn->src[5];
     while (t != nullptr && t->op == GGML_OP_RESHAPE) {
         if (ggml_cuda_tensor_use_count(cgraph, t) != 1 || (t->flags & GGML_TENSOR_FLAG_OUTPUT)) {
@@ -3529,10 +3533,10 @@ static const ggml_tensor * ggml_cuda_gdn_state_getrows(const ggml_cgraph * cgrap
     const ggml_tensor * src  = t->src[0];
     const ggml_tensor * rows = t->src[1];
     if (src->type != GGML_TYPE_F32 || rows->type != GGML_TYPE_I32 || !ggml_is_contiguous(t) ||
-        src->nb[0] != sizeof(float) || t->ne[1] != 1 || t->ne[2] != 1 || t->ne[3] != 1 ||
+        src->nb[0] != sizeof(float) || t->ne[1] != n_seqs || t->ne[2] != 1 || t->ne[3] != 1 ||
         src->ne[0] != t->ne[0] || src->ne[2] != 1 || src->ne[3] != 1 ||
-        !ggml_is_contiguous(rows) || rows->ne[0] != 1 || src->data == nullptr || rows->data == nullptr ||
-        ggml_nelements(gdn->src[5]) != t->ne[0]) {
+        !ggml_is_contiguous(rows) || rows->ne[0] != n_seqs || src->data == nullptr || rows->data == nullptr ||
+        ggml_nelements(gdn->src[5]) != t->ne[0] * n_seqs) {
         return nullptr;
     }
     return t;
@@ -3552,8 +3556,16 @@ static bool ggml_cuda_node_writes_into(const ggml_tensor * n, const ggml_tensor 
 
 // nothing between the GET_ROWS (node gr_idx) and the gdn (node gdn_idx) may write the cache or row ids it reads
 static bool ggml_cuda_gdn_state_gather_ok(const ggml_cgraph * cgraph, int gr_idx, int gdn_idx) {
-    const ggml_tensor * gr = cgraph->nodes[gr_idx];
-    if (cgraph->nodes[gdn_idx]->src[2]->ne[2] >= GGML_CUDA_GDN_CHUNKED_MIN_TOKENS) {
+    const ggml_tensor * gr       = cgraph->nodes[gr_idx];
+    const int64_t       n_tokens = cgraph->nodes[gdn_idx]->src[2]->ne[2];
+    if (n_tokens >= GGML_CUDA_GDN_CHUNKED_MIN_TOKENS) {
+        return false;
+    }
+    // a multi-sequence prompt batch this long takes the tensor-core GDN on the copied state where that path is
+    // enabled (GB10 default); a gathered state would move it to the recurrent kernel and change its rounding.
+    // Elsewhere the copy also feeds the recurrent kernel, so gathering stays exact.
+    if (cgraph->nodes[gdn_idx]->src[2]->ne[3] > 1 && n_tokens >= GGML_CUDA_GDN_MMA_MIN_TOKENS &&
+        ggml_cuda_gdn_mma_enabled(ggml_cuda_info().devices[ggml_cuda_get_device()].cc)) {
         return false;
     }
     for (int j = gr_idx + 1; j < gdn_idx; ++j) {
@@ -3565,6 +3577,51 @@ static bool ggml_cuda_gdn_state_gather_ok(const ggml_cgraph * cgraph, int gr_idx
             return false;
         }
     }
+    return true;
+}
+
+// Fills the gather for the gdn at gdn_idx whose state the GET_ROWS gr copies. With several sequences and
+// the state write-back fused into the gdn (it writes the cache rows directly), a sequence's write-back row
+// can be the row another sequence gathers: the recurrent cache moves and shares cells between ubatches
+// (find_slot swaps cells, seq_cp shares one), so the row ids are a permutation or carry duplicates, and
+// the kernel's blocks for different sequences run in no fixed order. The plan then names the written
+// rows and the GET_ROWS output, so the GET_ROWS saves the rows at risk and the gdn reads those from the
+// saved copy (see ggml_cuda_gated_delta_net_state_gather). Returns false (copy as before) when the written
+// rows overlap the gathered cache in a way this row arithmetic does not describe.
+static bool ggml_cuda_gdn_state_gather_plan(const ggml_cgraph * cgraph, int gdn_idx, const ggml_tensor * gr,
+                                            ggml_cuda_gated_delta_net_state_gather & gather) {
+    const ggml_tensor * gdn = cgraph->nodes[gdn_idx];
+    gather            = {};
+    gather.src        = (const float *) gr->src[0]->data;
+    gather.rows       = (const int32_t *) gr->src[1]->data;
+    gather.row_stride = (int64_t) (gr->src[0]->nb[1] / sizeof(float));
+
+    const int64_t n_seqs = gdn->src[2]->ne[3];
+    ggml_cuda_gated_delta_net_fused_cache cache;
+    if (n_seqs == 1 || ggml_cuda_try_gdn_cache_fusion(cgraph, gdn_idx, cache) == 0) {
+        return true; // no other sequence, or the state goes to the gdn's own output
+    }
+    const int64_t n_tokens  = gdn->src[2]->ne[2];
+    const int64_t K         = ggml_get_op_params_i32(gdn, 0);
+    const int64_t n_written = K > 1 ? std::min<int64_t>(n_tokens, K) : 1;
+    const int64_t D         = gr->ne[0];
+
+    const intptr_t w_lo = (intptr_t) cache.data;
+    const intptr_t w_hi = w_lo + (intptr_t) (sizeof(float) * ((n_written - 1) * cache.slot_stride + n_seqs * D));
+    const intptr_t r_lo = (intptr_t) gather.src;
+    const intptr_t r_hi = r_lo + (intptr_t) ggml_nbytes(gr->src[0]);
+    if (w_hi <= r_lo || r_hi <= w_lo) {
+        return true;
+    }
+    const intptr_t off = w_lo - r_lo;
+    if (gather.row_stride != D || D % 4 != 0 || off % (intptr_t) (sizeof(float) * D) != 0 || cache.slot_stride % D != 0 ||
+        r_lo % 16 != 0 || (intptr_t) gr->data % 16 != 0) {
+        return false;
+    }
+    gather.saved           = (float *) gr->data;
+    gather.write_row0      = (int64_t) (off / (intptr_t) (sizeof(float) * D));
+    gather.write_slot_rows = cache.slot_stride / D;
+    gather.n_written       = (int) n_written;
     return true;
 }
 
@@ -3583,17 +3640,13 @@ static bool ggml_cuda_try_gdn_state_gather(const ggml_cgraph * cgraph, int gdn_i
             break;
         }
     }
-    if (gr_idx < 0 || !ggml_cuda_gdn_state_gather_ok(cgraph, gr_idx, gdn_idx)) {
-        return false;
-    }
-    gather.src        = (const float *) gr->src[0]->data;
-    gather.rows       = (const int32_t *) gr->src[1]->data;
-    gather.row_stride = (int64_t) (gr->src[0]->nb[1] / sizeof(float));
-    return true;
+    return gr_idx >= 0 && ggml_cuda_gdn_state_gather_ok(cgraph, gr_idx, gdn_idx) &&
+           ggml_cuda_gdn_state_gather_plan(cgraph, gdn_idx, gr, gather);
 }
 
-// true when node gr_idx is a GET_ROWS whose copy a later gdn will gather instead
-static bool ggml_cuda_gdn_state_getrows_skippable(const ggml_cgraph * cgraph, int gr_idx) {
+// true when node gr_idx is a GET_ROWS whose copy a later gdn will gather instead (gather is that gdn's plan)
+static bool ggml_cuda_gdn_state_getrows_gathered(const ggml_cgraph * cgraph, int gr_idx,
+                                                 ggml_cuda_gated_delta_net_state_gather & gather) {
     const ggml_tensor * gr = cgraph->nodes[gr_idx];
     if (gr->op != GGML_OP_GET_ROWS) {
         return false;
@@ -3602,10 +3655,15 @@ static bool ggml_cuda_gdn_state_getrows_skippable(const ggml_cgraph * cgraph, in
     for (int j = gr_idx + 1; j < end; ++j) {
         const ggml_tensor * n = cgraph->nodes[j];
         if (n->op == GGML_OP_GATED_DELTA_NET && ggml_cuda_gdn_state_getrows(cgraph, n) == gr) {
-            return ggml_cuda_gdn_state_gather_ok(cgraph, gr_idx, j);
+            return ggml_cuda_gdn_state_gather_ok(cgraph, gr_idx, j) && ggml_cuda_gdn_state_gather_plan(cgraph, j, gr, gather);
         }
     }
     return false;
+}
+
+static bool ggml_cuda_gdn_state_getrows_skippable(const ggml_cgraph * cgraph, int gr_idx) {
+    ggml_cuda_gated_delta_net_state_gather gather;
+    return ggml_cuda_gdn_state_getrows_gathered(cgraph, gr_idx, gather);
 }
 
 // SSM_CONV whose input is CONCAT(reshape(GET_ROWS(conv cache, rows)), transpose(x)) and whose CONCAT also
@@ -4755,9 +4813,16 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
 
     // gated_delta_net -> cpy: scatter recurrent-state snapshots into the cache
 
-    // recurrent-state GET_ROWS read directly by the gated_delta_net below: nothing to launch
-    if (node->op == GGML_OP_GET_ROWS && ggml_cuda_gdn_state_getrows_skippable(cgraph, i)) {
-        return GGML_CUDA_FUSE_NODE_ELIDED;
+    // recurrent-state GET_ROWS read directly by the gated_delta_net below: nothing to launch, except saving
+    // the gathered rows that another sequence's state write-back overwrites
+    if (node->op == GGML_OP_GET_ROWS) {
+        ggml_cuda_gated_delta_net_state_gather gather;
+        if (ggml_cuda_gdn_state_getrows_gathered(cgraph, i, gather)) {
+            if (gather.saved != nullptr) {
+                ggml_cuda_gdn_state_save(*cuda_ctx, gather, node->ne[1], node->ne[0]);
+            }
+            return GGML_CUDA_FUSE_NODE_ELIDED;
+        }
     }
 
     // conv-state GET_ROWS / CONCAT / snapshot CPY taken over by the fused SSM_CONV below

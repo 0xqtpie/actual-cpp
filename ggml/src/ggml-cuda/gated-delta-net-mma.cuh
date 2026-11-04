@@ -34,5 +34,8 @@ struct ggml_cuda_gdn_mma_args {
     bool    eligible;
 };
 
+// fewest tokens per sequence the MMA kernel takes
+#define GGML_CUDA_GDN_MMA_MIN_TOKENS 64
+
 // Returns true when the MMA kernel ran; false means the caller falls back to the existing paths.
 bool ggml_cuda_gdn_mma_launch(int device, const ggml_cuda_gdn_mma_args & args, cudaStream_t stream);

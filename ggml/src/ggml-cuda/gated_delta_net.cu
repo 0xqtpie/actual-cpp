@@ -31,10 +31,10 @@ gated_delta_net_cuda(const float * q,
                                      float         scale,
                                      int64_t       state_slot_stride,
                                      int           K,
-                                     const int32_t * state_rows,
-                                     int64_t       state_row_stride) {
+                                     const ggml_cuda_gated_delta_net_state_gather gather,
+                                     const uint32_t seq0) {
     const uint32_t h_idx    = blockIdx.x;
-    const uint32_t sequence = blockIdx.y;
+    const uint32_t sequence = blockIdx.y + seq0;
     // each warp owns one column, using warp-level primitives to reduce across rows
     const int      lane     = threadIdx.x;
     const int      col      = blockIdx.z * blockDim.y + threadIdx.y;
@@ -59,8 +59,13 @@ gated_delta_net_cuda(const float * q,
     // state is stored transposed: M[col][i] = S[i][col], row col is contiguous
 
     ggml_cuda_pdl_sync();
-    if (state_rows != nullptr) {
-        curr_state += state_rows[sequence] * state_row_stride + h_idx * S_v * S_v + col * S_v;
+    if (gather.rows != nullptr) {
+        const int64_t row = gather.rows[sequence];
+        if (gather.saved != nullptr && ggml_cuda_gdn_state_row_shared(gather, row, sequence, n_seqs)) {
+            curr_state = gather.saved + state_in_offset + col * S_v;
+        } else {
+            curr_state += row * gather.row_stride + h_idx * S_v * S_v + col * S_v;
+        }
     } else {
         curr_state += state_in_offset + col * S_v;
     }
@@ -896,6 +901,27 @@ static void launch_gated_delta_net_chunked(
     ggml_cuda_kernel_launch(gdn_chunk_output<S>,  ggml_cuda_kernel_launch_params(grid_chunks, block_dims, smem_output,  stream), p, dst);
 }
 
+// Test/debug only: GGML_CUDA_GDN_SEQ_ORDER=asc|desc launches the recurrent kernel once per sequence, in ascending or
+// descending sequence order, instead of one grid whose sequence blocks run in no fixed order. A state gather that
+// fails to protect a row one sequence writes and another reads then fails on every run in one of the two orders
+// (tests/CMakeLists.txt runs GDN_STATE_GATHER in both). Read once per process; unset (the default) keeps the
+// single launch. Any other value is ignored with a warning.
+static int ggml_cuda_gdn_seq_order() {
+    static const int order = [] {
+        const char * env = getenv("GGML_CUDA_GDN_SEQ_ORDER");
+        if (env == nullptr || env[0] == '\0') {
+            return 0;
+        }
+        if (strcmp(env, "asc") == 0 || strcmp(env, "desc") == 0) {
+            GGML_LOG_WARN("%s: GGML_CUDA_GDN_SEQ_ORDER=%s: debug mode, the GDN runs one sequence per launch\n", __func__, env);
+            return env[0] == 'a' ? 1 : -1;
+        }
+        GGML_LOG_WARN("%s: ignoring GGML_CUDA_GDN_SEQ_ORDER=%s (expected asc or desc)\n", __func__, env);
+        return 0;
+    }();
+    return order;
+}
+
 template <bool KDA, bool keep_rs_t>
 static void launch_gated_delta_net(
         const float * q_d, const float * k_d, const float * v_d,
@@ -907,7 +933,7 @@ static void launch_gated_delta_net(
         int64_t sb1,   int64_t sb2, int64_t sb3,
         int64_t neqk1, int64_t rq3,
         float scale, int64_t state_slot_stride, int K,
-        const int32_t * state_rows, int64_t state_row_stride, cudaStream_t stream) {
+        const ggml_cuda_gated_delta_net_state_gather & gather, cudaStream_t stream) {
     const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
     const int num_warps = 4;
     dim3      grid_dims(H, n_seqs, (S_v + num_warps - 1) / num_warps);
@@ -916,37 +942,52 @@ static void launch_gated_delta_net(
     const uint3 neqk1_magic = init_fastdiv_values(neqk1);
     const uint3 rq3_magic   = init_fastdiv_values(rq3);
 
-    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, stream);
-    switch (S_v) {
-        case 16:
-            ggml_cuda_kernel_launch(gated_delta_net_cuda<16, KDA, keep_rs_t>, launch_params,
-                q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
-                n_tokens, n_seqs, n_tokens_dst, sq1, sq2, sq3, sv1, sv2, sv3,
-                sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, state_rows, state_row_stride);
-            break;
-        case 32:
-            ggml_cuda_kernel_launch(gated_delta_net_cuda<32, KDA, keep_rs_t>, launch_params,
-                q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
-                n_tokens, n_seqs, n_tokens_dst, sq1, sq2, sq3, sv1, sv2, sv3,
-                sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, state_rows, state_row_stride);
-            break;
-        case 64: {
-            ggml_cuda_kernel_launch(gated_delta_net_cuda<64, KDA, keep_rs_t>, launch_params,
-                q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
-                n_tokens, n_seqs, n_tokens_dst, sq1, sq2, sq3, sv1, sv2, sv3,
-                sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, state_rows, state_row_stride);
-            break;
+    auto launch = [&](const dim3 grid, const uint32_t seq0) {
+        const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid, block_dims, 0, stream);
+        switch (S_v) {
+            case 16:
+                ggml_cuda_kernel_launch(gated_delta_net_cuda<16, KDA, keep_rs_t>, launch_params,
+                    q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
+                    n_tokens, n_seqs, n_tokens_dst, sq1, sq2, sq3, sv1, sv2, sv3,
+                    sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, gather, seq0);
+                break;
+            case 32:
+                ggml_cuda_kernel_launch(gated_delta_net_cuda<32, KDA, keep_rs_t>, launch_params,
+                    q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
+                    n_tokens, n_seqs, n_tokens_dst, sq1, sq2, sq3, sv1, sv2, sv3,
+                    sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, gather, seq0);
+                break;
+            case 64: {
+                ggml_cuda_kernel_launch(gated_delta_net_cuda<64, KDA, keep_rs_t>, launch_params,
+                    q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
+                    n_tokens, n_seqs, n_tokens_dst, sq1, sq2, sq3, sv1, sv2, sv3,
+                    sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, gather, seq0);
+                break;
+            }
+            case 128: {
+                ggml_cuda_kernel_launch(gated_delta_net_cuda<128, KDA, keep_rs_t>, launch_params,
+                    q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
+                    n_tokens, n_seqs, n_tokens_dst, sq1, sq2, sq3, sv1, sv2, sv3,
+                    sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, gather, seq0);
+                break;
+            }
+            default:
+                GGML_ABORT("fatal error");
+                break;
         }
-        case 128: {
-            ggml_cuda_kernel_launch(gated_delta_net_cuda<128, KDA, keep_rs_t>, launch_params,
-                q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
-                n_tokens, n_seqs, n_tokens_dst, sq1, sq2, sq3, sv1, sv2, sv3,
-                sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, state_rows, state_row_stride);
-            break;
-        }
-        default:
-            GGML_ABORT("fatal error");
-            break;
+    };
+
+    const int order = n_seqs > 1 ? ggml_cuda_gdn_seq_order() : 0;
+    if (order == 0) {
+        launch(grid_dims, 0);
+        return;
+    }
+    // one launch per sequence in a fixed order: a kernel completes before the next one reads (PDL waits on the
+    // full grid, nothing triggers early completion), so every sequence's write-back lands before the later
+    // sequences gather their state
+    const dim3 grid_one(grid_dims.x, 1, grid_dims.z);
+    for (int64_t it = 0; it < n_seqs; ++it) {
+        launch(grid_one, (uint32_t) (order > 0 ? it : n_seqs - 1 - it));
     }
 }
 
@@ -997,8 +1038,10 @@ static void ggml_cuda_op_gated_delta_net_impl(
     const float * b_d = (const float *) src_beta->data;
 
     const float * s_d   = gather != nullptr ? gather->src : (const float *) src_state->data;
-    const int32_t * state_rows       = gather != nullptr ? gather->rows : nullptr;
-    const int64_t   state_row_stride = gather != nullptr ? gather->row_stride : 0;
+    ggml_cuda_gated_delta_net_state_gather gather_args = {};
+    if (gather != nullptr) {
+        gather_args = *gather;
+    }
     float *       dst_d = (float *) dst->data;
 
     GGML_ASSERT(ggml_is_contiguous_rows(src_q));
@@ -1067,21 +1110,21 @@ static void ggml_cuda_op_gated_delta_net_impl(
             if (keep_rs) {
                 launch_gated_delta_net<true, true>(q_t, k_t, v_t, g_t, b_t, state_in, o_t, state_d,
                     S_v, H, n, n_seqs, n_tokens, sq1, sq2, sq3, sv1, sv2, sv3,
-                    sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, state_rows, state_row_stride, stream);
+                    sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, gather_args, stream);
             } else {
                 launch_gated_delta_net<true, false>(q_t, k_t, v_t, g_t, b_t, state_in, o_t, state_d,
                     S_v, H, n, n_seqs, n_tokens, sq1, sq2, sq3, sv1, sv2, sv3,
-                    sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, state_rows, state_row_stride, stream);
+                    sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, gather_args, stream);
             }
         } else {
             if (keep_rs) {
                 launch_gated_delta_net<false, true>(q_t, k_t, v_t, g_t, b_t, state_in, o_t, state_d,
                     S_v, H, n, n_seqs, n_tokens, sq1, sq2, sq3, sv1, sv2, sv3,
-                    sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, state_rows, state_row_stride, stream);
+                    sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, gather_args, stream);
             } else {
                 launch_gated_delta_net<false, false>(q_t, k_t, v_t, g_t, b_t, state_in, o_t, state_d,
                     S_v, H, n, n_seqs, n_tokens, sq1, sq2, sq3, sv1, sv2, sv3,
-                    sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, state_rows, state_row_stride, stream);
+                    sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, gather_args, stream);
             }
         }
     };
@@ -1093,7 +1136,7 @@ static void ggml_cuda_op_gated_delta_net_impl(
         sq1 % 4 == 0 && sq2 % 4 == 0 && sq3 % 4 == 0 && sv1 % 4 == 0 && sv2 % 4 == 0 && sv3 % 4 == 0;
     int64_t n_full = 0;
     // the chunked kernel reads s_d without row indirection, so it cannot run when a
-    // state gather supplies state_rows
+    // state gather supplies row indices
     // In snapshot mode the chunked kernel covers the head of the batch and the recurrent tail replays at least the
     // last K tokens, so every rollback slot is written by the same kernel as plain decode would write it.
     if (gather == nullptr && (cc == GGML_CUDA_CC_BLACKWELL || cc == GGML_CUDA_CC_DGX_SPARK) && !kda && S_v == 128 && n_tokens >= GGML_CUDA_GDN_CHUNKED_MIN_TOKENS && cp_async_available(cc) && aligned) {
@@ -1153,4 +1196,29 @@ void ggml_cuda_op_gated_delta_net_fused(ggml_backend_cuda_context & ctx, ggml_te
                                         const ggml_cuda_gated_delta_net_fused_cache *  cache,
                                         const ggml_cuda_gated_delta_net_state_gather * gather) {
     ggml_cuda_op_gated_delta_net_impl(ctx, dst, cache, gather);
+}
+
+static __global__ void gdn_state_save_kernel(const ggml_cuda_gated_delta_net_state_gather gather, float * dst,
+                                             const int64_t n_seqs, const int64_t row_size) {
+    const int64_t seq = blockIdx.y;
+    ggml_cuda_pdl_sync();
+    const int64_t row = gather.rows[seq];
+    if (!ggml_cuda_gdn_state_row_shared(gather, row, seq, n_seqs)) {
+        return;
+    }
+    const float * src = gather.src + row * gather.row_stride;
+    float *       out = dst + seq * row_size;
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < row_size / 4; i += (int64_t) gridDim.x * blockDim.x) {
+        ((float4 *) out)[i] = ((const float4 *) src)[i];
+    }
+}
+
+void ggml_cuda_gdn_state_save(ggml_backend_cuda_context & ctx, const ggml_cuda_gated_delta_net_state_gather & gather,
+                              const int64_t n_seqs, const int64_t row_size) {
+    GGML_ASSERT(gather.saved != nullptr && row_size % 4 == 0 && gather.row_stride % 4 == 0);
+    GGML_ASSERT((uintptr_t) gather.src % 16 == 0 && (uintptr_t) gather.saved % 16 == 0);
+    const int  threads = 256;
+    const dim3 grid((unsigned) std::min<int64_t>((row_size / 4 + threads - 1) / threads, 64), (unsigned) n_seqs, 1);
+    ggml_cuda_kernel_launch(gdn_state_save_kernel, ggml_cuda_kernel_launch_params(grid, dim3(threads, 1, 1), 0, ctx.stream()),
+        gather, gather.saved, n_seqs, row_size);
 }
