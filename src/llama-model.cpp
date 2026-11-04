@@ -1675,6 +1675,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
 
     if (ml.no_alloc) {
+        // size the concat buffer too, so the dry run (common/fit.cpp) counts what a real load allocates
+        concat_ssm_beta_alpha(ssm_beta_buft);
         return true;
     }
 
@@ -1731,7 +1733,10 @@ void llama_model_base::concat_ssm_beta_alpha(const std::map<const ggml_tensor *,
         // (tests/test-ssm-beta-alpha-cat.cpp): plain CPU buffers (repack/AMX layouts differ) and CUDA
         ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
         const bool is_cpu  = buft == ggml_backend_cpu_buffer_type();
-        const bool is_cuda = dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU &&
+        // integrated parts (GB10, Jetson) report GGML_BACKEND_DEVICE_TYPE_IGPU and run the same CUDA kernels
+        const enum ggml_backend_dev_type dev_type = dev ? ggml_backend_dev_type(dev) : GGML_BACKEND_DEVICE_TYPE_CPU;
+        const bool is_cuda = dev &&
+            (dev_type == GGML_BACKEND_DEVICE_TYPE_GPU || dev_type == GGML_BACKEND_DEVICE_TYPE_IGPU) &&
             strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "CUDA") == 0 &&
             buft == ggml_backend_dev_buffer_type(dev);
         if (!is_cpu && !is_cuda) {
@@ -1761,6 +1766,23 @@ void llama_model_base::concat_ssm_beta_alpha(const std::map<const ggml_tensor *,
             ggml_tensor * t = ggml_new_tensor_2d(ctx_ptr.get(), l.ssm_beta->type, l.ssm_beta->ne[0], l.ssm_beta->ne[1] + l.ssm_alpha->ne[1]);
             ggml_format_name(t, "blk.%d.ssm_beta_alpha_cat.weight", il);
             l.ssm_beta_alpha_cat = t;
+        }
+        if (hparams.no_alloc) {
+            // dry run: a dummy buffer, sized by memory_breakdown() from this context like the load-time buffers
+            ggml_backend_buffer_t buf = ggml_backend_buft_alloc_buffer(buft, /*size =*/ 0);
+            if (!buf) {
+                throw std::runtime_error(format("unable to allocate %s buffer", ggml_backend_buft_name(buft)));
+            }
+            ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            for (int il : ils) {
+                layers[il].ssm_beta_alpha_cat->buffer = buf;
+                n_bytes += ggml_nbytes(layers[il].ssm_beta_alpha_cat);
+                n_fused++;
+            }
+            std::vector<ggml_backend_buffer_ptr> bufs;
+            bufs.emplace_back(buf);
+            pimpl->ctxs_bufs.emplace_back(std::move(ctx_ptr), std::move(bufs));
+            continue;
         }
         ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx_ptr.get(), buft);
         if (!buf) {
