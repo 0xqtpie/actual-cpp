@@ -689,6 +689,34 @@ static __global__ void mul_mat_vec_q(
         row_offsets[i] = kbx_offset + min(i, int(nrows_x) - row0 - 1)*stride_row_x;
     }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == GGML_CUDA_CC_DGX_SPARK
+    // The loop below prefetches pf_dist iterations ahead, so the first pf_dist iterations of every row (all of a
+    // short row's loads) would be demand misses; request them here. Each of the qi/vdr threads that share a block
+    // names its own slice of it, so every line of the block is requested, not just the line holding its start.
+    constexpr int pf_dist = 2; // loop iterations, not blocks
+    [[maybe_unused]] const int pf_lane = (tid % (qi/vdr)) * (ggml_cuda_type_traits<type>::bs / (qi/vdr));
+    if constexpr (mmvq_should_prefetch(type)) {
+        if (soa_kb == 0) {
+#pragma unroll
+            for (int it = 0; it < pf_dist; ++it) {
+                const int kbx_pf = tid / (qi/vdr) + it*blocks_per_iter;
+                if (kbx_pf < blocks_per_row_x) {
+#pragma unroll
+                    for (int i = 0; i < rows_per_cuda_block; ++i) {
+                        const size_t off = (size_t)(row_offsets[i] + kbx_pf) * ggml_cuda_type_traits<type>::bs + pf_lane;
+                        mmvq_prefetch_l2((const char *) vx + off);
+                        if constexpr (has_fusion) {
+                            if (use_gate) {
+                                mmvq_prefetch_l2((const char *) vgate + off);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+#endif
+
     // SoA Q8_0 (layout in soa.cuh), bitwise-identical reader. The loop mapping,
     // the per-thread 2-int window (kqs) and the dp4a/reduction chain are exactly
     // the GGUF reader's; only the loads change:
@@ -754,12 +782,11 @@ static __global__ void mul_mat_vec_q(
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == GGML_CUDA_CC_DGX_SPARK
         // start the next iterations' weight loads early
         if constexpr (mmvq_should_prefetch(type)) {
-            constexpr int pf_dist = 2; // loop iterations, not blocks
             const int kbx_pf = kbx + pf_dist*blocks_per_iter;
             if (kbx_pf < blocks_per_row_x) {
 #pragma unroll
                 for (int i = 0; i < rows_per_cuda_block; ++i) {
-                    const size_t off = (size_t)(row_offsets[i] + kbx_pf) * ggml_cuda_type_traits<type>::bs;
+                    const size_t off = (size_t)(row_offsets[i] + kbx_pf) * ggml_cuda_type_traits<type>::bs + pf_lane;
                     mmvq_prefetch_l2((const char *) vx + off);
                     if constexpr (has_fusion) {
                         if (use_gate) {
