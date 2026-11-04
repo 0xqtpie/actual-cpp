@@ -566,7 +566,7 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
     // GB10: leave MMQ only for an op the fused Q4_K/Q6_K GEMM takes (kqf16_takes, which implies it is enabled);
     // every other op keeps MMQ rather than the dequantize + cuBLAS route and its weight-sized scratch.
     if (mmq_supported && GGML_CUDA_CC_IS_NVIDIA(cc) && cc == GGML_CUDA_CC_DGX_SPARK && kqf16_takes &&
-        n_experts == 0 && ne11 >= 2048 && (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q6_K)) {
+        n_experts == 0 && (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q6_K)) {
         return false;
     }
 #endif // GGML_CUDA_FORCE_MMQ

@@ -5,7 +5,9 @@
 #include "kqf16.cuh"
 #endif
 
+#include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <climits>
 #include <cstdlib>
 #include <string>
@@ -31,13 +33,43 @@ bool ggml_cuda_kqf16_enabled(int cc) {
 #endif // GGML_CUDA_FORCE_CUBLAS
 }
 
+int64_t ggml_cuda_kqf16_min_ne11(const ggml_tensor * src0, int cc) {
+    if (src0->type != GGML_TYPE_Q6_K || cc != GGML_CUDA_CC_DGX_SPARK) {
+        return 2048;
+    }
+    // GB10 Q6_K crossover against MMQ (test-backend-ops perf at the Qwen3.8-27B Q4_K_M shapes, q6k-int8 lab report):
+    // weights of 2048+ rows are faster from 256 tokens (ffn_down -33% at 256, -39% at 512), 1024-row weights only from
+    // 1536 (+15% at 1024, -23% at 1536). GGML_CUDA_KQF16_Q6K_MIN_NE11 overrides both (floored at 128; 2048 restores
+    // the route of the fused GEMM's first release). A value that is not a decimal integer keeps the default, so "off"
+    // cannot select the lowest minimum.
+    static const int64_t forced = [] {
+        const char * env = getenv("GGML_CUDA_KQF16_Q6K_MIN_NE11");
+        if (env == nullptr || env[0] == '\0') {
+            return (int64_t) -1;
+        }
+        char * end = nullptr;
+        errno = 0;
+        const long long v = std::strtoll(env, &end, 10);
+        if (end == env || *end != '\0' || errno == ERANGE) {
+            GGML_LOG_WARN("ggml_cuda_kqf16_min_ne11: ignoring GGML_CUDA_KQF16_Q6K_MIN_NE11=%s (not a decimal integer)\n", env);
+            return (int64_t) -1;
+        }
+        return std::max<int64_t>((int64_t) v, 128);
+    }();
+    if (forced > 0) {
+        return forced;
+    }
+    return src0->ne[1] >= 2048 ? 256 : 1536;
+}
+
 bool ggml_cuda_kqf16_supported(const ggml_tensor * src0, int64_t ne11, int cc) {
 #if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
     GGML_UNUSED(src0); GGML_UNUSED(ne11); GGML_UNUSED(cc);
     return false;
 #else
     // cp_async_available: the build has an image with the kernel body (sm_80+ SASS or PTX) for this device
-    if ((cc != GGML_CUDA_CC_BLACKWELL && cc != GGML_CUDA_CC_DGX_SPARK) || !cp_async_available(cc) || ne11 < 2048 || ne11 > INT_MAX) {
+    if ((cc != GGML_CUDA_CC_BLACKWELL && cc != GGML_CUDA_CC_DGX_SPARK) || !cp_async_available(cc) ||
+            ne11 < ggml_cuda_kqf16_min_ne11(src0, cc) || ne11 > INT_MAX) {
         return false;
     }
     const bool q6 = src0->type == GGML_TYPE_Q6_K;

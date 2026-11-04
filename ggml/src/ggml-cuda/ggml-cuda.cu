@@ -4702,7 +4702,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     }
 
     // int8 Q4_K GLU arm: Q4_K gate/up MUL_MAT pair -> GLU(swiglu) whose consumer the FFN arm above cannot feed (e.g. a
-    // Q6_K ffn_down below kqf16's 2048 tokens, which stays on MMQ). The dual tile writes the f32 GLU output itself;
+    // Q6_K ffn_down below kqf16's minimum batch, ggml_cuda_kqf16_min_ne11, which stays on MMQ). The dual tile writes the f32 GLU output itself;
     // gate and up are never materialized.
     if (node->op == GGML_OP_MUL_MAT && i + 2 < cgraph->n_nodes && ggml_cuda_q4k_gemm_enabled() &&
             cgraph->nodes[i + 2]->op == GGML_OP_GLU) {

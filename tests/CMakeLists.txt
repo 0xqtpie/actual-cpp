@@ -508,6 +508,12 @@ if (GGML_CUDA)
                ARGS test -b CUDA0 -o MUL_MAT -p "q4k|one_hot")
     set_tests_properties(test-backend-ops-cuda-q4ksoa PROPERTIES ENVIRONMENT_MODIFICATION
         "GGML_CUDA_Q4K_SOA=unset:;GGML_CUDA_Q4K_SOA_MIN_NE11=unset:;GGML_TEST_Q4K_REQUIRED=set:1")
+    # the Q6_K MUL_MAT cases at the default environment: on GB10 the fused f16 GEMM takes Q6_K from 256 tokens (1536 for
+    # weights under 2048 rows), and the route cases fail if a Q6_K op below 2048 tokens lands on the wrong kernel
+    llama_test(test-backend-ops NAME test-backend-ops-cuda-q6k
+               ARGS test -b CUDA0 -o MUL_MAT -p "type_a=q6_K")
+    set_tests_properties(test-backend-ops-cuda-q6k PROPERTIES ENVIRONMENT_MODIFICATION
+        "GGML_CUDA_KQF16_Q6K_MIN_NE11=unset:;GGML_CUDA_Q4K_F16_FUSED=unset:")
     # the GB10 prefill activation-format fusion cases (shared images, norm emission, fused gate/up GEMMs, cache keys) at
     # the default environment and with the int8 Q4_K GEMM off, where the fused Q4_K f16 GEMM takes the Q4_K blocks
     llama_test(test-backend-ops NAME test-backend-ops-cuda-pf
