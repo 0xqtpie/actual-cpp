@@ -2,9 +2,8 @@
 
 #include "common.cuh"
 
-// Fused Q4_K / Q6_K -> f16 mma prefill GEMM (kqf16.cuh) for ne11 >= 2048. On GB10 (DGX Spark) it is on by default
-// and replaces MMQ's q8_1 activations; on sm_120 it is opt-in with GGML_CUDA_Q4K_F16_FUSED=1 and replaces the
-// dequant-to-f16 + cuBLAS route. GGML_CUDA_Q4K_F16_FUSED unset or empty means the default, "0", "off" or "false"
+// Fused Q4_K / Q6_K -> f16 mma prefill GEMM (kqf16.cuh) for ne11 >= 2048, on by default on GB10 (DGX Spark), where
+// it replaces MMQ's q8_1 activations, and on sm_120, where it replaces the dequant-to-f16 + cuBLAS route. GGML_CUDA_Q4K_F16_FUSED unset or empty means the default, "0", "off" or "false"
 // disables it everywhere and any other value enables it. Always off in GGML_CUDA_FORCE_CUBLAS builds.
 bool ggml_cuda_kqf16_enabled(int cc);
 

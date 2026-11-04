@@ -275,10 +275,11 @@ Consider setting `CUDA_SCALE_LAUNCH_QUEUES=4x`, which increases the CUDA command
 #### GGML_CUDA_Q4K_F16_FUSED
 
 Fused Q4_K/Q6_K prefill GEMM with f16 activations for batches of 2048 tokens or more. It is on by default on GB10
-(DGX Spark), where it replaces MMQ's int8 q8_1 activations, and opt-in on sm_120 (`1`), where it replaces the
-dequantize-to-f16 + cuBLAS route. Unset or empty means the default; `0`, `off` or `false` disables it on every
-device and any other value enables it. On GB10 an op the kernel declines (for example Q6_K with K not a multiple of
-1024, N not a multiple of 128, or `GGML_PREC_F32`) stays on MMQ. `GGML_CUDA_FORCE_CUBLAS` builds never use it.
+(DGX Spark), where it replaces MMQ's int8 q8_1 activations, and on sm_120 (cc 12.0: RTX PRO 6000/4000 Blackwell,
+RTX 50-series), where it replaces the dequantize-to-f16 + cuBLAS route. Unset or empty means the default; `0`, `off` or `false` disables it on every
+device and any other value enables it. An op the kernel declines (for example Q6_K with K not a multiple of
+1024, N not a multiple of 128, or `GGML_PREC_F32`) stays on MMQ on GB10 and on dequantize + cuBLAS or MMQ (depending on the reason) on sm_120. `GGML_CUDA_FORCE_CUBLAS` and
+`GGML_CUDA_FORCE_MMQ` builds never use it.
 
 #### GGML_CUDA_Q4K_SOA
 
@@ -301,10 +302,10 @@ readers) and by an int8 mma prefill GEMM (not bitwise to MMQ: same int8 dots, a 
 accumulation). The GEMM takes batches of 2048 tokens or more on sm_120; on GB10 it takes any batch of 256 tokens or
 more (padded to whole 128-token tiles) on weights of 2048 or more rows, and 2048 tokens or more on narrower ones.
 `GGML_CUDA_Q8_0_SOA_GEMM_MIN_NE11` overrides the minimum on every device, but no batch below one 128-token tile takes
-the GEMM, so decode and speculative-verification batches stay on MMVQ/MMQ. The layout is on by default on GB10 (DGX Spark) and opt-in on sm_120 (`1`); it needs
+the GEMM, so decode and speculative-verification batches stay on MMVQ/MMQ. The layout is on by default on GB10 (DGX Spark) and sm_120 (cc 12.0); it needs
 exactly one CUDA device. Unset or empty means the default; `0`, `off` or `false` disables it on every device and any
 other value enables it. The repack runs once per weight at the first evaluation (about 0.4 s for a 27B Q8_0 model on
-GB10). HIP, MUSA and `GGML_CUDA_FORCE_CUBLAS` builds never use it.
+GB10, about 0.24 s on an RTX PRO 6000). HIP, MUSA and `GGML_CUDA_FORCE_CUBLAS` builds never use it.
 
 #### GGML_CUDA_CUBLAS_COMPUTE_TYPE
 

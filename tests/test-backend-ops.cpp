@@ -1126,7 +1126,7 @@ static void print_test_result_locked(printer * output_printer, const test_result
 }
 
 // Count of runs of the CUDA Q8_0 SoA path `name` on backend, or -1 when the backend has
-// no enabled SoA path (not CUDA, GB10 with GGML_CUDA_Q8_0_SOA=0, sm_120 without GGML_CUDA_Q8_0_SOA=1, other devices).
+// no enabled SoA path (not CUDA, GGML_CUDA_Q8_0_SOA=0, more than one CUDA device, devices other than sm_120 and GB10).
 static int64_t soa_path_counter(ggml_backend_t backend, const char * name) {
     ggml_backend_dev_t dev = ggml_backend_get_device(backend);
     ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
@@ -1171,7 +1171,7 @@ static int64_t soa_gemm_takes(ggml_backend_t backend, int64_t n, int64_t k, int6
 }
 
 // CUDA K-quant MUL_MAT route counter `name` on backend (ggml_backend_cuda_kq_route_counter: "mmq", "kqf16", "dequant",
-// "gb10", "kqf16_on"), or -1 when the backend is not CUDA.
+// "gb10", "sm120", "kqf16_on", "nsm", "q8soa_build", "kqf16_build"), or -1 when the backend is not CUDA.
 static int64_t cuda_kq_route_counter(ggml_backend_t backend, const char * name) {
     ggml_backend_dev_t dev = ggml_backend_get_device(backend);
     ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
@@ -1182,6 +1182,35 @@ static int64_t cuda_kq_route_counter(ggml_backend_t backend, const char * name) 
     auto fn = (kq_route_counter_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_kq_route_counter");
     return fn ? fn(backend, name) : -1;
 }
+
+// Tiles the CUDA fused gate/up MMQ would launch for a t-token batch on an n-row weight of `type`
+// (ggml_backend_cuda_mmq_fusion_tiles), 0 when no tile width fits, or -1 when the backend is not CUDA.
+static int64_t cuda_mmq_fusion_tiles(ggml_backend_t backend, ggml_type type, int64_t n, int64_t t) {
+    ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    if (reg == nullptr) {
+        return -1;
+    }
+    using mmq_fusion_tiles_t = int64_t (*)(ggml_backend_t, int, int64_t, int64_t);
+    auto fn = (mmq_fusion_tiles_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_mmq_fusion_tiles");
+    return fn ? fn(backend, (int) type, n, t) : -1;
+}
+
+// The fused gate/up MMQ runs one block per tile with no stream-k split, so the CUDA dispatch takes it only when its
+// tiles fill whole waves of the device's SMs to at least 90% (ggml_cuda_mmq_fusion_is_efficient); otherwise gate and
+// up run as two plain MMQs. Hard-coded so that a change of the rule fails the route checks.
+static constexpr bool mmq_fusion_fills_waves(int64_t ntiles, int64_t nsm) {
+    return ntiles > 0 && nsm > 0 && 100 * ntiles / (nsm * ((ntiles + nsm - 1) / nsm)) >= 90;
+}
+// The test_mul_mat_q8_0_soa_ffn cases on the sm_120 SKUs (RTX PRO 4000 70 SMs, RTX 5080 84, RTX 5090 170,
+// RTX PRO 6000 188), with 64-row tiles: n_ff = 4096 at t = 2044 (128-token tiles) is 16 x 64 = 1024 tiles,
+// n_ff = 12032 and 8960 at t = 64 (one token tile) are 188 and 140.
+static_assert( mmq_fusion_fills_waves(1024,  70) &&  mmq_fusion_fills_waves(1024,  84) &&
+              !mmq_fusion_fills_waves(1024, 170) &&  mmq_fusion_fills_waves(1024, 188), "1024 tiles: 97/93/86/90%");
+static_assert(!mmq_fusion_fills_waves( 188,  70) && !mmq_fusion_fills_waves( 188,  84) &&
+              !mmq_fusion_fills_waves( 188, 170) &&  mmq_fusion_fills_waves( 188, 188), "188 tiles: 89/74/55/100%");
+static_assert( mmq_fusion_fills_waves( 140,  70) && !mmq_fusion_fills_waves( 140,  84) &&
+              !mmq_fusion_fills_waves( 140, 170) && !mmq_fusion_fills_waves( 140, 188), "140 tiles: 100/83/82/74%");
 
 // GGML_TEST_Q4K_REQUIRED set and backend on GB10: a case that checks the int8 Q4_K GEMM fails, instead of being not
 // supported, when the GEMM is disabled, so a ctest that sets it cannot pass with the path off.
@@ -1203,10 +1232,10 @@ static int64_t cuda_fusion_counter(ggml_backend_t backend, const char * name) {
 }
 
 // Whether a t-token batch on an n x k Q8_0 weight must take the CUDA SoA GEMM: -1 when the backend has no enabled SoA
-// path, otherwise 0 below one 128-token tile on every device, and on GB10 without a GGML_CUDA_Q8_0_SOA_GEMM_*_NE11
-// override the rule the GB10 default ships (from 256 tokens on weights of 2048+ rows, from 2048 below, any t padded to
-// whole tiles), hard-coded so that a gating regression fails the route checks instead of moving their expectation.
-// Elsewhere it is the device's gate.
+// path, otherwise 0 below one 128-token tile on every device, and without a GGML_CUDA_Q8_0_SOA_GEMM_*_NE11 override
+// the rule each default ships, hard-coded so that a gating regression fails the route checks instead of moving their
+// expectation: on GB10 from 256 tokens on weights of 2048+ rows, from 2048 below, any t padded to whole tiles; on
+// sm_120 from 2048 tokens in whole 128-token tiles. Elsewhere it is the device's gate.
 static int64_t soa_gemm_expected(ggml_backend_t backend, int64_t n, int64_t k, int64_t t) {
     const int64_t takes = soa_gemm_takes(backend, n, k, t);
     if (takes < 0) {
@@ -1215,12 +1244,37 @@ static int64_t soa_gemm_expected(ggml_backend_t backend, int64_t n, int64_t k, i
     if (t < 128) {
         return 0;
     }
-    if (cuda_kq_route_counter(backend, "gb10") != 1 || getenv("GGML_CUDA_Q8_0_SOA_GEMM_MIN_NE11") != nullptr ||
+    const bool gb10 = cuda_kq_route_counter(backend, "gb10") == 1;
+    const bool sm120 = cuda_kq_route_counter(backend, "sm120") == 1;
+    if ((!gb10 && !sm120) || getenv("GGML_CUDA_Q8_0_SOA_GEMM_MIN_NE11") != nullptr ||
             getenv("GGML_CUDA_Q8_0_SOA_GEMM_MAX_NE11") != nullptr) {
         return takes;
     }
     const bool shape_ok = k % 512 == 0 && n % 256 == 0 && k / 32 <= 1024;
+    if (sm120) {
+        return shape_ok && t >= 2048 && t % 128 == 0 ? 1 : 0;
+    }
     return shape_ok && t >= (n >= 2048 ? 256 : 2048) ? 1 : 0;
+}
+
+// True when the backend is the only CUDA device and is sm_120 or GB10, the build can run the default-on path there
+// (route counter `build`: no FORCE_CUBLAS, no FORCE_MMQ for the fused GEMM, an sm_80+ image) and the environment
+// leaves the path at its default (`env` unset or empty): the path must then be enabled, and a case that needs it
+// fails instead of being reported as not supported.
+static bool cuda_default_on_expected(ggml_backend_t backend, const char * env, const char * build) {
+    const char * v = getenv(env);
+    if (v != nullptr && v[0] != '\0') {
+        return false;
+    }
+    ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    if (reg == nullptr || ggml_backend_reg_dev_count(reg) != 1) {
+        return false;
+    }
+    if (cuda_kq_route_counter(backend, build) != 1) {
+        return false;
+    }
+    return cuda_kq_route_counter(backend, "gb10") == 1 || cuda_kq_route_counter(backend, "sm120") == 1;
 }
 
 // Encode count of the Metal int8 Q8_0 path `name` on backend (ggml_backend_metal_q8i_counter: "gemm", "glu",
@@ -1544,9 +1598,16 @@ struct test_case {
         std::vector<int64_t> soa_before;
         for (const std::string & path : required_soa_paths) {
             const int64_t count = soa_path_counter(backend1, path.c_str());
+            if (count < 0 && soa_path_counter(backend1, "repack") < 0 &&
+                    cuda_default_on_expected(backend1, "GGML_CUDA_Q8_0_SOA", "q8soa_build")) {
+                test_result result(ggml_backend_name(backend1), current_op_name, vars(), "test", false, false,
+                                   "Q8_0 SoA path disabled although it is the default on this device");
+                print_test_result_locked(output_printer, result);
+                return test_status_t::FAIL;
+            }
             if (count < 0) {
                 test_result result(ggml_backend_name(backend1), current_op_name, vars(), "test", false, false,
-                                   "Q8_0 SoA path disabled (needs CUDA GB10 by default or sm_120 with GGML_CUDA_Q8_0_SOA=1) or shape not taken here");
+                                   "Q8_0 SoA path disabled (needs one CUDA sm_120 or GB10 device and GGML_CUDA_Q8_0_SOA not 0) or shape not taken here");
                 print_test_result_locked(output_printer, result);
                 return test_status_t::NOT_SUPPORTED;
             }
@@ -1586,14 +1647,23 @@ struct test_case {
         const char * kq_route = cuda_kq_route();
         static const char * const kq_route_names[] = { "mmq", "kqf16", "dequant" };
         int64_t kq_route_before[3] = {};
+        // sm_120 checks only the fused kernel's counter: ops it declines leave for dequant + cuBLAS or MMQ
+        bool kq_route_kqf16_only = false;
         if (kq_route != nullptr) {
-            if (cuda_kq_route_counter(backend1, "gb10") != 1) {
+            kq_route_kqf16_only = cuda_kq_route_counter(backend1, "sm120") == 1;
+            if (cuda_kq_route_counter(backend1, "gb10") != 1 && !kq_route_kqf16_only) {
                 test_result result(ggml_backend_name(backend1), current_op_name, vars(), "test", false, false,
-                                   "GB10 K-quant route check: needs CUDA on GB10");
+                                   "K-quant route check: needs CUDA on GB10 or sm_120");
                 print_test_result_locked(output_printer, result);
                 return test_status_t::NOT_SUPPORTED;
             }
             if (cuda_kq_route_counter(backend1, "kqf16_on") != 1) {
+                if (cuda_default_on_expected(backend1, "GGML_CUDA_Q4K_F16_FUSED", "kqf16_build")) {
+                    test_result result(ggml_backend_name(backend1), current_op_name, vars(), "test", false, false,
+                                       "fused Q4_K/Q6_K GEMM disabled although it is the default on this device");
+                    print_test_result_locked(output_printer, result);
+                    return test_status_t::FAIL;
+                }
                 kq_route = "mmq";
             }
             for (int r = 0; r < 3; ++r) {
@@ -1792,9 +1862,12 @@ struct test_case {
         }
         if (kq_route != nullptr) {
             for (int r = 0; r < 3; ++r) {
+                if (kq_route_kqf16_only && strcmp(kq_route_names[r], "kqf16") != 0) {
+                    continue;
+                }
                 const bool ran = cuda_kq_route_counter(backend1, kq_route_names[r]) > kq_route_before[r];
                 if (ran != (strcmp(kq_route, kq_route_names[r]) == 0)) {
-                    printf("[GB10 K-quant route '%s' %s] ", kq_route_names[r], ran ? "ran" : "did not run");
+                    printf("[K-quant route '%s' %s] ", kq_route_names[r], ran ? "ran" : "did not run");
                     soa_ok = false;
                 }
             }
@@ -5391,7 +5464,7 @@ struct test_rwkv_wkv7 : public test_case {
 // GGML_OP_MUL_MAT
 // MUL_MAT(a, b) - MUL_MAT(view(a), b) for a K-quant weight a and one-hot activations b (token t selects column
 // t % k, n >= k), so every output of either product is one dequantized weight value, exact in any accumulation order.
-// On CUDA a view of the weight never takes the fused Q4_K/Q6_K kernel. With GGML_CUDA_Q4K_F16_FUSED=1 on sm_120 the
+// On CUDA a view of the weight never takes the fused Q4_K/Q6_K kernel. With the fused kernel on (default) on sm_120 the
 // view takes the dequant kernel (ggml_get_to_fp16_cuda) + cuBLAS route, so this compares every value the fused kernel
 // decodes with it. Each product must give the same bits on any backend, so the result must be exactly zero.
 // On GB10 with the fused kernel on (n >= 2048), the view stays on MMQ (q8_1 activations, not exact): the difference
@@ -5528,10 +5601,11 @@ struct test_mul_mat_kq_exact : public test_case {
     }
 };
 
-// GB10 K-quant prefill routing: a Q4_K/Q6_K MUL_MAT at >= 2048 tokens leaves MMQ only for the fused f16 GEMM, and
-// only when that kernel takes the op. Every op it declines (Q6_K K % 1024 != 0, N % 128 != 0, GGML_PREC_F32,
-// batched or non-contiguous activations) must stay on MMQ, never dequantize + cuBLAS. Checked with the route
-// counters on GB10 (cuda_kq_route), compared with the CPU like any MUL_MAT.
+// K-quant prefill routing: a Q4_K/Q6_K MUL_MAT at >= 2048 tokens takes the fused f16 GEMM only when that kernel
+// takes the op. On GB10 every op it declines (Q6_K K % 1024 != 0, N % 128 != 0, GGML_PREC_F32, batched or
+// non-contiguous activations) must stay on MMQ, never dequantize + cuBLAS; on sm_120 only the fused kernel's
+// counter is checked (taken, or not taken when declined). Checked with the route counters (cuda_kq_route),
+// compared with the CPU like any MUL_MAT.
 struct test_mul_mat_kq_route : public test_case {
     const ggml_type type_a;
     const int64_t m;
@@ -6078,7 +6152,7 @@ struct test_mul_mat_shared_input_replay : public test_case {
     }
 };
 
-// Q8_0 SoA weight layout (CUDA: default on GB10, GGML_CUDA_Q8_0_SOA=1 on sm_120; ggml-cuda/soa.cuh).
+// Q8_0 SoA weight layout (CUDA: default on sm_120 and GB10, off with GGML_CUDA_Q8_0_SOA=0; ggml-cuda/soa.cuh).
 //
 // The CUDA backend repacks a contiguous Q8_0 weight in a USAGE_WEIGHTS buffer into a per-row
 // SoA layout on the first MUL_MAT that reads it. Every case below names the SoA paths it
@@ -6368,7 +6442,8 @@ struct test_mul_mat_q8_0_soa_shared_x : public test_case {
 // FFN block on Q8_0 SoA weights: gate/up on one input, swiglu, down. On CUDA the gate/up
 // pair and the swiglu -> down pair fuse; t picks the readers: t == 1 the fused-gate MMVQ,
 // 2..8 plain MMVQ, below the device's SoA GEMM minimum (GB10: 256 tokens, sm_120: 2048) the fused-gate MMQ (which
-// needs a row count that fills the SMs, e.g. n_ff = 12032 on 188 SMs), at or above it the SoA FFN arm (dual gate/up
+// needs a row count that fills the SMs, e.g. n_ff = 12032 on 188 SMs or 8960 on 70; plain MMQ otherwise), at or
+// above it the SoA FFN arm (dual gate/up
 // tile emitting the down projection's X), or with gate_out (gate also a graph output, so the four nodes cannot
 // fuse) the SoA GEMM pair and swiglu arms.
 struct test_mul_mat_q8_0_soa_ffn : public test_case {
@@ -6398,6 +6473,10 @@ struct test_mul_mat_q8_0_soa_ffn : public test_case {
             return { "repack", "mmvq" };
         }
         if (soa_gemm_expected(backend, n_ff, n_embd, t) != 1) {
+            const int64_t ntiles = cuda_mmq_fusion_tiles(backend, GGML_TYPE_Q8_0, n_ff, t);
+            if (!mmq_fusion_fills_waves(ntiles, cuda_kq_route_counter(backend, "nsm"))) {
+                return { "repack", "mmq" };
+            }
             return { "repack", "mmq_gate", "mmq" };
         }
         if (gate_out) {
@@ -12960,7 +13039,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_mmvq_shared_replay(GGML_TYPE_Q4_K, 1024, 5120));
     test_cases.emplace_back(new test_mul_mat_mmvq_shared_replay(GGML_TYPE_Q8_0, 1024, 5120));
 
-    // Q8_0 SoA layout (CUDA GB10 by default, sm_120 with GGML_CUDA_Q8_0_SOA=1; not supported elsewhere): bitwise
+    // Q8_0 SoA layout (CUDA sm_120 and GB10 by default; not supported elsewhere): bitwise
     // A/B of the SoA readers against the GGUF readers (t 1..8 MMVQ, 9/512 MMQ; K 256 is the
     // smallest eligible K, 5120 a production shape).
     for (int64_t t : {1, 2, 3, 4, 5, 6, 7, 8, 9, 512}) {
@@ -13006,7 +13085,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat_q8_0_soa_ffn(2048, 4096, t, true));
         test_cases.emplace_back(new test_mul_mat_q8_0_soa_ffn_exact(2048, 4096, t));
     }
+    // fused-gate MMQ on 188 SMs (RTX PRO 6000) and plain MMQ on 70 (RTX PRO 4000), then the other way round (the
+    // t = 2044 case above takes it on 70 and 188 but not on 170, see mmq_fusion_fills_waves)
     test_cases.emplace_back(new test_mul_mat_q8_0_soa_ffn(2048, 12032, 64));
+    test_cases.emplace_back(new test_mul_mat_q8_0_soa_ffn(2048, 8960, 64));
     // int8 Q4_K GEMM (GB10 default): plain, ragged (2044, 2100: padded tail slice), 2 slices, split-K
     // (k = 17408 at n = 2048), and the FFN arm with Q4_K and Q6_K ffn_down
     for (int64_t t : {256, 300, 1000, 2044, 2048, 2100, 4096}) {
@@ -13223,8 +13305,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
 
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 6, 4096, 5120, {1, 1}, {1, 1}));
-    // sm_120 ne11 >= 2048 K-quant route (dequant + f16 cuBLAS, or the fused kernel with GGML_CUDA_Q4K_F16_FUSED=1)
-    // and the GB10 one (the fused kernel by default, MMQ with GGML_CUDA_Q4K_F16_FUSED=0).
+    // sm_120 ne11 >= 2048 K-quant route (the fused kernel by default, dequant + f16 cuBLAS with
+    // GGML_CUDA_Q4K_F16_FUSED=0) and the GB10 one (the fused kernel by default, MMQ with GGML_CUDA_Q4K_F16_FUSED=0).
     // The fused kernel tiles 256 tokens x 128 weight rows and uses stream-K when the T tiles leave a last wave under
     // half full: T > n_sm and 0 < T % n_sm < n_sm / 2. Comments give the mode on 188 SMs (RTX PRO 6000) and on 70.
     for (ggml_type type_a : {GGML_TYPE_Q4_K, GGML_TYPE_Q6_K}) {
@@ -13243,7 +13325,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         // exact decode check (test_mul_mat_kq_exact): plain (T = 36), and stream-K on 188 and 70 SMs (T = 224)
         test_cases.emplace_back(new test_mul_mat_kq_exact(type_a, 512, 2085, 1024));
         test_cases.emplace_back(new test_mul_mat_kq_exact(type_a, 3584, 2048, 1024));
-        // GB10 route (test_mul_mat_kq_route): taken by the fused kernel, then declined by precision, weight rows,
+        // GB10 and sm_120 route (test_mul_mat_kq_route): taken by the fused kernel, then declined by precision, weight rows,
         // activation batches and activation layout
         test_cases.emplace_back(new test_mul_mat_kq_route(type_a, 512, 2048, 1024, 1, false, false, true));
         test_cases.emplace_back(new test_mul_mat_kq_route(type_a, 512, 2048, 1024, 1, true,  false, false));

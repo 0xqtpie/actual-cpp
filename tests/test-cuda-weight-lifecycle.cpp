@@ -280,17 +280,18 @@ int main(int argc, char ** argv) {
         ggml_backend_tensor_set(reference.weights, data.data(), 0, data.size());
         compare(candidate, reference, a, b, "width transition");
     }
-    {
-        fixture candidate(a, 17408, 5120, 512, true);
-        fixture reference(a, 17408, 5120, 512, false);
+    // 512 tokens take the SoA GEMM on GB10 only; 2048 also on sm_120
+    for (int width : {512, 2048}) {
+        fixture candidate(a, 17408, 5120, width, true);
+        fixture reference(a, 17408, 5120, width, false);
         for (int phase = 0; phase < 2; ++phase) {
             auto data = weights(17408, 5120, phase);
             ggml_backend_tensor_set(candidate.weights, data.data(), 0, data.size());
             ggml_backend_tensor_set(reference.weights, data.data(), 0, data.size());
-            compare(candidate, reference, a, b, "gate/up weight mutation");
+            compare(candidate, reference, a, b, width == 512 ? "gate/up weight mutation" : "gate/up weight mutation, 2048 tokens");
         }
     }
     ggml_backend_free(b);
     ggml_backend_free(a);
-    printf("PASS: %d lifecycle/fallback cases\n", pressure ? 41 : 38);
+    printf("PASS: %d lifecycle/fallback cases\n", pressure ? 43 : 40);
 }

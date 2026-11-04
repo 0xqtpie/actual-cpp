@@ -1753,4 +1753,6 @@ void ggml_cuda_mul_mat_q_swiglu(
 
 void ggml_cuda_mul_mat_q_pair(ggml_backend_cuda_context & ctx, ggml_tensor * first, ggml_tensor * second);
 
+// Tiles of the fused gate/up MMQ for an nrows_x x ncols x nchannels output, 0 when no tile width fits the device.
+int64_t ggml_cuda_mmq_fusion_ntiles(ggml_type type, int64_t nrows_x, int64_t ncols, int64_t nchannels, int device);
 bool ggml_cuda_mmq_fusion_is_efficient(ggml_type type, int64_t nrows_x, int64_t ncols, int64_t nchannels, int device);

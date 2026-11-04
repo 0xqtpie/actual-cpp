@@ -36,8 +36,8 @@
 #include "common.cuh"
 
 // True when there is exactly one CUDA device, the build is CUDA (not HIP/MUSA) without forced
-// cuBLAS and has an sm_80+ image for it, and the device is GB10 (cc 1210, default on; off with
-// GGML_CUDA_Q8_0_SOA=0/off/false) or sm_120 (cc 1200, opt-in with any other non-empty value). Cached.
+// cuBLAS and has an sm_80+ image for it, and the device is GB10 (cc 1210) or sm_120 (cc 1200); on by
+// default there, off with GGML_CUDA_Q8_0_SOA=0/off/false. Cached.
 bool ggml_cuda_q8_0_soa_enabled();
 
 void ggml_cuda_soa_count(ggml_backend_cuda_context & ctx, ggml_cuda_soa_counter c, int64_t n = 1);

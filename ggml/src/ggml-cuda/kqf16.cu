@@ -27,7 +27,7 @@ bool ggml_cuda_kqf16_enabled(int cc) {
         }
         return v == "0" || v == "off" || v == "false" ? 0 : 1;
     }();
-    return forced < 0 ? cc == GGML_CUDA_CC_DGX_SPARK : forced == 1;
+    return forced < 0 ? cc == GGML_CUDA_CC_DGX_SPARK || cc == GGML_CUDA_CC_BLACKWELL : forced == 1;
 #endif // GGML_CUDA_FORCE_CUBLAS
 }
 

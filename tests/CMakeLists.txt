@@ -491,8 +491,8 @@ if (NOT LLAMA_SANITIZE_ADDRESS AND NOT GGML_SCHED_NO_REALLOC)
   llama_build_and_test(test-opt.cpp)
 endif()
 llama_build_and_test(test-backend-ops.cpp)
-# the K-quant MUL_MAT cases again with the fused Q4_K/Q6_K -> f16 GEMM forced on (opt-in on sm_120, the default on
-# GB10) and forced off (GB10's MMQ route); the env is read once per process, hence separate tests. The kernel only
+# the K-quant MUL_MAT cases again with the fused Q4_K/Q6_K -> f16 GEMM forced on (the default on sm_120 and GB10)
+# and forced off (GB10's MMQ route, sm_120's dequant + f16 cuBLAS route); the env is read once per process, hence separate tests. The kernel only
 # runs on sm_120 and GB10; elsewhere both repeat the default route.
 if (GGML_CUDA)
     llama_test(test-backend-ops NAME test-backend-ops-cuda-kqf16
@@ -518,12 +518,12 @@ if (GGML_CUDA)
                ARGS test -b CUDA0 -o MUL_MAT -p "pf_|kqf16_ffn,|rms_silu_projection")
     set_tests_properties(test-backend-ops-cuda-pf-q4k-off PROPERTIES ENVIRONMENT GGML_CUDA_Q4K_SOA=0)
     # the Q8_0 MUL_MAT cases with the Q8_0 SoA layout forced off, so the GGUF-layout MMQ/MMVQ readers stay covered
-    # on GB10, where the layout is the default
+    # on sm_120 and GB10, where the layout is the default
     llama_test(test-backend-ops NAME test-backend-ops-cuda-q8soa-off
                ARGS test -b CUDA0 -o MUL_MAT -p "type_a=q8_0")
     set_tests_properties(test-backend-ops-cuda-q8soa-off PROPERTIES ENVIRONMENT GGML_CUDA_Q8_0_SOA=0)
     # the Q8_0 MUL_MAT and SoA cases (padded GEMM, shared X cache, fusion arms, GET_ROWS) at the default
-    # environment, the SoA layout's default route on GB10; the plain test-backend-ops ctest is excluded there
+    # environment, the SoA layout's default route on sm_120 and GB10 (the plain test-backend-ops ctest is excluded on GB10)
     llama_test(test-backend-ops NAME test-backend-ops-cuda-q8soa
                ARGS test -b CUDA0 -o MUL_MAT,GET_ROWS -p "type_a=q8_0|^(n=|n_embd=)")
     set_tests_properties(test-backend-ops-cuda-q8soa PROPERTIES ENVIRONMENT_MODIFICATION
