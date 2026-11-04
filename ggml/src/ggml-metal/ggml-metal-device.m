@@ -1667,7 +1667,10 @@ static void ggml_metal_device_init_q8i(ggml_metal_device_t dev) {
 // below 1, x2^30), so a per-token scale applied to the wrong token changes outputs. Tile 0 also holds the rows the
 // conversion must refuse (f16-overflowing next to f16-subnormal values, |x| ~ 2^114, 2^70 next to 2^-100, |x| in
 // [2^40, 2^41)) and takes the f32 fallback; tiles 1 and 2 take the scaled half path, tile 1 with a row just below
-// the 2^40 bound. The fallback flags must be set on exactly the refused rows.
+// the 2^40 bound. The fallback flags must be set on exactly the refused rows. Unless GGML_METAL_Q4KT_EXACT=1, the
+// f16-overflowing/subnormal row 7 is not refused (it still runs f32 with its tile), and tile 1 gets a copy of it,
+// row 133, which runs the half operand: its finite outputs must stay within 2^-20 of the row's largest finite
+// |output| of kernel_mul_mm, every other output bitwise equal.
 static bool ggml_metal_q4kt_self_test(ggml_metal_device_t dev, ggml_metal_library_t lib, enum ggml_type type) {
     enum { M = 328, N = 192, K = 512 };
     const int bs   = type == GGML_TYPE_Q4_K ? 144 : type == GGML_TYPE_Q6_K ? 210 : 34;
@@ -1758,8 +1761,13 @@ static bool ggml_metal_q4kt_self_test(ggml_metal_device_t dev, ggml_metal_librar
         }
     }
     const float special[] = { 60000.0f, -65504.0f, 65519.0f, 70000.0f, -65520.0f, 1e-6f, -3e-7f, 1e-9f, -0.0f, 0.0f, 6.1e-5f, 1.0f/3.0f, 1e-40f };
+    const bool exact = ggml_metal_q4kt_exact() != 0;
+    const int  m_soft = exact ? -1 : 133;
     for (int i = 0; i < (int) (sizeof(special)/sizeof(special[0])); ++i) {
         x[7*K + 33*i] = special[i];
+    }
+    if (m_soft >= 0) {
+        memcpy(x + m_soft*K, x + 7*K, K*sizeof(float));
     }
     for (int i = 0; i < K; ++i) {
         x[ 20*K + i] = Q4KT_RND_POW2(114);
@@ -1844,7 +1852,7 @@ static bool ggml_metal_q4kt_self_test(ggml_metal_device_t dev, ggml_metal_librar
         // row fits the scaled half operand
         const int32_t * xf = (const int32_t *) bxf.contents;
         for (int m = 0; m < M; ++m) {
-            const bool refused = m == 7 || m == 20 || m == 30 || m == 40;
+            const bool refused = (exact && m == 7) || m == 20 || m == 30 || m == 40;
             if ((xf[m] != 0) != refused) {
                 if (n_flag_bad < 4) {
                     GGML_LOG_WARN("%s: %s: token %d: fallback flag %d, expected %d\n", __func__, ggml_type_name(type), m, xf[m], refused);
@@ -1855,8 +1863,16 @@ static bool ggml_metal_q4kt_self_test(ggml_metal_device_t dev, ggml_metal_librar
 
         const float * yr = (const float *) byr.contents;
         const float * yc = (const float *) byc.contents;
+        float soft_max = 0.0f;
+        for (int j = 0; m_soft >= 0 && j < N; ++j) {
+            if (isfinite(yr[m_soft*N + j])) {
+                soft_max = fmaxf(soft_max, fabsf(yr[m_soft*N + j]));
+            }
+        }
         for (int i = 0; i < M*N; ++i) {
-            if (memcmp(&yr[i], &yc[i], sizeof(float)) != 0) {
+            // Q8_0's weight row 131 is Inf in half: both paths give non-finite outputs there
+            const bool soft_ok = i/N == m_soft && (isfinite(yr[i]) ? isfinite(yc[i]) && fabsf(yc[i] - yr[i]) <= ldexpf(soft_max, -20) : !isfinite(yc[i]));
+            if (memcmp(&yr[i], &yc[i], sizeof(float)) != 0 && !soft_ok) {
                 if (n_bad < 4) {
                     GGML_LOG_WARN("%s: %s: token %d row %d: kernel_mul_mm %.9g, tensor GEMM %.9g\n", __func__,
                             ggml_type_name(type), i/N, i%N, (double) yr[i], (double) yc[i]);
@@ -1920,6 +1936,265 @@ static void ggml_metal_device_init_q4kt(ggml_metal_device_t dev) {
     }
 
     dev->library_q4kt = lib;
+}
+
+//
+// prefill flash attention on the tensor API (GGML_METAL_FA_TENSOR): enabled only when its kernels exist in the
+// loaded library and reproduce a CPU reference on this device
+//
+
+// unset or empty: 1 (f16 P); <= 0: off; 2: f32 P (dk 256 only)
+static int ggml_metal_fa_tens_env(void) {
+    const char * e = getenv("GGML_METAL_FA_TENSOR");
+    const int v = e != NULL && e[0] != '\0' ? atoi(e) : 1;
+    return v <= 0 ? 0 : (v == 2 ? 2 : 1);
+}
+
+// One masked, GQA problem per head size: 40 query rows (a full and a partial 32-row block), 4 query heads on 2 KV
+// heads, 192 keys in three 64-key chunks whose K grows chunk by chunk (each chunk raises the row max, so a missing
+// O/S rescale shows), and a causal mask offset by 64 keys, so block (rows 0-31) x (chunk 0, 1, 2) is all-zero,
+// mixed and fully masked (blk map 2, 1, 0). The mask has exactly 40 rows: the partial row block must be classified
+// 1 without reading past them. The output must match a double-precision reference with f16-rounded Q.
+static bool ggml_metal_fa_tens_self_test(ggml_metal_device_t dev, int var, int dk) {
+    enum { NQ = 40, NH = 4, NKVH = 2, NKV = 192, QT = OP_FLASH_ATTN_EXT_TENS_NQPTG, C = OP_FLASH_ATTN_EXT_NCPSG };
+    const int nblk1 = (NQ  + QT - 1)/QT;
+    const int nblk0 = (NKV + C  - 1)/C;
+    const int tnsg  = var == 2 ? 4 : OP_FLASH_ATTN_EXT_TENS_NSG;
+    const bool tph  = var != 2;
+
+    struct ggml_tensor tq = { 0 };
+    struct ggml_tensor tk = { 0 };
+    struct ggml_tensor tv = { 0 };
+    struct ggml_tensor tm = { 0 };
+    struct ggml_tensor td = { 0 };
+    tq.type = GGML_TYPE_F32; tq.ne[0] = dk;  tq.ne[1] = NQ;  tq.ne[2] = NH;   tq.ne[3] = 1;
+    tk.type = GGML_TYPE_F16; tk.ne[0] = dk;  tk.ne[1] = NKV; tk.ne[2] = NKVH; tk.ne[3] = 1;
+    tv.type = GGML_TYPE_F16; tv.ne[0] = dk;  tv.ne[1] = NKV; tv.ne[2] = NKVH; tv.ne[3] = 1;
+    tm.type = GGML_TYPE_F16; tm.ne[0] = NKV; tm.ne[1] = NQ;  tm.ne[2] = 1;    tm.ne[3] = 1;
+    td.type = GGML_TYPE_F32; td.ne[0] = dk;  td.ne[1] = NH;  td.ne[2] = NQ;   td.ne[3] = 1;
+    td.op = GGML_OP_FLASH_ATTN_EXT; td.src[0] = &tq; td.src[1] = &tk; td.src[2] = &tv; td.src[3] = &tm;
+
+    struct ggml_metal_pipeline_with_params pb = ggml_metal_library_get_pipeline_flash_attn_ext_blk(dev->library, &td, QT, C);
+    struct ggml_metal_pipeline_with_params pt = ggml_metal_library_get_pipeline_flash_attn_ext_tens(dev->library, &td, true, false, dk, dk, var);
+    if (!pb.pipeline || !pt.pipeline) {
+        GGML_LOG_WARN("%s: dk %d: kernel missing from the Metal library\n", __func__, dk);
+        return false;
+    }
+
+    const size_t smem = GGML_PAD(QT*dk*sizeof(ggml_fp16_t) + QT*C*sizeof(float) + QT*sizeof(float) + tnsg*sizeof(int32_t) +
+            (tph ? QT*C*sizeof(ggml_fp16_t) : 0), 16);
+    if ((int) pt.pipeline->obj.maxTotalThreadsPerThreadgroup < 32*tnsg || smem > dev->props.max_theadgroup_memory_size) {
+        GGML_LOG_WARN("%s: dk %d: pipeline limits too small (max threads %d, need %d)\n", __func__, dk,
+                (int) pt.pipeline->obj.maxTotalThreadsPerThreadgroup, 32*tnsg);
+        return false;
+    }
+
+    const size_t nq = (size_t) dk*NQ*NH;
+    const size_t nk = (size_t) dk*NKV*NKVH;
+
+    id<MTLBuffer> bq = [dev->mtl_device newBufferWithLength:nq*sizeof(float)                 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bk = [dev->mtl_device newBufferWithLength:nk*sizeof(ggml_fp16_t)           options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bv = [dev->mtl_device newBufferWithLength:nk*sizeof(ggml_fp16_t)           options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bm = [dev->mtl_device newBufferWithLength:NKV*NQ*sizeof(ggml_fp16_t)       options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bb = [dev->mtl_device newBufferWithLength:16                               options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bo = [dev->mtl_device newBufferWithLength:nq*sizeof(float)                 options:MTLResourceStorageModeShared];
+
+    float       * q = (float       *) bq.contents;
+    ggml_fp16_t * k = (ggml_fp16_t *) bk.contents;
+    ggml_fp16_t * v = (ggml_fp16_t *) bv.contents;
+    ggml_fp16_t * m = (ggml_fp16_t *) bm.contents;
+
+    uint32_t rng = 0x9E3779B9u ^ (uint32_t) dk;
+#define FAT_RND() (rng ^= rng << 13, rng ^= rng >> 17, rng ^= rng << 5, 2.0f*(rng % 100000)/100000.0f - 1.0f)
+    for (size_t i = 0; i < nq; ++i) {
+        q[i] = FAT_RND();
+    }
+    for (size_t i = 0; i < nk; ++i) {
+        const int c = (int) ((i/dk) % NKV);
+        k[i] = ggml_fp32_to_fp16((1.0f + c/C)*FAT_RND());
+        v[i] = ggml_fp32_to_fp16(FAT_RND());
+    }
+#undef FAT_RND
+    const ggml_fp16_t m_zero = ggml_fp32_to_fp16(0.0f);
+    const ggml_fp16_t m_inf  = ggml_fp32_to_fp16(-INFINITY);
+    for (int i = 0; i < NQ; ++i) {
+        for (int c = 0; c < NKV; ++c) {
+            m[i*NKV + c] = c <= i + C ? m_zero : m_inf;
+        }
+    }
+    memset(bb.contents, 0x7f, 16);
+
+    const ggml_metal_kargs_flash_attn_ext_blk ab = {
+        /*.ne01 =*/ NQ,
+        /*.ne30 =*/ NKV,
+        /*.ne31 =*/ NQ,
+        /*.ne32 =*/ 1,
+        /*.ne33 =*/ 1,
+        /*.nb31 =*/ NKV*sizeof(ggml_fp16_t),
+        /*.nb32 =*/ NKV*NQ*sizeof(ggml_fp16_t),
+        /*.nb33 =*/ NKV*NQ*sizeof(ggml_fp16_t),
+    };
+    const ggml_metal_kargs_flash_attn_ext at = {
+        /*.ne01          =*/ NQ,
+        /*.ne02          =*/ NH,
+        /*.ne03          =*/ 1,
+        /*.nb01          =*/ dk*sizeof(float),
+        /*.nb02          =*/ (uint64_t) dk*NQ*sizeof(float),
+        /*.nb03          =*/ (uint64_t) nq*sizeof(float),
+        /*.ne11          =*/ NKV,
+        /*.ne_12_2       =*/ NKVH,
+        /*.ne_12_3       =*/ 1,
+        /*.ns10          =*/ dk,
+        /*.nb11          =*/ dk*sizeof(ggml_fp16_t),
+        /*.nb12          =*/ (uint64_t) dk*NKV*sizeof(ggml_fp16_t),
+        /*.nb13          =*/ (uint64_t) nk*sizeof(ggml_fp16_t),
+        /*.ns20          =*/ dk,
+        /*.nb21          =*/ dk*sizeof(ggml_fp16_t),
+        /*.nb22          =*/ (uint64_t) dk*NKV*sizeof(ggml_fp16_t),
+        /*.nb23          =*/ (uint64_t) nk*sizeof(ggml_fp16_t),
+        /*.ne31          =*/ NQ,
+        /*.ne32          =*/ 1,
+        /*.ne33          =*/ 1,
+        /*.nb31          =*/ NKV*sizeof(ggml_fp16_t),
+        /*.nb32          =*/ NKV*NQ*sizeof(ggml_fp16_t),
+        /*.nb33          =*/ NKV*NQ*sizeof(ggml_fp16_t),
+        /*.ne1           =*/ NH,
+        /*.ne2           =*/ NQ,
+        /*.ne3           =*/ 1,
+        /*.scale         =*/ 1.0f/sqrtf((float) dk),
+        /*.max_bias      =*/ 0.0f,
+        /*.m0            =*/ 1.0f,
+        /*.m1            =*/ 1.0f,
+        /*.n_head_log2   =*/ 1,
+        /*.logit_softcap =*/ 0.0f,
+    };
+
+    bool ok = false;
+    @autoreleasepool {
+        id<MTLCommandBuffer> cmd = [dev->mtl_queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+
+        [enc setComputePipelineState:pb.pipeline->obj];
+        [enc setBytes:&ab length:sizeof(ab) atIndex:0];
+        [enc setBuffer:bm offset:0 atIndex:1];
+        [enc setBuffer:bb offset:0 atIndex:2];
+        [enc dispatchThreadgroups:MTLSizeMake(nblk0, nblk1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+        [enc setComputePipelineState:pt.pipeline->obj];
+        [enc setBytes:&at length:sizeof(at) atIndex:0];
+        [enc setBuffer:bq offset:0 atIndex:1];
+        [enc setBuffer:bk offset:0 atIndex:2];
+        [enc setBuffer:bv offset:0 atIndex:3];
+        [enc setBuffer:bm offset:0 atIndex:4];
+        [enc setBuffer:bq offset:0 atIndex:5];
+        [enc setBuffer:bm offset:0 atIndex:6];
+        [enc setBuffer:bb offset:0 atIndex:7];
+        [enc setBuffer:bo offset:0 atIndex:8];
+        [enc setThreadgroupMemoryLength:smem atIndex:0];
+        [enc dispatchThreadgroups:MTLSizeMake(nblk1, NH, 1) threadsPerThreadgroup:MTLSizeMake(32, tnsg, 1)];
+
+        [enc endEncoding];
+        [cmd commit];
+        [cmd waitUntilCompleted];
+
+        ok = cmd.status == MTLCommandBufferStatusCompleted;
+    }
+
+    if (ok) {
+        static const char blk_exp[] = { 2, 1, 0, 1, 1, 1 };
+        const char * blk = (const char *) bb.contents;
+        const bool blk_ok = memcmp(blk, blk_exp, sizeof(blk_exp)) == 0;
+        if (!blk_ok) {
+            GGML_LOG_WARN("%s: dk %d: blk map %d %d %d / %d %d %d, expected 2 1 0 / 1 1 1\n", __func__, dk,
+                    blk[0], blk[1], blk[2], blk[3], blk[4], blk[5]);
+        }
+
+        const float * o = (const float *) bo.contents;
+        double * s = malloc(NKV*sizeof(double));
+        double err2 = 0.0;
+        double ref2 = 0.0;
+        int n_nonfinite = 0;
+        for (int h = 0; h < NH; ++h) {
+            const int hk = h/(NH/NKVH);
+            for (int i = 0; i < NQ; ++i) {
+                const float * qi = q + ((size_t) h*NQ + i)*dk;
+                double smax = -INFINITY;
+                for (int c = 0; c < NKV; ++c) {
+                    const ggml_fp16_t * kc = k + ((size_t) hk*NKV + c)*dk;
+                    double dot = 0.0;
+                    for (int d = 0; d < dk; ++d) {
+                        dot += (double) ggml_fp16_to_fp32(ggml_fp32_to_fp16(qi[d]))*ggml_fp16_to_fp32(kc[d]);
+                    }
+                    s[c] = dot*at.scale + ggml_fp16_to_fp32(m[i*NKV + c]);
+                    smax = s[c] > smax ? s[c] : smax;
+                }
+                double sum = 0.0;
+                for (int c = 0; c < NKV; ++c) {
+                    s[c] = exp(s[c] - smax);
+                    sum += s[c];
+                }
+                for (int d = 0; d < dk; ++d) {
+                    double r = 0.0;
+                    for (int c = 0; c < NKV; ++c) {
+                        r += s[c]*ggml_fp16_to_fp32(v[((size_t) hk*NKV + c)*dk + d]);
+                    }
+                    r /= sum;
+                    const float y = o[((size_t) i*NH + h)*dk + d];
+                    if (!isfinite(y)) {
+                        n_nonfinite++;
+                        continue;
+                    }
+                    err2 += (y - r)*(y - r);
+                    ref2 += r*r;
+                }
+            }
+        }
+        free(s);
+
+        const double nmse = ref2 > 0.0 ? err2/ref2 : INFINITY;
+        GGML_LOG_INFO("%s: dk %d: NMSE %.3g vs the CPU reference, %d non-finite, blk map %s\n", __func__, dk, nmse,
+                n_nonfinite, blk_ok ? "ok" : "wrong");
+        ok = blk_ok && n_nonfinite == 0 && nmse <= 1e-4;
+    } else {
+        GGML_LOG_WARN("%s: dk %d: command buffer failed\n", __func__, dk);
+    }
+
+    [bq release];
+    [bk release];
+    [bv release];
+    [bm release];
+    [bb release];
+    [bo release];
+
+    return ok;
+}
+
+static void ggml_metal_device_init_fa_tens(ggml_metal_device_t dev) {
+    dev->props.fa_tens = 0;
+
+    const int var = ggml_metal_fa_tens_env();
+    if (var == 0) {
+        return;
+    }
+
+    const int64_t t_start = ggml_time_us();
+
+    static const int dks[] = { 64, 128, 256 };
+    for (int i = 0; i < (int) (sizeof(dks)/sizeof(dks[0])); ++i) {
+        if (var == 2 && dks[i] != 256) {
+            continue;
+        }
+        if (!ggml_metal_fa_tens_self_test(dev, var, dks[i])) {
+            GGML_LOG_WARN("%s: tensor-API flash attention failed its self-test - using the simdgroup kernel\n", __func__);
+            return;
+        }
+    }
+
+    dev->props.fa_tens = var;
+    GGML_LOG_INFO("%s: tensor-API flash attention enabled (%s P, self-test in %.3f sec)\n", __func__,
+            var == 2 ? "f32" : "f16", (ggml_time_us() - t_start)/1e6);
 }
 
 ggml_metal_device_t ggml_metal_device_init(int device) {
@@ -2116,6 +2391,10 @@ ggml_metal_device_t ggml_metal_device_init(int device) {
 
                 if (dev->library && dev->props.has_tensor && (ggml_metal_q4kt_mode() != 0 || ggml_metal_q8t_mode() != 0)) {
                     ggml_metal_device_init_q4kt(dev);
+                }
+
+                if (dev->library && dev->props.has_tensor) {
+                    ggml_metal_device_init_fa_tens(dev);
                 }
 
                 if (dev->props.use_residency_sets) {

@@ -584,14 +584,24 @@ if (GGML_METAL)
     llama_test(test-backend-ops NAME test-backend-ops-metal-kq-off
                ARGS test -b MTL0 -o MUL_MAT -p "type_a=q(4_K|6_K|8_0)")
     set_tests_properties(test-backend-ops-metal-kq-off PROPERTIES ENVIRONMENT "GGML_METAL_Q4K_TENSOR=0;GGML_METAL_Q8_0_TENSOR=0")
+    # the tensor GEMM's bitwise mode (every row the half operand cannot hold exactly takes the f32 operand)
+    llama_test(test-backend-ops NAME test-backend-ops-metal-kq-exact
+               ARGS test -b MTL0 -o MUL_MAT -p "type_a=q(4_K|6_K|8_0)")
+    set_tests_properties(test-backend-ops-metal-kq-exact PROPERTIES ENVIRONMENT GGML_METAL_Q4KT_EXACT=1)
+    # prefill flash attention runs on the tensor API by default; keep the simdgroup kernel covered for f16 K/V
+    llama_test(test-backend-ops NAME test-backend-ops-metal-fa-off
+               ARGS test -b MTL0 -o FLASH_ATTN_EXT -p "type_K=f16")
+    set_tests_properties(test-backend-ops-metal-fa-off PROPERTIES ENVIRONMENT GGML_METAL_FA_TENSOR=0)
 endif()
 
 # the tensor API kernels come from a separate metallib - check they produce correct results
 # ref: https://github.com/ggml-org/llama.cpp/issues/27473
 if (GGML_METAL AND NOT GGML_METAL_EMBED_LIBRARY)
     llama_test(test-backend-ops NAME test-backend-ops-metallib-tensor
-               ARGS test -b MTL0 -o MUL_MAT -p type_a=q6_K)
-    set_tests_properties(test-backend-ops-metallib-tensor PROPERTIES ENVIRONMENT GGML_METAL_TENSOR_ENABLE=1)
+               ARGS test -b MTL0 -o MUL_MAT,FLASH_ATTN_EXT -p "type_a=q6_K|type_K=f16")
+    # the tensor GEMM's lazily compiled sources (METALLIB_KERNEL_SOURCES_LAZY) are not next to the build tree's binaries
+    set_tests_properties(test-backend-ops-metallib-tensor PROPERTIES ENVIRONMENT
+        "GGML_METAL_TENSOR_ENABLE=1;GGML_METAL_PATH_RESOURCES=${CMAKE_SOURCE_DIR}/ggml/src/ggml-metal")
 endif()
 
 llama_build_and_test(test-model-load-cancel.cpp LABEL "model")

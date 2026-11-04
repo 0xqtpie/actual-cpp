@@ -203,6 +203,15 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_att
         int32_t nqptg,
         int32_t ncpsg);
 
+struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_tens(
+        ggml_metal_library_t lib,
+        const struct ggml_tensor * op,
+        bool    has_mask,
+        bool    has_kvpad,
+        int32_t ns10,
+        int32_t ns20,
+        int32_t var);
+
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext(
         ggml_metal_library_t lib,
         const struct ggml_tensor * op,
@@ -297,6 +306,7 @@ struct ggml_metal_device_props {
     bool q8i_glu;    // ... and the fused gate/up + swiglu + quantize kernel bitwise equal to the unfused sequence
     bool has_q4kt;   // Q4_K/Q6_K f16 tensor-op GEMM compiled and self-tested bitwise against kernel_mul_mm (GGML_METAL_Q4K_TENSOR)
     bool has_q8t;    // ... its Q8_0 variant (GGML_METAL_Q8_0_TENSOR)
+    int  fa_tens;    // prefill flash attention on the tensor API, self-tested on this device: 0 off, 1 f16 P, 2 f32 P (GGML_METAL_FA_TENSOR)
     bool use_residency_sets;
     bool use_shared_buffers;
 

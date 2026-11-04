@@ -65,6 +65,10 @@ bool ggml_metal_q8i_glu_enabled(void);
 // 2 = as 1, and abort when an eligible MUL_MAT does not take that path
 int ggml_metal_q4kt_mode(void);
 
+// GGML_METAL_Q4KT_EXACT: 1 = the tensor GEMM's f32 fallback takes every row the scaled half operand cannot hold exactly
+// (bitwise to kernel_mul_mm); 0 (default when unset) = only rows with |x| >= 2^40 or non-finite values
+int ggml_metal_q4kt_exact(void);
+
 // GGML_METAL_Q8_0_TENSOR: 0 = off, 1 (default when unset) = Q8_0 f16 tensor-op GEMM (the Q4_K/Q6_K one with a Q8_0 decoder) where the
 // device passed its self-test, 2 = as 1, and abort when an eligible MUL_MAT does not take that path. An op the int8
 // Q8_0 GEMM takes (GGML_METAL_Q8_0_INT8) stays there.

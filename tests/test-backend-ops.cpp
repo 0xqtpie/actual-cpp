@@ -5683,11 +5683,17 @@ struct test_mul_mat_kq_paths : public test_case {
         return ok_huge && ok_far;
     }
 
-    // max |a - b|: any nonzero output fails on Metal
+    // max |a - b|: any nonzero output fails on Metal. Unless GGML_METAL_Q4KT_EXACT=1, tokens < 64 (whose small
+    // values the half operand rounds to f16 subnormals, each by at most 2^-25 next to a row maximum in [2^15, 2^16))
+    // run the half operand; there the two paths may differ by the f32 accumulators' rounding, at most one ulp of
+    // 2^18 (|output| < 2^18) per 32-wide K step, k*2^-10 in all, and only the excess over that counts.
     double err(const float * a, const float * b, size_t n) override {
+        static const bool exact = getenv("GGML_METAL_Q4KT_EXACT") != nullptr && atoi(getenv("GGML_METAL_Q4KT_EXACT")) != 0;
+        const double tol_soft = exact ? 0.0 : std::ldexp((double) k, -10);
         double e = 0.0;
         for (size_t i = 0; i < n; i++) {
-            e = std::max(e, (double) std::fabs(a[i] - b[i]));
+            const double d = std::fabs(a[i] - b[i]);
+            e = std::max(e, (int64_t) i/m < 64 ? (d > tol_soft || std::isnan(d) ? d : 0.0) : d);
         }
         return e;
     }
@@ -5718,7 +5724,8 @@ struct test_mul_mat_kq_paths : public test_case {
                     x = u(rng);
                 }
                 // tokens < 64: the half maximum next to f16-subnormal and smaller values (a 2^-30 row window cannot
-                // hold them: the Metal path falls back to the f32 operand for their tile); the other tokens: rows of
+                // hold them: with GGML_METAL_Q4KT_EXACT=1 the Metal path falls back to the f32 operand for their
+                // tile, by default it rounds them to f16 subnormals, see err); the other tokens: rows of
                 // very different scales, all-zero rows and values far below the row maximum that still fit
                 const float special[] = { 60000.0f, -65504.0f, 65519.0f, 1e-6f, -3e-7f, 1e-9f, -0.0f, 6.1e-5f };
                 for (int64_t t = 0; t < n; t++) {

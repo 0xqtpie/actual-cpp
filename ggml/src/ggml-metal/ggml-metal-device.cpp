@@ -1084,7 +1084,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_q4kt(ggml
 }
 
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_cvt_q4kt(ggml_metal_library_t lib) {
-    const char * name = "kernel_cvt_q4kt";
+    const char * name = ggml_metal_q4kt_exact() != 0 ? "kernel_cvt_q4kt_exact" : "kernel_cvt_q4kt";
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
@@ -1864,6 +1864,46 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_b
         //ggml_metal_cv_set_int32(cv, nwg,  FC_FLASH_ATTN_EXT_BLK + 23);
         ggml_metal_cv_set_int32(cv, nqptg, FC_FLASH_ATTN_EXT_BLK + 24);
         ggml_metal_cv_set_int32(cv, ncpsg, FC_FLASH_ATTN_EXT_BLK + 25);
+
+        res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
+
+        ggml_metal_cv_free(cv);
+    }
+
+    return res;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_tens(
+        ggml_metal_library_t lib,
+        const ggml_tensor * op,
+        bool    has_mask,
+        bool    has_kvpad,
+        int32_t ns10,
+        int32_t ns20,
+        int32_t var) {
+    assert(op->op == GGML_OP_FLASH_ATTN_EXT);
+
+    char base[256];
+    char name[256];
+
+    const int32_t dk = (int32_t) op->src[1]->ne[0];
+    const int32_t dv = (int32_t) op->src[2]->ne[0];
+
+    if (var > 1) {
+        snprintf(base, 256, "kernel_flash_attn_ext_tens_v%d_dk%d_dv%d", var, dk, dv);
+    } else {
+        snprintf(base, 256, "kernel_flash_attn_ext_tens_dk%d_dv%d", dk, dv);
+    }
+    snprintf(name, 256, "%s_mask=%d_kvpad=%d_ns10=%d_ns20=%d", base, has_mask, has_kvpad, ns10, ns20);
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        ggml_metal_cv_t cv = ggml_metal_cv_init();
+
+        ggml_metal_cv_set_bool (cv, has_mask,  FC_FLASH_ATTN_EXT + 0);
+        ggml_metal_cv_set_bool (cv, has_kvpad, FC_FLASH_ATTN_EXT + 4);
+        ggml_metal_cv_set_int32(cv, ns10,      FC_FLASH_ATTN_EXT + 20);
+        ggml_metal_cv_set_int32(cv, ns20,      FC_FLASH_ATTN_EXT + 21);
 
         res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
 

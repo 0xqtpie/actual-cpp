@@ -3,9 +3,10 @@
 //
 // Not part of the libraries compiled at backend init: the backend compiles this source on its own, only when one of
 // those flags is set on a tensor-API device, and enables each weight type only after an on-device self-test that
-// compares it bit for bit with kernel_mul_mm (ggml_metal_device_init_q4kt).
+// compares it with kernel_mul_mm (ggml_metal_device_init_q4kt): bit for bit with GGML_METAL_Q4KT_EXACT=1; by default
+// bit for bit except a row whose small values leave f16, which must stay within 2^-20 of that row's largest output.
 //
-// Bitwise equal to the tensor path of kernel_mul_mm (static K):
+// With GGML_METAL_Q4KT_EXACT=1, bitwise equal to the tensor path of kernel_mul_mm (static K):
 //   - weights: the half values of dequantize_q4_K / dequantize_q6_K / dequantize_q8_0. The decoders below form the
 //     same f32 products (all exact in f32: d*sc*q needs at most 11+7+8 significant bits, Q8_0's d*q 11+8) and round
 //     them to half the same way.
@@ -18,6 +19,11 @@
 //     |x| more than ~2^30 below the row's largest or below 2^-100, a largest |x| of 2^40 or more, or a non-finite
 //     value) is flagged, and a threadgroup whose 128 tokens include a flagged row runs kernel_mul_mm's own f32
 //     operand instead.
+//   - kernel_cvt_q4kt_exact flags every such row (GGML_METAL_Q4KT_EXACT=1). The default kernel_cvt_q4kt flags only
+//     a largest |x| of 2^40 or more and non-finite values: a row whose small values do not fit keeps the half
+//     operand, which rounds them to f16 subnormals or zero: at most 2^-40 of the row's largest |x| per value, so
+//     those rows are not bitwise to kernel_mul_mm. A row whose largest |x| is below 2^-84 gets only the clamped
+//     scale 2^100, so all of it may round to subnormals or zero; its error stays below 2^-84 per value.
 //   - the same matmul2d (128 tokens x 64 rows x 32 K, 4 simdgroups, multiply_accumulate) over K in order.
 // What changes: activations are read as half (half the bytes of the f32 stream that every 64-row tile re-reads),
 // weights are decoded (16-byte loads for Q4_K; 2-byte loads for Q6_K and Q8_0, whose blocks are only 2-byte aligned)
@@ -33,8 +39,9 @@ using namespace mpp::tensor_ops;
 #define Q4KT_CVT_NT 1024   // threads per token row
 #define Q4KT_CVT_NV 8      // float4 per thread held in registers: rows up to 32768 values (host gate)
 
-// One threadgroup per token row m of src1 -> xh[m][0..ne00) (half), xs[m] = 2^-s, xf[m] = 1 if the row does not fit.
-// The row is read from device once and held in registers between the row maximum and the conversion.
+// One threadgroup per token row m of src1 -> xh[m][0..ne00) (half), xs[m] = 2^-s, xf[m] = 1 if the row needs the
+// f32 operand. The row is read from device once and held in registers between the row maximum and the conversion.
+template <bool EXACT>
 kernel void kernel_cvt_q4kt(
         constant ggml_metal_kargs_mul_mm_q8i & args,
         device const char  * src1,
@@ -90,7 +97,7 @@ kernel void kernel_cvt_q4kt(
             const half4  hv = half4(ts);
             // nonzero values below 2^-100 are refused by their bits, not by float compares that may flush subnormals
             const bool4 tiny = (u & 0x7FFFFFFFu) != 0u && ((u >> 23) & 0xFFu) < 27u;
-            bad = bad || any(float4(hv) != ts) || any(isnan(v)) || any(tiny);
+            bad = bad || any(isnan(v)) || (EXACT && (any(float4(hv) != ts) || any(tiny)));
             h[c] = hv;
         }
     }
@@ -109,6 +116,11 @@ kernel void kernel_cvt_q4kt(
         xf[m] = any_bad > 0.0f;
     }
 }
+
+typedef decltype(kernel_cvt_q4kt<false>) kernel_cvt_q4kt_t;
+
+template [[host_name("kernel_cvt_q4kt")]]       kernel kernel_cvt_q4kt_t kernel_cvt_q4kt<false>;
+template [[host_name("kernel_cvt_q4kt_exact")]] kernel kernel_cvt_q4kt_t kernel_cvt_q4kt<true>;
 
 // 16 weights of sub-block j (16*kc .. 16*kc + 15) of a Q4_K super-block -> dst (16 halves); dequantize_q4_K with il = 4*(j/2) + 2*(j%2) + kc
 static inline void q4kt_dec16_q4_K(device const char * blk, int j, int kc, threadgroup half * dst) {

@@ -135,6 +135,16 @@ int ggml_metal_q8t_mode(void) {
     return mode;
 }
 
+// GGML_METAL_Q4KT_EXACT=1: the tensor GEMM hands every row the scaled half operand cannot hold exactly to the f32
+// operand (bitwise to kernel_mul_mm); unset or 0: only rows with |x| >= 2^40 or non-finite values
+int ggml_metal_q4kt_exact(void) {
+    static const int mode = [] {
+        const char * e = getenv("GGML_METAL_Q4KT_EXACT");
+        return e != nullptr && e[0] != '\0' ? atoi(e) : 0;
+    }();
+    return mode;
+}
+
 int ggml_metal_q8i_mode(void) {
     static const int mode = [] {
         const char * e = getenv("GGML_METAL_Q8_0_INT8");
