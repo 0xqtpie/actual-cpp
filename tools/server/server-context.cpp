@@ -1231,6 +1231,9 @@ private:
     // use server_context methods instead
 
     common_params params_base;
+
+    // threads that run the per-slot CPU sampler chains after a multi-slot decode
+    int32_t n_threads_sampling = 1;
     server_load_params_state load_params_state;
 
     // note: keep these alive - they determine the lifetime of the model, context, etc.
@@ -1407,6 +1410,8 @@ private:
 
         params_base = load_params_state.prepare(params, is_resume);
         params_base.n_outputs_max = server_n_outputs_max(params_base);
+
+        n_threads_sampling = std::max(1, params_base.cpuparams.n_threads);
 
         const bool has_mmproj = !params_base.mmproj.path.empty();
         const bool has_draft = params_base.speculative.has_dft();
@@ -3390,15 +3395,20 @@ private:
         }
     }
 
+    // an exception fails only the slot that raised it
+    void guard_slot(server_slot & slot, const std::function<void(server_slot &)> & callback) {
+        try {
+            callback(slot);
+        } catch (const std::exception & e) {
+            SLT_ERR(slot, "got exception: %s\n", e.what());
+            send_error(slot, std::string("got exception: ") + e.what(), ERROR_TYPE_SERVER);
+            slot.release();
+        }
+    }
+
     void iterate(std::vector<server_slot> & slots, std::function<void(server_slot &)> callback) {
         for (auto & slot : slots) {
-            try {
-                callback(slot);
-            } catch (const std::exception & e) {
-                SLT_ERR(slot, "got exception: %s\n", e.what());
-                send_error(slot, std::string("got exception: ") + e.what(), ERROR_TYPE_SERVER);
-                slot.release();
-            }
+            guard_slot(slot, callback);
         }
     }
 
@@ -4457,6 +4467,8 @@ private:
                 slot.task->params.sampling.preserved_tokens.find(token) != slot.task->params.sampling.preserved_tokens.end();
         };
 
+        std::vector<server_slot *> to_sample;
+
         iterate(slots, [&](server_slot & slot) {
             // optionally send prompt processing progress
             if (slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_DONE_PROMPT) {
@@ -4502,61 +4514,119 @@ private:
                 return; // sample using speculative decoding
             }
 
-            // shifted according to the current sub-batch
-            const int tok_idx = slot.i_batch - off;
-
-            llama_token id;
-            {
-                scoped_timer timer(t_sampl, n_sampl);
-                id = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, tok_idx);
-            }
-
-            slot.i_batch = -1;
-
-            common_sampler_accept(slot.smpl.get(), id, true);
-
-            // here we have synchronized the llama_context (due to the sampling above), so we can do time measurement
-            const int64_t t_now = ggml_time_us();
-
-            slot.n_decoded += 1;
-
-            if (slot.n_decoded == 1) {
-                slot.t_start_generation = t_now;
-                slot.t_print_last = t_now;
-                slot.n_decoded_last = 0;
-                slot.t_prompt_processing = (slot.t_start_generation - slot.t_start_process_prompt) / 1e3;
-                metrics.on_prompt_eval(slot);
-            }
-
-            slot.t_token_generation = std::max<int64_t>(1, t_now - slot.t_start_generation) / 1e3;
-
-            completion_token_output result;
-            result.tok          = id;
-            result.text_to_send = common_token_to_piece(slot.ctx_tgt, result.tok, accept_special_token(slot, result.tok));
-            result.prob         = 1.0f; // TODO: set it here instead of doing inside populate_token_probs
-
-            if (slot.task->params.sampling.n_probs > 0) {
-                populate_token_probs(slot, result, slot.task->params.post_sampling_probs, params_base.special, tok_idx);
-            }
-
-            if (!process_token(result, slot)) {
-                // release slot because of stop condition
-                slot.print_timings();
-                send_final_response(slot);
-                metrics.on_prediction(slot);
-                slot.release();
-
-                return;
-            }
-
-            slot.print_timings_tg();
+            to_sample.push_back(&slot);
         });
 
-        // speculative decoding - main model sample and accept
-        iterate(slots, [&](server_slot & slot) {
-            if (slot.state != SLOT_STATE_GENERATING || !slot.can_speculate() || slot.spec_draft.empty()) {
-                return;
+        // sample every slot of this sub-batch at once: the per-slot chains run over the full vocabulary, so at
+        // high slot counts sampling them one after another on this thread leaves the GPU idle
+        std::vector<llama_token>        sampled(to_sample.size(), LLAMA_TOKEN_NULL);
+        std::vector<std::exception_ptr> sample_err(to_sample.size());
+        {
+            std::vector<common_sampler_job> jobs(to_sample.size());
+            for (size_t k = 0; k < to_sample.size(); ++k) {
+                GGML_ASSERT(to_sample[k]->ctx_tgt == ctx_tgt);
+                jobs[k].smpl = to_sample[k]->smpl.get();
+                jobs[k].idxs = { to_sample[k]->i_batch - off };
             }
+
+            scoped_timer timer(t_sampl, n_sampl);
+            common_sampler_sample_and_accept_n_multi(ctx_tgt, jobs, n_threads_sampling, false);
+
+            for (size_t k = 0; k < to_sample.size(); ++k) {
+                sample_err[k] = jobs[k].error;
+                if (!sample_err[k]) {
+                    sampled[k] = jobs[k].result[0];
+                }
+            }
+        }
+
+        for (size_t k = 0; k < to_sample.size(); ++k) {
+            guard_slot(*to_sample[k], [&](server_slot & slot) {
+                if (sample_err[k]) {
+                    std::rethrow_exception(sample_err[k]);
+                }
+
+                // shifted according to the current sub-batch
+                const int tok_idx = slot.i_batch - off;
+
+                // sampled and accepted above
+                const llama_token id = sampled[k];
+
+                slot.i_batch = -1;
+
+                // here we have synchronized the llama_context (due to the sampling above), so we can do time measurement
+                const int64_t t_now = ggml_time_us();
+
+                slot.n_decoded += 1;
+
+                if (slot.n_decoded == 1) {
+                    slot.t_start_generation = t_now;
+                    slot.t_print_last = t_now;
+                    slot.n_decoded_last = 0;
+                    slot.t_prompt_processing = (slot.t_start_generation - slot.t_start_process_prompt) / 1e3;
+                    metrics.on_prompt_eval(slot);
+                }
+
+                slot.t_token_generation = std::max<int64_t>(1, t_now - slot.t_start_generation) / 1e3;
+
+                completion_token_output result;
+                result.tok          = id;
+                result.text_to_send = common_token_to_piece(slot.ctx_tgt, result.tok, accept_special_token(slot, result.tok));
+                result.prob         = 1.0f; // TODO: set it here instead of doing inside populate_token_probs
+
+                if (slot.task->params.sampling.n_probs > 0) {
+                    populate_token_probs(slot, result, slot.task->params.post_sampling_probs, params_base.special, tok_idx);
+                }
+
+                if (!process_token(result, slot)) {
+                    // release slot because of stop condition
+                    slot.print_timings();
+                    send_final_response(slot);
+                    metrics.on_prediction(slot);
+                    slot.release();
+
+                    return;
+                }
+
+                slot.print_timings_tg();
+            });
+        }
+
+        // speculative decoding - main model sample and accept
+        std::vector<server_slot *> to_verify;
+
+        iterate(slots, [&](server_slot & slot) {
+            if (slot.state == SLOT_STATE_GENERATING && slot.can_speculate() && !slot.spec_draft.empty()) {
+                to_verify.push_back(&slot);
+            }
+        });
+
+        // verify the drafts of all slots at once (see the sampling of non-speculative slots above)
+        std::vector<common_sampler_ptr> verify_save(to_verify.size());
+        std::vector<common_sampler_job> verify_jobs(to_verify.size());
+        for (size_t k = 0; k < to_verify.size(); ++k) {
+            server_slot & slot = *to_verify[k];
+
+            GGML_ASSERT(slot.ctx_tgt == ctx_tgt);
+            GGML_ASSERT(slot.spec_i_batch.size() == slot.spec_draft.size() + 1);
+
+            verify_jobs[k].smpl      = slot.smpl.get();
+            verify_jobs[k].idxs      = slot.spec_i_batch;
+            verify_jobs[k].draft     = slot.spec_draft;
+            verify_jobs[k].smpl_save = &verify_save[k]; // the sampler state before the draft, in case we need to restore it
+        }
+
+        if (!verify_jobs.empty()) {
+            scoped_timer timer(t_sampl, n_sampl);
+            common_sampler_sample_and_accept_n_multi(ctx_tgt, verify_jobs, n_threads_sampling, false);
+        }
+
+        const auto finish_verify = [&](server_slot & slot, common_sampler_job & job, common_sampler_ptr & smpl_save) {
+            if (job.error) {
+                std::rethrow_exception(job.error);
+            }
+
+            std::vector<llama_token> & accepted = job.result;
 
             // save the original draft size
             const size_t n_draft = slot.spec_draft.size();
@@ -4565,11 +4635,6 @@ private:
 
             // verify and try to accept the draft
             {
-                // save the sampler sampler state in case we need to restore it
-                common_sampler_ptr smpl_save(common_sampler_clone(slot.smpl.get()));
-
-                GGML_ASSERT(slot.spec_i_batch.size() == n_draft + 1);
-                auto accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, slot.spec_i_batch, slot.spec_draft);
                 slot.spec_i_batch.clear();
 
                 GGML_ASSERT(accepted.size() >= 1);
@@ -4675,7 +4740,13 @@ private:
             slot.print_timings_tg();
 
             SLT_DBG(slot, "accepted %d/%d draft tokens, new n_tokens = %d\n", (int) n_accepted, (int) n_draft, slot.prompt.n_tokens());
-        });
+        };
+
+        for (size_t k = 0; k < to_verify.size(); ++k) {
+            guard_slot(*to_verify[k], [&](server_slot & slot) {
+                finish_verify(slot, verify_jobs[k], verify_save[k]);
+            });
+        }
     }
 
     int get_slot_n_ctx() {

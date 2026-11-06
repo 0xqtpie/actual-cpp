@@ -4,6 +4,7 @@
 
 #include "common.h"
 
+#include <exception>
 #include <string>
 #include <vector>
 
@@ -123,3 +124,23 @@ struct common_sampler_deleter {
 };
 
 typedef std::unique_ptr<common_sampler, common_sampler_deleter> common_sampler_ptr;
+
+// one sequence's share of a multi-sequence decode, for common_sampler_sample_and_accept_n_multi
+struct common_sampler_job {
+    struct common_sampler * smpl = nullptr; // distinct per job
+    std::vector<int>        idxs;           // output rows, idxs.size() == draft.size() + 1
+    llama_tokens            draft;
+
+    // when set, receives a clone of smpl taken before sampling (for draft rollback)
+    common_sampler_ptr *   smpl_save = nullptr;
+
+    std::vector<llama_token> result;
+
+    // set instead of result when sampling this job threw (e.g. a grammar rejecting the token); other jobs still run
+    std::exception_ptr error;
+};
+
+// common_sampler_sample_and_accept_n for several sequences of the same decode: the context is read on the calling
+// thread, then the jobs run on up to n_threads threads. Each job's result and sampler state are identical to calling
+// common_sampler_sample_and_accept_n on the jobs one by one. Exceptions from a job are stored in job.error.
+void common_sampler_sample_and_accept_n_multi(struct llama_context * ctx, std::vector<common_sampler_job> & jobs, int n_threads, bool grammar_first = false);
