@@ -114,6 +114,25 @@ int main(int argc, char ** argv) {
         return 1;
     }
 
+    // Checkpoint buffers are not zero-filled on resize, so every byte must come from the state writer: the same
+    // state saved into buffers prefilled with different bytes must be identical.
+    for (const llama_state_seq_flags flags : { (llama_state_seq_flags) 0, (llama_state_seq_flags) LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY }) {
+        const size_t n_state = llama_state_seq_get_size_ext(ctx_src, 0, flags);
+        common_prompt_checkpoint ckpt_lo;
+        common_prompt_checkpoint ckpt_hi;
+        ckpt_lo.data_tgt.resize(n_state);
+        ckpt_hi.data_tgt.resize(n_state);
+        std::fill(ckpt_lo.data_tgt.begin(), ckpt_lo.data_tgt.end(), (uint8_t) 0x00);
+        std::fill(ckpt_hi.data_tgt.begin(), ckpt_hi.data_tgt.end(), (uint8_t) 0xff);
+        ckpt_lo.update_tgt(ctx_src, 0, flags);
+        ckpt_hi.update_tgt(ctx_src, 0, flags);
+        if (ckpt_lo.data_tgt.size() != n_state || ckpt_hi.data_tgt.size() != n_state ||
+            !std::equal(ckpt_lo.data_tgt.begin(), ckpt_lo.data_tgt.end(), ckpt_hi.data_tgt.begin())) {
+            fprintf(stderr, "%s : checkpoint (flags %u) left bytes of its buffer unwritten\n", __func__, (unsigned) flags);
+            return 1;
+        }
+    }
+
     // Save the rolled-back state and restore it into a fresh context.
     common_prompt_checkpoint ckpt;
     ckpt.update_tgt(ctx_src, 0, 0);

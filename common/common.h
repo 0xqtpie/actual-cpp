@@ -8,10 +8,12 @@
 #include "ggml.h"
 #include "llama.h"
 
+#include <new>
 #include <set>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 #include <map>
 #include <algorithm>
@@ -1154,6 +1156,46 @@ enum ggml_opt_optimizer_type common_opt_get_optimizer(const char *);
 // prompt utils
 //
 
+// Host storage for saved sequence states (context checkpoints). A checkpoint of a hybrid model holds every layer's
+// recurrent state (~150 MiB on Qwen3.8-27B) and is written once by a device copy, so the buffer is not
+// value-initialized on resize, and large buffers are 2 MiB aligned and advised for transparent huge pages: a fresh
+// buffer otherwise pays a zero fill plus one 4 KiB page fault per page on the server thread, with the GPU idle.
+template <typename T>
+struct common_state_allocator {
+    using value_type = T;
+
+    common_state_allocator() = default;
+    template <typename U> common_state_allocator(const common_state_allocator<U> &) {}
+
+    T * allocate(size_t n);
+    void deallocate(T * p, size_t n) noexcept;
+
+    template <typename U> void construct(U * p) noexcept { ::new ((void *) p) U; }
+    template <typename U, typename... Args> void construct(U * p, Args &&... args) { ::new ((void *) p) U(std::forward<Args>(args)...); }
+
+    template <typename U> bool operator==(const common_state_allocator<U> &) const { return true; }
+    template <typename U> bool operator!=(const common_state_allocator<U> &) const { return false; }
+};
+
+void * common_state_alloc(size_t size);
+void   common_state_free(void * ptr);
+
+template <typename T>
+T * common_state_allocator<T>::allocate(size_t n) {
+    void * p = common_state_alloc(n * sizeof(T));
+    if (p == nullptr) {
+        throw std::bad_alloc();
+    }
+    return (T *) p;
+}
+
+template <typename T>
+void common_state_allocator<T>::deallocate(T * p, size_t) noexcept {
+    common_state_free(p);
+}
+
+using common_state_data = std::vector<uint8_t, common_state_allocator<uint8_t>>;
+
 struct common_prompt_checkpoint {
     int64_t n_tokens;
 
@@ -1163,8 +1205,8 @@ struct common_prompt_checkpoint {
     llama_pos pos_min;
     llama_pos pos_max;
 
-    std::vector<uint8_t> data_tgt;
-    std::vector<uint8_t> data_dft;
+    common_state_data data_tgt;
+    common_state_data data_dft;
 
     // (optional) speculative-decoding implementation state stashed with the checkpoint
     // (e.g. eagle3's deferred-boundary g_embd row)

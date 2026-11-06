@@ -17,6 +17,9 @@
 #include <chrono>
 #include <cstdarg>
 #include <cstdlib>
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
 #include <cstring>
 #include <ctime>
 #include <filesystem>
@@ -2333,6 +2336,30 @@ void common_prompt_checkpoint::clear() {
     data_tgt.clear();
     data_dft.clear();
     data_spec.clear();
+}
+
+// buffers at least one huge page in size are huge-page aligned so the kernel can back them with 2 MiB pages
+static constexpr size_t COMMON_STATE_HUGE_PAGE = 2u << 20;
+
+void * common_state_alloc(size_t size) {
+    if (size == 0) {
+        size = 1;
+    }
+#if defined(__linux__)
+    if (size >= COMMON_STATE_HUGE_PAGE) {
+        void * p = nullptr;
+        if (posix_memalign(&p, COMMON_STATE_HUGE_PAGE, size) != 0) {
+            return nullptr;
+        }
+        madvise(p, size, MADV_HUGEPAGE); // advisory: without THP the buffer still works on 4 KiB pages
+        return p;
+    }
+#endif
+    return std::malloc(size);
+}
+
+void common_state_free(void * ptr) {
+    std::free(ptr);
 }
 
 void common_prompt_checkpoint::update_pos(
