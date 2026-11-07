@@ -283,13 +283,20 @@ device and any other value enables it. An op the kernel declines (for example Q6
 
 #### GGML_CUDA_Q4K_SOA
 
-int8 tensor-core Q4_K prefill GEMM on GB10 (DGX Spark), on by default. It reads the GGUF Q4_K bytes in place (no
-repack, no extra memory) with int8 q8_1-class activations, like MMQ, and takes contiguous Q4_K weights (N and K
-multiples of 256) for batches of 256 tokens or more, padding ragged batches to whole 128-token tiles. The gate/up pair
-of an FFN block runs as one fused tile with SwiGLU applied in its output, at any such width. Every other Q4_K matmul,
-including a Q4_K ffn_down, takes it only for weights of 2048 or more rows. It replaces kqf16
-(`GGML_CUDA_Q4K_F16_FUSED`) and MMQ for those weights; Q6_K weights, views and narrower single Q4_K weights (K/V
-projections) keep their route.
+int8 tensor-core Q4_K prefill GEMM on GB10 (DGX Spark) and sm_120 (RTX 50-series / RTX PRO 6000 Blackwell), on by
+default. It reads the GGUF Q4_K bytes in place (no repack, no extra memory) with int8 q8_1-class activations, like MMQ,
+and takes contiguous Q4_K weights (N and K multiples of 256) for batches of 256 tokens or more, padding ragged batches
+to whole 128-token tiles and running batches above 2048 tokens as 2048-token slices. The gate/up pair of an FFN block
+runs as one fused tile with SwiGLU applied in its output, at any such width. Every other Q4_K matmul, including a Q4_K
+ffn_down, takes it only for weights of 2048 or more rows. It replaces kqf16 (`GGML_CUDA_Q4K_F16_FUSED`) and MMQ for
+those weights; Q6_K weights, views and narrower single Q4_K weights (K/V projections) keep their route.
+
+On sm_120 it takes only batches made of whole 2048-token slices (2048, 4096, ... tokens), where it replaces kqf16's f16
+activations with q8_1-class int8 activations, the accuracy class of upstream llama.cpp's Q4_K MMQ. Any other batch,
+including a 2044-token chunk or a 3000-token batch whose last slice has 952 tokens, keeps MMQ (under 2048 tokens) or
+kqf16. `GGML_CUDA_Q4K_SOA_MIN_SLICE` overrides the smallest slice it may run (default 2048 on sm_120, 0 on GB10;
+`0` lifts the sm_120 cap); a value that is not a non-negative decimal integer keeps the default.
+
 `0`, `off` or `false` (any case) disables it; it needs exactly one CUDA device. `GGML_CUDA_Q4K_SOA_MIN_NE11`
 overrides the minimum batch (never below 128 tokens). HIP, MUSA, `GGML_CUDA_FORCE_MMQ` and `GGML_CUDA_FORCE_CUBLAS`
 builds never use it.
@@ -311,7 +318,7 @@ GB10, about 0.24 s on an RTX PRO 6000). HIP, MUSA and `GGML_CUDA_FORCE_CUBLAS` b
 
 The Q8_0 SoA GEMM and the int8 Q4_K GEMM run an mbarrier-ring main loop instead of a CTA barrier per stage, with
 bitwise identical outputs: on GB10 for padded slices of 1024 tokens or more (Q8_0) and 512 or more (Q4_K), on sm_120
-for Q8_0 slices of 256 tokens or more. It needs an sm_90 or newer image for the device in the build; with an older one
+for slices of 256 tokens or more (both GEMMs). It needs an sm_90 or newer image for the device in the build; with an older one
 (for example sm_80/sm_89 PTX JIT-compiled on sm_120) the GEMMs keep the barrier loop. `0`, `off` or `false` (any case)
 keeps the barrier loop on every device. `GGML_CUDA_RING_DEBUG_STALL=1` is for tests only: it adds 20 us sleeps to one
 warp per block to force the widest drift the ring allows.

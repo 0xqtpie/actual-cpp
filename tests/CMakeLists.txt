@@ -506,12 +506,24 @@ if (GGML_CUDA)
                ARGS test -b CUDA0 -o MUL_MAT -p "type_a=q[46]_K")
     set_tests_properties(test-backend-ops-cuda-kqf16-off PROPERTIES ENVIRONMENT "GGML_CUDA_Q4K_F16_FUSED=0;GGML_CUDA_Q4K_SOA=0")
     # the int8 Q4_K GEMM cases (plain, ragged, sliced, FFN arms, views) at the default environment, its default route
-    # on GB10; the two kqf16 tests above force it off so kqf16 and MMQ stay covered there. GGML_TEST_Q4K_REQUIRED
-    # turns a disabled GEMM on GB10 into a failure instead of "not supported"
+    # on GB10 and sm_120; the two kqf16 tests above force it off so kqf16 and MMQ stay covered there.
+    # GGML_TEST_Q4K_REQUIRED turns a disabled GEMM on GB10 or sm_120 into a failure instead of "not supported". On
+    # sm_120 the cases assert the slice cap both ways: batches of whole 2048-token slices must run the GEMM, every
+    # other batch (512, 2044, 2100, 3000 tokens) must not.
     llama_test(test-backend-ops NAME test-backend-ops-cuda-q4ksoa
                ARGS test -b CUDA0 -o MUL_MAT -p "q4k|one_hot")
     set_tests_properties(test-backend-ops-cuda-q4ksoa PROPERTIES ENVIRONMENT_MODIFICATION
-        "GGML_CUDA_Q4K_SOA=unset:;GGML_CUDA_Q4K_SOA_MIN_NE11=unset:;GGML_TEST_Q4K_REQUIRED=set:1")
+        "GGML_CUDA_Q4K_SOA=unset:;GGML_CUDA_Q4K_SOA_MIN_NE11=unset:;GGML_CUDA_Q4K_SOA_MIN_SLICE=unset:;GGML_TEST_Q4K_REQUIRED=set:1")
+    # the same GEMM cases with sm_120's slice cap lifted (GGML_CUDA_Q4K_SOA_MIN_SLICE=0), so the GEMM's sub-2048 and
+    # ragged launches stay covered there; and with a value that is not a decimal integer, which must keep the cap
+    llama_test(test-backend-ops NAME test-backend-ops-cuda-q4ksoa-uncapped
+               ARGS test -b CUDA0 -o MUL_MAT -p "q4k_(gemm|ffn)")
+    set_tests_properties(test-backend-ops-cuda-q4ksoa-uncapped PROPERTIES ENVIRONMENT_MODIFICATION
+        "GGML_CUDA_Q4K_SOA=unset:;GGML_CUDA_Q4K_SOA_MIN_NE11=unset:;GGML_CUDA_Q4K_SOA_MIN_SLICE=set:0;GGML_TEST_Q4K_REQUIRED=set:1")
+    llama_test(test-backend-ops NAME test-backend-ops-cuda-q4ksoa-min-slice-text
+               ARGS test -b CUDA0 -o MUL_MAT -p "q4k_gemm,n=2048,k=5120")
+    set_tests_properties(test-backend-ops-cuda-q4ksoa-min-slice-text PROPERTIES ENVIRONMENT_MODIFICATION
+        "GGML_CUDA_Q4K_SOA=unset:;GGML_CUDA_Q4K_SOA_MIN_NE11=unset:;GGML_CUDA_Q4K_SOA_MIN_SLICE=set:off;GGML_TEST_Q4K_REQUIRED=set:1")
     # the Q6_K MUL_MAT cases at the default environment: on GB10 the fused f16 GEMM takes Q6_K from 256 tokens (1536 for
     # weights under 2048 rows), and the route cases fail if a Q6_K op below 2048 tokens lands on the wrong kernel
     llama_test(test-backend-ops NAME test-backend-ops-cuda-q6k
@@ -523,7 +535,7 @@ if (GGML_CUDA)
     llama_test(test-backend-ops NAME test-backend-ops-cuda-pf
                ARGS test -b CUDA0 -o MUL_MAT -p "pf_|kqf16_ffn,|rms_silu_projection")
     set_tests_properties(test-backend-ops-cuda-pf PROPERTIES ENVIRONMENT_MODIFICATION
-        "GGML_CUDA_Q4K_SOA=unset:;GGML_CUDA_Q4K_SOA_MIN_NE11=unset:")
+        "GGML_CUDA_Q4K_SOA=unset:;GGML_CUDA_Q4K_SOA_MIN_NE11=unset:;GGML_CUDA_Q4K_SOA_MIN_SLICE=unset:")
     llama_test(test-backend-ops NAME test-backend-ops-cuda-pf-q4k-off
                ARGS test -b CUDA0 -o MUL_MAT -p "pf_|kqf16_ffn,|rms_silu_projection")
     set_tests_properties(test-backend-ops-cuda-pf-q4k-off PROPERTIES ENVIRONMENT GGML_CUDA_Q4K_SOA=0)
@@ -546,7 +558,7 @@ if (GGML_CUDA)
     llama_test(test-backend-ops NAME test-backend-ops-cuda-gemm-ring-stall
                ARGS test -b CUDA0 -o MUL_MAT -p "gemm_ring|q4k_(gemm|ffn|view)|soa_ffn_exact|^n_embd=2048,n_ff=4096,t=(2044|2048|3072|4096)")
     set_tests_properties(test-backend-ops-cuda-gemm-ring-stall PROPERTIES ENVIRONMENT_MODIFICATION
-        "GGML_CUDA_RING_DEBUG_STALL=set:1;GGML_CUDA_GEMM_RING=unset:;GGML_CUDA_Q4K_SOA=unset:;GGML_CUDA_Q4K_SOA_MIN_NE11=unset:;GGML_CUDA_Q8_0_SOA=unset:;GGML_CUDA_Q8_0_SOA_GEMM_MIN_NE11=unset:;GGML_CUDA_Q8_0_SOA_GEMM_MAX_NE11=unset:;GGML_TEST_Q4K_REQUIRED=set:1")
+        "GGML_CUDA_RING_DEBUG_STALL=set:1;GGML_CUDA_GEMM_RING=unset:;GGML_CUDA_Q4K_SOA=unset:;GGML_CUDA_Q4K_SOA_MIN_NE11=unset:;GGML_CUDA_Q4K_SOA_MIN_SLICE=unset:;GGML_CUDA_Q8_0_SOA=unset:;GGML_CUDA_Q8_0_SOA_GEMM_MIN_NE11=unset:;GGML_CUDA_Q8_0_SOA_GEMM_MAX_NE11=unset:;GGML_TEST_Q4K_REQUIRED=set:1")
     # a GGML_CUDA_Q8_0_SOA_GEMM_MIN_NE11 override below one token tile still keeps a 64-token batch off the GEMM
     llama_test(test-backend-ops NAME test-backend-ops-cuda-q8soa-min-ne11
                ARGS test -b CUDA0 -o MUL_MAT -p "^n=5120,k=5120,t=(64|300)$")

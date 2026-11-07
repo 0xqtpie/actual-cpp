@@ -1140,7 +1140,7 @@ static int64_t soa_path_counter(ggml_backend_t backend, const char * name) {
 }
 
 // Count of runs of the CUDA int8 Q4_K GEMM path `name` ("gemm", "ffn", "ffn_f16", "swiglu"), or -1 when the backend
-// has no enabled int8 Q4_K GEMM (not CUDA, not GB10, or GGML_CUDA_Q4K_SOA=0).
+// has no enabled int8 Q4_K GEMM (not CUDA, not GB10 or sm_120, or GGML_CUDA_Q4K_SOA=0).
 static int64_t q4k_path_counter(ggml_backend_t backend, const char * name) {
     ggml_backend_dev_t dev = ggml_backend_get_device(backend);
     ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
@@ -1219,10 +1219,32 @@ static_assert(!mmq_fusion_fills_waves( 188,  70) && !mmq_fusion_fills_waves( 188
 static_assert( mmq_fusion_fills_waves( 140,  70) && !mmq_fusion_fills_waves( 140,  84) &&
               !mmq_fusion_fills_waves( 140, 170) && !mmq_fusion_fills_waves( 140, 188), "140 tiles: 100/83/82/74%");
 
-// GGML_TEST_Q4K_REQUIRED set and backend on GB10: a case that checks the int8 Q4_K GEMM fails, instead of being not
-// supported, when the GEMM is disabled, so a ctest that sets it cannot pass with the path off.
+// GGML_TEST_Q4K_REQUIRED set and backend on GB10 or sm_120 (the GEMM's default archs): a case that checks the int8
+// Q4_K GEMM fails, instead of being not supported, when the GEMM is disabled, so a ctest that sets it cannot pass with
+// the path off.
 static bool q4k_required(ggml_backend_t backend) {
-    return getenv("GGML_TEST_Q4K_REQUIRED") != nullptr && cuda_kq_route_counter(backend, "gb10") == 1;
+    return getenv("GGML_TEST_Q4K_REQUIRED") != nullptr &&
+        (cuda_kq_route_counter(backend, "gb10") == 1 || cuda_kq_route_counter(backend, "sm120") == 1);
+}
+
+// Whether the int8 Q4_K GEMM takes a t-token batch on backend, weight shape aside: t >= q4k_min_ne11() and, on
+// sm_120, every 2048-token launch whole (t a multiple of 2048), so a ragged tail such as the 952 tokens of a
+// 3000-token batch keeps the batch on master's route. GGML_CUDA_Q4K_SOA_MIN_SLICE (a non-negative decimal integer)
+// replaces the smallest launch allowed: 2048 on sm_120, 0 elsewhere. Hard-coded here (not read from
+// gemm-ring-gate.h) so a gate regression fails the route cases.
+static bool q4k_takes_batch(ggml_backend_t backend, int64_t t) {
+    if (t < q4k_min_ne11()) {
+        return false;
+    }
+    int64_t min_slice = cuda_kq_route_counter(backend, "sm120") == 1 ? 2048 : 0;
+    if (const char * env = getenv("GGML_CUDA_Q4K_SOA_MIN_SLICE"); env != nullptr && env[0] != '\0') {
+        char * end = nullptr;
+        const long long v = std::strtoll(env, &end, 10);
+        if (end != env && *end == '\0' && v >= 0) {
+            min_slice = v;
+        }
+    }
+    return (t % 2048 == 0 ? 2048 : t % 2048) >= min_slice;
 }
 
 // How often the CUDA graph fusion `name` ran on backend (ggml_backend_cuda_fusion_counter: "ssm_conv_state"; or
@@ -1413,11 +1435,11 @@ struct test_case {
 
     // CUDA int8 Q4_K GEMM paths (q4k_path_counter names) that must run on backend1 during this case. Without an
     // enabled int8 Q4_K GEMM the case is not supported.
-    virtual std::vector<std::string> q4k_paths() { return {}; }
+    virtual std::vector<std::string> q4k_paths(ggml_backend_t backend) { GGML_UNUSED(backend); return {}; }
 
     // CUDA int8 Q4_K GEMM paths and the exact number of runs each must make on backend1 during this case while the
     // GEMM is enabled (0: the path must not run). Not checked when it is disabled, unless q4k_required.
-    virtual std::vector<std::pair<std::string, int64_t>> q4k_runs() { return {}; }
+    virtual std::vector<std::pair<std::string, int64_t>> q4k_runs(ggml_backend_t backend) { GGML_UNUSED(backend); return {}; }
     // GB10 K-quant MUL_MAT route (cuda_kq_route_counter) every MUL_MAT of this case must take on backend1 while the
     // fused GEMM is enabled: "kqf16" or "mmq"; with it disabled the route must be "mmq". No route ever dequantizes the
     // weight for cuBLAS. nullptr for none; the case is not supported on other devices.
@@ -1622,7 +1644,7 @@ struct test_case {
             }
             soa_before.push_back(count);
         }
-        const std::vector<std::string> required_q4k_paths = q4k_paths();
+        const std::vector<std::string> required_q4k_paths = q4k_paths(backend1);
         std::vector<int64_t> q4k_before;
         for (const std::string & path : required_q4k_paths) {
             const int64_t count = q4k_path_counter(backend1, path.c_str());
@@ -1630,24 +1652,24 @@ struct test_case {
                 // supported = required: a required path that is off prints and counts as FAIL, not "not supported"
                 const bool required = q4k_required(backend1);
                 if (required) {
-                    printf("[int8 Q4_K GEMM disabled on GB10 under GGML_TEST_Q4K_REQUIRED] ");
+                    printf("[int8 Q4_K GEMM disabled on GB10/sm_120 under GGML_TEST_Q4K_REQUIRED] ");
                 }
                 test_result result(ggml_backend_name(backend1), current_op_name, vars(), "test", required, false,
-                                   required ? "int8 Q4_K GEMM disabled on GB10 under GGML_TEST_Q4K_REQUIRED"
-                                            : "int8 Q4_K GEMM disabled (needs CUDA GB10 without GGML_CUDA_Q4K_SOA=0)");
+                                   required ? "int8 Q4_K GEMM disabled on GB10/sm_120 under GGML_TEST_Q4K_REQUIRED"
+                                            : "int8 Q4_K GEMM disabled (needs CUDA GB10 or sm_120 without GGML_CUDA_Q4K_SOA=0)");
                 print_test_result_locked(output_printer, result);
                 return required ? test_status_t::FAIL : test_status_t::NOT_SUPPORTED;
             }
             q4k_before.push_back(count);
         }
-        const std::vector<std::pair<std::string, int64_t>> exact_q4k_runs = q4k_runs();
+        const std::vector<std::pair<std::string, int64_t>> exact_q4k_runs = q4k_runs(backend1);
         std::vector<int64_t> q4k_runs_before;
         for (const auto & run : exact_q4k_runs) {
             const int64_t count = q4k_path_counter(backend1, run.first.c_str());
             if (count < 0 && q4k_required(backend1)) {
-                printf("[int8 Q4_K GEMM disabled on GB10 under GGML_TEST_Q4K_REQUIRED] ");
+                printf("[int8 Q4_K GEMM disabled on GB10/sm_120 under GGML_TEST_Q4K_REQUIRED] ");
                 test_result result(ggml_backend_name(backend1), current_op_name, vars(), "test", true, false,
-                                   "int8 Q4_K GEMM disabled on GB10 under GGML_TEST_Q4K_REQUIRED");
+                                   "int8 Q4_K GEMM disabled on GB10/sm_120 under GGML_TEST_Q4K_REQUIRED");
                 print_test_result_locked(output_printer, result);
                 return test_status_t::FAIL;
             }
@@ -5505,13 +5527,13 @@ struct test_mul_mat_kq_exact : public test_case {
 
     // The int8 Q4_K GEMM (GB10 default) takes a but not a_view: q8 activations on both sides, so like the
     // GB10 fused-vs-MMQ case the difference is only bounded; its exactness proof is the lab fixture's CPU twin.
-    bool q4k_shape() const { return type_a == GGML_TYPE_Q4_K && m >= 2048 && n >= q4k_min_ne11(); }
-    bool q4k_takes(ggml_backend_t backend) const { return q4k_shape() && q4k_path_counter(backend, "gemm") >= 0; }
+    bool q4k_shape(ggml_backend_t backend) const { return type_a == GGML_TYPE_Q4_K && m >= 2048 && q4k_takes_batch(backend, n); }
+    bool q4k_takes(ggml_backend_t backend) const { return q4k_shape(backend) && q4k_path_counter(backend, "gemm") >= 0; }
 
     // exactly one GEMM run per graph: a takes it, the view of a must not
-    std::vector<std::pair<std::string, int64_t>> q4k_runs() override {
-        return q4k_shape() ? std::vector<std::pair<std::string, int64_t>>{ { "gemm", 1 } }
-                           : std::vector<std::pair<std::string, int64_t>>{};
+    std::vector<std::pair<std::string, int64_t>> q4k_runs(ggml_backend_t backend) override {
+        return q4k_shape(backend) ? std::vector<std::pair<std::string, int64_t>>{ { "gemm", 1 } }
+                                  : std::vector<std::pair<std::string, int64_t>>{};
     }
 
     // fused - MMQ on GB10: |diff| of one-hot products stays well under 1e-2 (q8_1 rounding of 1.0)
@@ -6339,10 +6361,10 @@ struct test_mul_mat_q8_0_soa_gemm : public test_case {
 
 // mbarrier-ring main loop of the Q8_0 SoA and int8 Q4_K GEMMs (bitwise to their CTA-barrier loop): every GEMM launch
 // of a slice padded to at least the arch's minimum must take it, no smaller one may, and GGML_CUDA_GEMM_RING=0 turns
-// it off. Minimums (ggml-cuda/gemm-ring-gate.h): GB10 1024 (Q8_0) / 512 (Q4_K), sm_120 256 (Q8_0). rings /
+// it off. Minimums (ggml-cuda/gemm-ring-gate.h): GB10 1024 (Q8_0) / 512 (Q4_K), sm_120 256 for both. rings /
 // rings_sm120 are the expected launch counts with the ring on (one per 2048-token slice at or above the minimum;
 // split-K slices are one launch); rings_sm120 < 0 means the GEMM does not take the batch on sm_120 (the SoA GEMM needs
-// whole tiles of >= 2048 tokens there, and the int8 Q4_K GEMM does not run there).
+// whole tiles of >= 2048 tokens there, the int8 Q4_K GEMM whole 2048-token slices).
 struct test_mul_mat_gemm_ring : public test_case {
     const ggml_type type;
     const int64_t n, k, t, rings, rings_sm120;
@@ -6363,7 +6385,7 @@ struct test_mul_mat_gemm_ring : public test_case {
         }
         if (cuda_kq_route_counter(backend, "sm120") == 1 && rings_sm120 >= 0) {
             const bool takes = type == GGML_TYPE_Q8_0 ? soa_gemm_expected(backend, n, k, t) == 1 :
-                q4k_path_counter(backend, "gemm") >= 0;
+                q4k_path_counter(backend, "gemm") >= 0 && q4k_takes_batch(backend, t);
             if (takes) {
                 on_sm120 = true;
                 return nullptr;
@@ -6612,8 +6634,14 @@ struct test_mul_mat_q4k_gemm : public test_case {
 
     bool use_weight_context() override { return true; }
 
-    std::vector<std::string> q4k_paths() override {
-        return n >= 2048 && t >= q4k_min_ne11() ? std::vector<std::string>{ "gemm" } : std::vector<std::string>{};
+    std::vector<std::string> q4k_paths(ggml_backend_t backend) override {
+        return n >= 2048 && q4k_takes_batch(backend, t) ? std::vector<std::string>{ "gemm" } : std::vector<std::string>{};
+    }
+
+    // a batch the GEMM declines here (on sm_120: below 2048 tokens or with a ragged tail slice) must not reach it
+    std::vector<std::pair<std::string, int64_t>> q4k_runs(ggml_backend_t backend) override {
+        return n >= 2048 && !q4k_takes_batch(backend, t) ? std::vector<std::pair<std::string, int64_t>>{ { "gemm", 0 } }
+                                                         : std::vector<std::pair<std::string, int64_t>>{};
     }
 
     ggml_tensor * build_graph(ggml_context * ctx) override { GGML_UNUSED(ctx); GGML_ABORT("needs the weight context"); }
@@ -6644,7 +6672,7 @@ struct test_mul_mat_q4k_view : public test_case {
 
     bool use_weight_context() override { return true; }
 
-    std::vector<std::pair<std::string, int64_t>> q4k_runs() override { return { { "gemm", 0 } }; }
+    std::vector<std::pair<std::string, int64_t>> q4k_runs(ggml_backend_t backend) override { GGML_UNUSED(backend); return { { "gemm", 0 } }; }
     const char * cuda_kq_route() override { return "mmq"; }
 
     ggml_tensor * build_graph(ggml_context * ctx) override { GGML_UNUSED(ctx); GGML_ABORT("needs the weight context"); }
@@ -6670,6 +6698,7 @@ struct test_mul_mat_q4k_ffn : public test_case {
     const int64_t n_embd, n_ff, t;
     const ggml_type down_type;
     const bool gate_out;
+    int64_t kqf16_min = 0;
 
     std::string vars() override { return "q4k_ffn," + VARS_TO_STR5(n_embd, n_ff, t, down_type, gate_out); }
     double max_nmse_err() override { return 5e-4; }
@@ -6680,15 +6709,29 @@ struct test_mul_mat_q4k_ffn : public test_case {
 
     bool use_weight_context() override { return true; }
 
-    std::vector<std::string> q4k_paths() override {
-        if (t < q4k_min_ne11()) {
+    // the Q6_K ffn_down's fused f16 GEMM minimum on this arch: kqf16_gb10_min_ne11 on GB10, 2048 on sm_120
+    const char * unsupported_reason(ggml_backend_t backend) override {
+        kqf16_min = cuda_kq_route_counter(backend, "sm120") == 1 ? 2048 : kqf16_gb10_min_ne11(down_type, n_embd);
+        return nullptr;
+    }
+
+    std::vector<std::string> q4k_paths(ggml_backend_t backend) override {
+        if (!q4k_takes_batch(backend, t)) {
             return {};
         }
         if (gate_out) {
             return down_type == GGML_TYPE_Q4_K ? std::vector<std::string>{ "gemm", "swiglu" } : std::vector<std::string>{ "gemm" };
         }
-        // a Q6_K ffn_down below kqf16's GB10 minimum batch stays on MMQ: the GLU arm writes the f32 GLU output for it
-        return { down_type == GGML_TYPE_Q4_K ? "ffn" : t >= kqf16_gb10_min_ne11(down_type, n_embd) ? "ffn_f16" : "ffn_f32" };
+        // a Q6_K ffn_down below kqf16's minimum batch stays on MMQ: the GLU arm writes the f32 GLU output for it
+        return { down_type == GGML_TYPE_Q4_K ? "ffn" : t >= kqf16_min ? "ffn_f16" : "ffn_f32" };
+    }
+
+    // a batch the GEMM declines here (on sm_120: below 2048 tokens or with a ragged tail slice) runs none of its arms
+    std::vector<std::pair<std::string, int64_t>> q4k_runs(ggml_backend_t backend) override {
+        if (t < q4k_min_ne11() || q4k_takes_batch(backend, t)) {
+            return {};
+        }
+        return { { "gemm", 0 }, { "ffn", 0 }, { "ffn_f16", 0 }, { "ffn_f32", 0 }, { "swiglu", 0 } };
     }
 
 
@@ -6738,7 +6781,10 @@ struct test_mul_mat_q4k_ffn_exact : public test_case {
 
     bool use_weight_context() override { return true; }
 
-    std::vector<std::string> q4k_paths() override {
+    std::vector<std::string> q4k_paths(ggml_backend_t backend) override {
+        if (!q4k_takes_batch(backend, t)) {
+            return {};
+        }
         return down_type == GGML_TYPE_Q4_K ? std::vector<std::string>{ "ffn", "gemm", "swiglu" }
                                            : std::vector<std::string>{ "ffn_f16", "gemm" };
     }
@@ -9591,7 +9637,7 @@ struct test_pf_silu_emit : public test_pf_fusion_exact {
             return cuda_kq_route_counter(backend, "gb10") == 1 && soa_gemm_expected(backend, 2048, 2048, t) == 1 ?
                 nullptr : "needs the GB10 Q8_0 SoA GEMM";
         }
-        q4k = q4k_path_counter(backend, "gemm") >= 0 && t >= q4k_min_ne11();
+        q4k = q4k_path_counter(backend, "gemm") >= 0 && q4k_takes_batch(backend, t);
         return pf_fusion_unsupported(backend);
     }
     bool use_weight_context() override { return true; }
@@ -13168,30 +13214,33 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // ring routing (GB10, sm_120): 2049 and 2100 are a 2048 slice plus a 128-token padded tail slice that keeps the barrier
     // loop on both; 3072 is two ring slices; 900 pads to 1024 (Q8_0 GB10); 300 pads to 384 (Q4_K: below GB10's 512);
     // 2304 has a 256-token tail (a ring slice on sm_120 only); n = 1024 runs split-K. On sm_120 the SoA GEMM takes only
-    // whole-tile batches of >= 2048 tokens and the int8 Q4_K GEMM does not run (-1 = not taken there).
+    // whole-tile batches of >= 2048 tokens and the int8 Q4_K GEMM only whole 2048-token slices (-1 = not taken there).
     for (auto [n, t, rings, rings_sm120] : std::vector<std::array<int64_t, 4>>{
              { 5120, 2048, 1, 1 }, { 5120, 2049, 1, -1 }, { 5120, 3072, 2, 2 }, { 5120, 900, 1, -1 }, { 5120, 768, 0, -1 },
              { 1024, 3072, 2, 2 }, { 5120, 2176, 1, 1 }, { 5120, 2304, 1, 2 } }) {
         test_cases.emplace_back(new test_mul_mat_gemm_ring(GGML_TYPE_Q8_0, n, 5120, t, rings, rings_sm120));
     }
     for (auto [n, t, rings, rings_sm120] : std::vector<std::array<int64_t, 4>>{
-             { 2048, 2048, 1, -1 }, { 2048, 2100, 1, -1 }, { 2048, 512, 1, -1 }, { 2048, 300, 0, -1 }, { 5120, 3072, 2, -1 },
-             { 2048, 256, 0, -1 } }) {
+             { 2048, 2048, 1, 1 }, { 2048, 2100, 1, -1 }, { 2048, 512, 1, -1 }, { 2048, 300, 0, -1 }, { 5120, 3072, 2, -1 },
+             { 2048, 256, 0, -1 }, { 2048, 4096, 2, 2 } }) {
         test_cases.emplace_back(new test_mul_mat_gemm_ring(GGML_TYPE_Q4_K, n, 5120, t, rings, rings_sm120));
     }
-    // int8 Q4_K GEMM (GB10 default): plain, ragged (2044, 2100: padded tail slice), 2 slices, split-K
-    // (k = 17408 at n = 2048), and the FFN arm with Q4_K and Q6_K ffn_down
-    for (int64_t t : {256, 300, 1000, 2044, 2048, 2100, 4096}) {
+    // int8 Q4_K GEMM (GB10 and sm_120 default): plain, ragged (2044, 2100, 3000: padded tail slice), 2 and 3 slices,
+    // split-K (k = 17408 at n = 2048), and the FFN arm with Q4_K and Q6_K ffn_down. On sm_120 only the multiples of
+    // 2048 take it; every other batch must stay off it (a 3000-token batch's 952-token tail keeps master's route).
+    for (int64_t t : {256, 300, 1000, 2044, 2048, 2100, 3000, 4096, 6144}) {
         test_cases.emplace_back(new test_mul_mat_q4k_gemm(2048, 5120, t));
     }
     test_cases.emplace_back(new test_mul_mat_q4k_gemm(2048, 17408, 2048));
     test_cases.emplace_back(new test_mul_mat_q4k_gemm(5120, 6144, 2048));
     for (ggml_type dt : {GGML_TYPE_Q4_K, GGML_TYPE_Q6_K}) {
-        for (int64_t t : {512, 700, 2044, 2048, 3072}) {
+        for (int64_t t : {512, 700, 2044, 2048, 3072, 4096}) {
             test_cases.emplace_back(new test_mul_mat_q4k_ffn(2048, 4096, t, dt));
         }
         test_cases.emplace_back(new test_mul_mat_q4k_ffn(2048, 4096, 2048, dt, true));
+        test_cases.emplace_back(new test_mul_mat_q4k_ffn(2048, 4096, 3000, dt, true));
         test_cases.emplace_back(new test_mul_mat_q4k_ffn_exact(2048, 4096, 3072, dt));
+        test_cases.emplace_back(new test_mul_mat_q4k_ffn_exact(2048, 4096, 4096, dt));
     }
     // gate/up narrower than 2048 rows still take the dual tile (no row floor there; faster than master's route)
     for (int64_t t : {512, 2048}) {

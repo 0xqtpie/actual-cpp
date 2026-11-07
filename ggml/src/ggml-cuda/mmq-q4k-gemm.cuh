@@ -2,10 +2,11 @@
 
 #include "common.cuh"
 
-// int8 mma.sync Q4_K prefill GEMM for GB10 (default on GB10, GGML_CUDA_Q4K_SOA=0 disables it; see mmq-q4k-gemm.cu).
+// int8 mma.sync Q4_K prefill GEMM (default on GB10 and sm_120, GGML_CUDA_Q4K_SOA=0 disables it; see mmq-q4k-gemm.cu).
 // Reads the GGUF Q4_K bytes in place: 144-B superblocks are 16-B aligned, so no repack exists.
 
-// GGML_CUDA_Q4K_SOA not "0", "off" or "false" (any case), a single GB10 device and a CUDA build with
+// GGML_CUDA_Q4K_SOA not "0", "off" or "false" (any case), a single GB10 or sm_120 device (where ggml_cuda_q4k_gemm_shape_ok
+// takes only whole 2048-token slices) and a CUDA build with
 // an sm_80+ image that is not GGML_CUDA_FORCE_MMQ or GGML_CUDA_FORCE_CUBLAS. Cached.
 bool ggml_cuda_q4k_gemm_enabled();
 

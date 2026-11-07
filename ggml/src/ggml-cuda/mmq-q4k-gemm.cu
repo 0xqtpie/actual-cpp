@@ -1,4 +1,4 @@
-// mmq-q4k-gemm.cu - int8 mma.sync Q4_K prefill GEMM for GB10 (default on GB10, GGML_CUDA_Q4K_SOA=0 disables it).
+// mmq-q4k-gemm.cu - int8 mma.sync Q4_K prefill GEMM (default on GB10 and sm_120, GGML_CUDA_Q4K_SOA=0 disables it).
 //
 // y[m][n] = sum_S ( sum_{b in S} fp32( d*sc_b[n] * dx_b[m] * dot_b ) ) - dmin[n] * sum_{b in S} m_b[n] * sx_b[m]
 //   dot_b  exact int32 over the 32 K of sub-block b: GGUF nibbles (u8 0..15) x q8 activations (s8)
@@ -28,6 +28,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -843,10 +844,11 @@ static int q4g_wfast_max_k(int device) {
 }
 
 // The mbarrier-ring main loop (bitwise to the CTA-barrier loop) runs for padded slices of at least
-// ggml_cuda_q4k_ring_min_m(cc) tokens (gemm-ring-gate.h: GB10 512). GGML_CUDA_GEMM_RING=0 keeps the CTA-barrier loop.
+// ggml_cuda_q4k_ring_min_m(cc) tokens (gemm-ring-gate.h: GB10 512, sm_120 256). GGML_CUDA_GEMM_RING=0 keeps the CTA-barrier loop.
 static_assert(GGML_CUDA_RING_GATE_CC_GB10 == GGML_CUDA_CC_DGX_SPARK && GGML_CUDA_RING_GATE_CC_SM120 == GGML_CUDA_CC_BLACKWELL,
               "gemm-ring-gate.h cc literals must match common.cuh");
 static_assert(GGML_CUDA_RING_GATE_MIN_ARCH == GGML_CUDA_CC_HOPPER, "gemm-ring-gate.h ring arch must match the device guard");
+static_assert(GGML_CUDA_Q4K_GATE_SLICE_M == Q4G_SLICE_M, "gemm-ring-gate.h slice size must match the GEMM's");
 static bool q4g_ring(int device, int M) {
     static const bool off = ggml_cuda_gemm_ring_env_off(getenv("GGML_CUDA_GEMM_RING"));
     const int cc = ggml_cuda_info().devices[device].cc;
@@ -911,7 +913,9 @@ bool ggml_cuda_q4k_gemm_enabled() {
             }
         }
         const auto & info = ggml_cuda_info();
-        return info.device_count == 1 && info.devices[0].cc == GGML_CUDA_CC_DGX_SPARK &&
+        // GB10 and sm_120: q8_1-class int8 activations, the same class as upstream's Q4_K MMQ
+        const int cc = info.devices[0].cc;
+        return info.device_count == 1 && (cc == GGML_CUDA_CC_DGX_SPARK || cc == GGML_CUDA_CC_BLACKWELL) &&
             ggml_cuda_highest_compiled_arch(info.devices[0].cc) >= GGML_CUDA_CC_AMPERE;
 #endif
     }();
@@ -928,7 +932,24 @@ bool ggml_cuda_q4k_gemm_shape_ok(const ggml_tensor * src0, int64_t ne11) {
         // wins from 256 tokens, the smallest size measured
         return env ? std::max<int64_t>((int64_t) std::atoll(env), Q4G_BM) : (int64_t) 256;
     }();
-    if (ne11 < min_ne11 || ne11 > INT_MAX) {
+    // smallest launch the GEMM may run (gemm-ring-gate.h: sm_120 2048, GB10 0). GGML_CUDA_Q4K_SOA_MIN_SLICE overrides it
+    // (0 lifts the sm_120 cap); a value that is not a non-negative decimal integer keeps the default.
+    static const int64_t min_slice_m = []() {
+        const int64_t def = ggml_cuda_q4k_gemm_min_slice_m(ggml_cuda_info().devices[0].cc);
+        const char * env = getenv("GGML_CUDA_Q4K_SOA_MIN_SLICE");
+        if (env == nullptr || env[0] == '\0') {
+            return def;
+        }
+        char * end = nullptr;
+        errno = 0;
+        const long long v = std::strtoll(env, &end, 10);
+        if (end == env || *end != '\0' || errno == ERANGE || v < 0) {
+            GGML_LOG_WARN("%s: ignoring GGML_CUDA_Q4K_SOA_MIN_SLICE=%s (not a non-negative decimal integer)\n", __func__, env);
+            return def;
+        }
+        return (int64_t) v;
+    }();
+    if (ne11 < min_ne11 || ne11 > INT_MAX || !ggml_cuda_q4k_gemm_slices_ok(ne11, min_slice_m)) {
         return false;
     }
     return src0->view_src == nullptr && ggml_is_contiguous(src0) && src0->ne[2] == 1 && src0->ne[3] == 1 &&

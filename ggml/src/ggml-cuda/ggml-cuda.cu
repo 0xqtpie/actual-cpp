@@ -2491,7 +2491,8 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         ggml_cuda_soa_ensure(ctx, src0);
     }
 
-    // int8 Q4_K GEMM (GB10 default, GGML_CUDA_Q4K_SOA=0 disables it): reads the GGUF Q4_K bytes in place, q8 activations. Weights of fewer
+    // int8 Q4_K GEMM (GB10 and sm_120 default; sm_120 whole 2048-token slices only, gemm-ring-gate.h; GGML_CUDA_Q4K_SOA=0 disables it):
+    // reads the GGUF Q4_K bytes in place, q8 activations. Weights of fewer
     // than 2048 rows (K/V projections) keep kqf16, which is faster there.
     if (src0->ne[1] >= 2048 && ggml_cuda_should_use_q4k_gemm(src0, src1, dst)) {
         ggml_cuda_mul_mat_q4k_gemm(ctx, src0, src1, dst);
@@ -4669,7 +4670,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         }
     }
 
-    // int8 Q4_K FFN arm (GB10 default, GGML_CUDA_Q4K_SOA=0 disables it): gate/up Q4_K MUL_MAT pair -> GLU(swiglu) -> ffn_down. One dual-tile
+    // int8 Q4_K FFN arm (GB10 and sm_120 default, GGML_CUDA_Q4K_SOA=0 disables it): gate/up Q4_K MUL_MAT pair -> GLU(swiglu) -> ffn_down. One dual-tile
     // int8 GEMM computes gate and up for the same columns and emits ffn_down's input: the int8 X image for a Q4_K
     // ffn_down (int8 Q4_K GEMM) or f16 rows for a Q6_K ffn_down (kqf16). gate, up and the GLU output are never
     // materialized, so ggml_can_fuse_subgraph must show no reader outside these four nodes. gate/up have no 2048-row
