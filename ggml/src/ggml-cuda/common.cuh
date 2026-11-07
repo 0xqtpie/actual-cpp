@@ -1458,6 +1458,8 @@ enum ggml_cuda_pf_counter {
     GGML_CUDA_PF_SOA_FFN_X_HIT,       // the SoA FFN arm read a cached X image instead of quantizing
     GGML_CUDA_PF_SOA_X_HIT,           // a plain SoA GEMM read a cached X image instead of quantizing
     GGML_CUDA_PF_Q4K_X_HIT,           // an int8 Q4_K GEMM (plain or FFN arm) read a cached X image instead of quantizing
+    GGML_CUDA_PF_SOA_RING,            // a Q8_0 SoA GEMM launch ran the mbarrier-ring main loop
+    GGML_CUDA_PF_Q4K_RING,            // an int8 Q4_K GEMM launch ran the mbarrier-ring main loop
     GGML_CUDA_PF_COUNT,
 };
 

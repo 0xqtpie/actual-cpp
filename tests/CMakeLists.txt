@@ -452,6 +452,10 @@ llama_build_and_test(
     peg-parser/tests.h
 )
 
+# host-only: per-arch thresholds of the int8 prefill GEMMs' mbarrier-ring gate (ggml-cuda/gemm-ring-gate.h), no GPU
+llama_build_and_test(test-cuda-gemm-ring-gate.cpp)
+target_include_directories(test-cuda-gemm-ring-gate PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda)
+
 # ACI fork: unit tests for the aci-server engine modules; synthetic
 # GGUFs and pure JSON, no model download
 llama_build_and_test(test-aci-policy.cpp)
@@ -534,6 +538,15 @@ if (GGML_CUDA)
                ARGS test -b CUDA0 -o MUL_MAT,GET_ROWS -p "type_a=q8_0|^(n=|n_embd=)")
     set_tests_properties(test-backend-ops-cuda-q8soa PROPERTIES ENVIRONMENT_MODIFICATION
         "GGML_CUDA_Q8_0_SOA=unset:;GGML_CUDA_Q8_0_SOA_GEMM_MIN_NE11=unset:;GGML_CUDA_Q8_0_SOA_GEMM_MAX_NE11=unset:")
+    # the GB10 mbarrier-ring GEMM cases (Q8_0 SoA plain and FFN arms, int8 Q4_K plain, view and FFN arms) with the ring
+    # kernels' debug stall: one warp per CTA sleeps before issuing each refill and after each stage's full wait, so a
+    # full barrier that passes readers before every copy landed, or a slot released before its last fragment load, is
+    # caught on every run instead of at rare timings. On sm_120 the cases the GEMMs take there run the same way; elsewhere
+    # they repeat the default route (gemm_ring reports "needs GB10, or sm_120 ...").
+    llama_test(test-backend-ops NAME test-backend-ops-cuda-gemm-ring-stall
+               ARGS test -b CUDA0 -o MUL_MAT -p "gemm_ring|q4k_(gemm|ffn|view)|soa_ffn_exact|^n_embd=2048,n_ff=4096,t=(2044|2048|3072|4096)")
+    set_tests_properties(test-backend-ops-cuda-gemm-ring-stall PROPERTIES ENVIRONMENT_MODIFICATION
+        "GGML_CUDA_RING_DEBUG_STALL=set:1;GGML_CUDA_GEMM_RING=unset:;GGML_CUDA_Q4K_SOA=unset:;GGML_CUDA_Q4K_SOA_MIN_NE11=unset:;GGML_CUDA_Q8_0_SOA=unset:;GGML_CUDA_Q8_0_SOA_GEMM_MIN_NE11=unset:;GGML_CUDA_Q8_0_SOA_GEMM_MAX_NE11=unset:;GGML_TEST_Q4K_REQUIRED=set:1")
     # a GGML_CUDA_Q8_0_SOA_GEMM_MIN_NE11 override below one token tile still keeps a 64-token batch off the GEMM
     llama_test(test-backend-ops NAME test-backend-ops-cuda-q8soa-min-ne11
                ARGS test -b CUDA0 -o MUL_MAT -p "^n=5120,k=5120,t=(64|300)$")

@@ -7600,7 +7600,7 @@ static int64_t ggml_backend_cuda_fusion_counter(ggml_backend_t backend, const ch
     if (strcmp(name, "gdn_mma_enabled") == 0) {
         return ggml_cuda_gdn_mma_enabled(ggml_cuda_info().devices[ctx->device].cc);
     }
-    static const char * const pf_names[GGML_CUDA_PF_COUNT] = { "f16_shared_hit", "f16_shared_publish", "swiglu_f16", "kqf16_glu", "rms_silu_projection", "f16_norm_emit", "soa_norm_emit", "soa_ffn_x_hit", "soa_x_hit", "q4k_x_hit" };
+    static const char * const pf_names[GGML_CUDA_PF_COUNT] = { "f16_shared_hit", "f16_shared_publish", "swiglu_f16", "kqf16_glu", "rms_silu_projection", "f16_norm_emit", "soa_norm_emit", "soa_ffn_x_hit", "soa_x_hit", "q4k_x_hit", "soa_ring", "q4k_ring" };
     for (int i = 0; i < GGML_CUDA_PF_COUNT; ++i) {
         if (strcmp(name, pf_names[i]) == 0) {
             return ctx->pf_fusion_counters[i];

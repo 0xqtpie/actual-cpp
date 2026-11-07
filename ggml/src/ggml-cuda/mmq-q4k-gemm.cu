@@ -19,6 +19,7 @@
 // X layout: Xq int8[M][K] row-major, Xd fp32[K/32][M], Xs f16[K/256][M][8].
 // Not bitwise vs MMQ (same int8 activations, more precise scales, different rounding points).
 
+#include "gemm-ring-gate.h"
 #include "mmq-q4k-gemm.cuh"
 
 #include "kqf16-mm.cuh"
@@ -90,6 +91,14 @@
 #define Q4G_DUAL_SQ_BYTES  (Q4G_BM * Q4G_DUAL_SQ_STRIDE)           // 18432
 static_assert(Q4G_DUAL_SU_BYTES + Q4G_DUAL_SQ_BYTES <= Q4G_SMEM_BYTES, "dual epilogue smem");
 static_assert(Q4G_SMEM_BYTES <= 101376, "GB10 / sm_120 opt-in smem");
+// mbarrier ring (RING kernels): the 3 stage slots without a CTA barrier per stage, as in mmq-soa-gemm.cu: per-slot
+// full (NTHREADS cp.async.mbarrier.arrive.noinc) and empty (NTHREADS: every thread releases its own reads at the top
+// of the next iteration) barriers in static shared memory (see mmq-soa-gemm.cu for why), refill of stage it - 2's
+// slot with stage it + 1, warps up to one stage apart. A superblock's header is decoded one stage later than in the
+// barrier loop (q == 1): every thread has then released the last stage that read the slot's previous superblock, and
+// readers four stages on acquire it through their empty-barrier waits.
+#define Q4G_RING_SMEM_BYTES Q4G_SMEM_BYTES  // dynamic
+static_assert(Q4G_RING_SMEM_BYTES + 2 * 8 * Q4G_STAGES <= 101376, "GB10 / sm_120 opt-in smem");
 
 #ifdef Q4G_DEVICE_CODE
 static __device__ __forceinline__ void q4g_cp_async16(uint32_t saddr, const void * g) {
@@ -202,6 +211,25 @@ static __device__ __forceinline__ void q4g_decode_row(uint32_t dst_row, uint4 h,
 }
 
 static __device__ __forceinline__ int q4g_split_g0(int z, int S, int G) { return (z * G) / S; }
+
+#if __CUDA_ARCH__ >= GGML_CUDA_CC_HOPPER
+#define Q4G_RING_DEVICE_CODE
+static __device__ __forceinline__ void q4g_ring_init(uint32_t bar, uint32_t count) {
+    asm volatile("mbarrier.init.shared.b64 [%0], %1;\n" ::"r"(bar), "r"(count) : "memory");
+}
+static __device__ __forceinline__ void q4g_ring_arrive(uint32_t bar) {
+    asm volatile("{\n\t.reg .b64 st;\n\tmbarrier.arrive.shared.b64 st, [%0];\n\t}\n" ::"r"(bar) : "memory");
+}
+// the barrier's pending count drops by one once every cp.async this thread issued before it has landed
+static __device__ __forceinline__ void q4g_ring_cp_arrive(uint32_t bar) {
+    asm volatile("cp.async.mbarrier.arrive.noinc.shared.b64 [%0];\n" ::"r"(bar) : "memory");
+}
+static __device__ __forceinline__ void q4g_ring_wait(uint32_t bar, uint32_t parity) {
+    asm volatile("{\n\t.reg .pred p;\n\tQ4G_RING_WAIT:\n\t"
+                 "mbarrier.try_wait.parity.shared.b64 p, [%0], %1;\n\t"
+                 "@!p bra Q4G_RING_WAIT;\n\t}\n" ::"r"(bar), "r"(parity) : "memory");
+}
+#endif // __CUDA_ARCH__ >= GGML_CUDA_CC_HOPPER
 #endif // Q4G_DEVICE_CODE
 
 // grid.x = tiles (token tile fastest when K > wfast_max_k), grid.y = K splits (superblock granularity).
@@ -213,7 +241,12 @@ static __device__ __forceinline__ int q4g_split_g0(int z, int S, int G) { return
 #define Q4G_EMIT_Q8  0
 #define Q4G_EMIT_F16 1
 #define Q4G_EMIT_F32 2
-template <int PLANT, bool DUAL = false, int EMIT = Q4G_EMIT_Q8>
+// RING: the mbarrier ring main loop, bitwise to the CTA-barrier loop; Q4G_RING_SMEM_BYTES of smem.
+//       PLANT 2 (RING only) releases each slot before its ldmatrix -> warps read refilled slots, tests must fail.
+//       PLANT 3 (RING only) signals the full barrier without tracking the copies -> tests must fail under STALL.
+// STALL (RING only, GGML_CUDA_RING_DEBUG_STALL=1, test only): one warp per CTA sleeps before each refill and after
+//       each full wait, forcing late copies and the widest drift the ring allows (see mmq-soa-gemm.cu).
+template <int PLANT, bool DUAL = false, int EMIT = Q4G_EMIT_Q8, bool RING = false, bool STALL = false>
 static __global__ void __launch_bounds__(Q4G_NTHREADS, 1)
 mmq_q4k_gemm_kernel(const char * __restrict__ W, const int8_t * __restrict__ Xq, const float * __restrict__ Xd,
                     const half * __restrict__ Xs, float * __restrict__ Y, int M, int m_valid, int N, int K, int S,
@@ -310,6 +343,7 @@ mmq_q4k_gemm_kernel(const char * __restrict__ W, const int8_t * __restrict__ Xq,
     // superblock g0's header straight from global; the loop's first barrier orders it before any reader
     q4g_decode_row(sbase + Q4G_DEC_BASE + tid * Q4G_DEC_ROW, *(const uint4 *) (Wh + h_off + (size_t) g0 * Q4G_SB_BYTES), tid);
 
+    if constexpr (!RING) {
 #pragma unroll
     for (int ls = 0; ls < Q4G_STAGES - 1; ls++) {
         if (ls < nst) load_stage(ls);
@@ -435,6 +469,165 @@ mmq_q4k_gemm_kernel(const char * __restrict__ W, const int8_t * __restrict__ Xq,
 #endif
     }
     q4g_cp_async_wait<0>();
+    } else {
+#ifdef Q4G_RING_DEVICE_CODE
+        constexpr int NS = Q4G_STAGES, RD = 1;  // slots, drift in stages
+        const int t4 = lane & 3, g8 = lane >> 2;
+        __shared__ alignas(8) uint64_t ring_bar[2 * NS];
+        const uint32_t bar_full = (uint32_t) __cvta_generic_to_shared(ring_bar), bar_empty = bar_full + 8 * NS;
+        if (tid == 0) {
+#pragma unroll
+            for (int s = 0; s < NS; s++) {
+                q4g_ring_init(bar_full + 8 * s, Q4G_NTHREADS);
+                q4g_ring_init(bar_empty + 8 * s, Q4G_NTHREADS);
+            }
+        }
+        __syncthreads();  // also orders superblock g0's decoded header before any reader
+        // load_stage(ls) fills slot ls % NS
+        auto load_ring = [&](int ls, int slot) {
+            load_stage(ls);
+            if (PLANT == 3) {
+                q4g_ring_arrive(bar_full + 8 * slot);
+            } else {
+                q4g_ring_cp_arrive(bar_full + 8 * slot);
+            }
+        };
+#pragma unroll
+        for (int ls = 0; ls < NS - 1 - RD; ls++) {
+            if (ls < nst) load_ring(ls, ls);
+        }
+        int cs = 0, rs = NS - 1, ps = NS - 1 - RD;  // slots of stages it, it - 1, it + NS - 1 - RD (= it - 1 - RD)
+        uint32_t cph = 0, pph = 0;                  // fill parities of stages it, it + NS - 1 - RD
+#pragma unroll 1
+        for (int it = 0; it < nst; it++) {
+            if (PLANT != 2 && it > 0) q4g_ring_arrive(bar_empty + 8 * rs);
+            if (it + NS - 1 - RD < nst) {
+                if (it + NS - 1 - RD >= NS) q4g_ring_wait(bar_empty + 8 * ps, pph ^ 1u);
+                if constexpr (STALL) {
+                    if (warp == (int) (blockIdx.x % (Q4G_NTHREADS / 32))) __nanosleep(20000);
+                }
+                load_ring(it + NS - 1 - RD, ps);
+            }
+            q4g_ring_wait(bar_full + 8 * cs, cph);
+            if (PLANT == 2) q4g_ring_arrive(bar_empty + 8 * cs);
+            if constexpr (STALL) {
+                if (warp == (int) (blockIdx.x % (Q4G_NTHREADS / 32))) __nanosleep(20000);
+            }
+            const int lsb = it / Q4G_SB_STAGES, q = it % Q4G_SB_STAGES;
+            if (Q4G_PROBE != 3 && q == 1 && lsb + 1 < nsb) {
+                // next superblock's header landed with stage q == 0's group (this thread's own copy)
+                const uint4 h = q4g_lds_u4(sbase + Q4G_RH_BASE + ((lsb + 1) & 1) * Q4G_RH_SLOT + tid * 16);
+                q4g_decode_row(sbase + Q4G_DEC_BASE + ((lsb + 1) & 1) * Q4G_DEC_SLOT + tid * Q4G_DEC_ROW, h, tid);
+            }
+            const uint32_t st  = sbase + q4g_stage_base(cs);
+            const uint32_t dec = sbase + Q4G_DEC_BASE + (lsb & 1) * Q4G_DEC_SLOT;
+            const uint32_t xss = sbase + Q4G_XS_BASE + (lsb & 1) * Q4G_XS_SLOT;
+
+#pragma unroll
+            for (int j = 0; j < Q4G_KB_STAGE; j++) {
+                const int kbg = (s_begin + it) * Q4G_KB_STAGE + j;
+                if (PLANT == 1 && kbg == 1) continue;
+                const int sb = Q4G_KB_STAGE * q + j;  // sub-block in the superblock
+
+                uint32_t b[Q4G_NI][2];
+#pragma unroll
+                for (int p = 0; p < Q4G_NI / 2; p++) {
+                    uint32_t r[4];
+                    q4g_ldsm_x4(r[0], r[1], r[2], r[3], st + q4g_b_ldsm_off(warp_m, p, j, lane));
+#pragma unroll
+                    for (int qq = 0; qq < 4; qq++) b[2 * p + (qq >> 1)][qq & 1] = r[qq];
+                }
+                float2 dx[Q4G_NI];
+#pragma unroll
+                for (int ni = 0; ni < Q4G_NI; ni++) dx[ni] = q4g_lds_f2(st + q4g_sdx_off(j, q4g_dx_tok(warp_m, ni, lane)));
+#if GGML_CUDA_Q4K_GEMM_MINFFMA
+                float2 sx[Q4G_NI];
+#pragma unroll
+                for (int ni = 0; ni < Q4G_NI; ni++) {
+                    const int tok = q4g_dx_tok(warp_m, ni, lane);
+                    const uint32_t w0 = q4g_lds_u32(xss + tok * 16 + 4 * (sb >> 1));
+                    const uint32_t w1 = q4g_lds_u32(xss + (tok + 1) * 16 + 4 * (sb >> 1));
+                    sx[ni] = (sb & 1) ? make_float2(q4g_half_hi(w0), q4g_half_hi(w1)) : make_float2(q4g_half_lo(w0), q4g_half_lo(w1));
+                }
+#endif
+
+                float dwj[Q4G_MI][2];
+#pragma unroll
+                for (int mi = 0; mi < Q4G_MI; mi++)
+#pragma unroll
+                    for (int h = 0; h < 2; h++) {
+                        const int row = q4g_row(warp_n, mi, h, lane);
+                        dwj[mi][h] = q4g_lds_f32(dec + row * Q4G_DEC_ROW + 4 * q4g_dsc_word(row, sb));
+                    }
+
+#pragma unroll
+                for (int mi = 0; mi < Q4G_MI; mi++) {
+                    uint32_t a[4];
+                    q4g_ldsm_x4(a[0], a[1], a[2], a[3], st + q4g_a_ldsm_off(warp_n, mi, lane));
+#if Q4G_PROBE != 1
+#pragma unroll
+                    for (int k = 0; k < 4; k++) a[k] &= j == 0 ? 0x0F0F0F0Fu : 0xF0F0F0F0u;
+#endif
+                    const float dw[2] = { dwj[mi][0], dwj[mi][1] };
+#if GGML_CUDA_Q4K_GEMM_MINFFMA
+                    float mw[2];
+#pragma unroll
+                    for (int h = 0; h < 2; h++) {
+                        const int row = q4g_row(warp_n, mi, h, lane);
+                        const uint32_t mword = q4g_lds_u32(dec + row * Q4G_DEC_ROW + 32 + 4 * (sb >> 1));
+                        mw[h] = q4g_lds_f32(dec + row * Q4G_DEC_ROW + 48) * ((sb & 1) ? q4g_half_hi(mword) : q4g_half_lo(mword));
+                    }
+#endif
+#pragma unroll
+                    for (int ni = 0; ni < Q4G_NI; ni++) {
+                        int d[4];
+                        q4g_mma_u8s8(d, a, b[ni][0], b[ni][1]);
+#pragma unroll
+                        for (int r = 0; r < 4; r++) {
+                            const int h = r >> 1;
+                            const float fdot = __int2float_rn(d[r]);
+                            const float p    = __fmul_rn(dw[h], (r & 1) ? dx[ni].y : dx[ni].x);
+                            acc[mi][ni][r] = __fmaf_rn(fdot, p, acc[mi][ni][r]);
+#if GGML_CUDA_Q4K_GEMM_MINFFMA
+                            acc[mi][ni][r] = __fmaf_rn(mw[h], (r & 1) ? sx[ni].y : sx[ni].x, acc[mi][ni][r]);
+#endif
+                        }
+                    }
+                }
+            }
+#if !GGML_CUDA_Q4K_GEMM_MINFFMA && Q4G_PROBE != 2
+            if (q == Q4G_SB_STAGES - 1) {
+                // min term of the superblock: t = sum_b m_b * sx_b (f16 mma, fp32 accumulate), acc += -dmin * t
+                uint32_t bs[Q4G_NI];
+#pragma unroll
+                for (int ni = 0; ni < Q4G_NI; ni++) bs[ni] = q4g_lds_u32(xss + (warp_m * Q4G_WM + 8 * ni + g8) * 16 + 4 * t4);
+#pragma unroll
+                for (int mi = 0; mi < Q4G_MI; mi++) {
+                    const int r0 = q4g_row(warp_n, mi, 0, lane), r1 = q4g_row(warp_n, mi, 1, lane);
+                    const uint32_t a0 = q4g_lds_u32(dec + r0 * Q4G_DEC_ROW + 32 + 4 * t4);
+                    const uint32_t a1 = q4g_lds_u32(dec + r1 * Q4G_DEC_ROW + 32 + 4 * t4);
+                    const float nd0 = q4g_lds_f32(dec + r0 * Q4G_DEC_ROW + 48);
+                    const float nd1 = q4g_lds_f32(dec + r1 * Q4G_DEC_ROW + 48);
+#pragma unroll
+                    for (int ni = 0; ni < Q4G_NI; ni++) {
+                        float t[4];
+                        q4g_mma_f16k8(t, a0, a1, bs[ni]);
+                        acc[mi][ni][0] = __fmaf_rn(nd0, t[0], acc[mi][ni][0]);
+                        acc[mi][ni][1] = __fmaf_rn(nd0, t[1], acc[mi][ni][1]);
+                        acc[mi][ni][2] = __fmaf_rn(nd1, t[2], acc[mi][ni][2]);
+                        acc[mi][ni][3] = __fmaf_rn(nd1, t[3], acc[mi][ni][3]);
+                    }
+                }
+            }
+#endif
+            rs = cs;
+            if (++cs == NS) { cs = 0; cph ^= 1u; }
+            if (++ps == NS) { ps = 0; pph ^= 1u; }
+        }
+#else
+        NO_DEVICE_CODE;
+#endif // Q4G_RING_DEVICE_CODE
+    }
 
     if constexpr (DUAL) {
         // Gate warps (warp_n 0-1) own 128 gate columns, up warps (2-3) the same up columns; the up values move
@@ -442,6 +635,7 @@ mmq_q4k_gemm_kernel(const char * __restrict__ W, const int8_t * __restrict__ Xq,
         // 32-column block: Xq, Xd and the f16 sum d * sum(q).
         float  * sU = (float *) smem;
         int8_t * sQ = (int8_t *) (smem + Q4G_DUAL_SU_BYTES);
+        const int t4 = lane & 3, g8 = lane >> 2;
         const int wcol = (warp_n & 1) * Q4G_WN;
         __syncthreads();
         if (warp_n >= 2) {
@@ -648,6 +842,43 @@ static int q4g_wfast_max_k(int device) {
     return ggml_cuda_info().devices[device].cc == GGML_CUDA_CC_DGX_SPARK ? 0 : 8192;
 }
 
+// The mbarrier-ring main loop (bitwise to the CTA-barrier loop) runs for padded slices of at least
+// ggml_cuda_q4k_ring_min_m(cc) tokens (gemm-ring-gate.h: GB10 512). GGML_CUDA_GEMM_RING=0 keeps the CTA-barrier loop.
+static_assert(GGML_CUDA_RING_GATE_CC_GB10 == GGML_CUDA_CC_DGX_SPARK && GGML_CUDA_RING_GATE_CC_SM120 == GGML_CUDA_CC_BLACKWELL,
+              "gemm-ring-gate.h cc literals must match common.cuh");
+static_assert(GGML_CUDA_RING_GATE_MIN_ARCH == GGML_CUDA_CC_HOPPER, "gemm-ring-gate.h ring arch must match the device guard");
+static bool q4g_ring(int device, int M) {
+    static const bool off = ggml_cuda_gemm_ring_env_off(getenv("GGML_CUDA_GEMM_RING"));
+    const int cc = ggml_cuda_info().devices[device].cc;
+    return !off && ggml_cuda_ring_compiled(ggml_cuda_highest_compiled_arch(cc)) && M >= ggml_cuda_q4k_ring_min_m(cc);
+}
+
+// GGML_CUDA_RING_DEBUG_STALL=1 (ctest only) launches the ring kernels' STALL twins
+static bool q4g_ring_stall() {
+    static const bool on = []() {
+        const char * env = getenv("GGML_CUDA_RING_DEBUG_STALL");
+        return env != nullptr && atoi(env) != 0;
+    }();
+    return on;
+}
+
+template <bool DUAL, int EMIT, typename... Args>
+static void q4g_launch(ggml_backend_cuda_context & ctx, dim3 grid, int M, Args... args) {
+    if (q4g_ring(ctx.device, M) && q4g_ring_stall()) {
+        ctx.pf_fusion_counters[GGML_CUDA_PF_Q4K_RING]++;
+        CUDA_SET_SHARED_MEMORY_LIMIT((mmq_q4k_gemm_kernel<GGML_CUDA_Q4K_GEMM_PLANT, DUAL, EMIT, true, true>), Q4G_RING_SMEM_BYTES);
+        mmq_q4k_gemm_kernel<GGML_CUDA_Q4K_GEMM_PLANT, DUAL, EMIT, true, true><<<grid, Q4G_NTHREADS, Q4G_RING_SMEM_BYTES, ctx.stream()>>>(args...);
+    } else if (q4g_ring(ctx.device, M)) {
+        ctx.pf_fusion_counters[GGML_CUDA_PF_Q4K_RING]++;
+        CUDA_SET_SHARED_MEMORY_LIMIT((mmq_q4k_gemm_kernel<GGML_CUDA_Q4K_GEMM_PLANT, DUAL, EMIT, true>), Q4G_RING_SMEM_BYTES);
+        mmq_q4k_gemm_kernel<GGML_CUDA_Q4K_GEMM_PLANT, DUAL, EMIT, true><<<grid, Q4G_NTHREADS, Q4G_RING_SMEM_BYTES, ctx.stream()>>>(args...);
+    } else {
+        CUDA_SET_SHARED_MEMORY_LIMIT((mmq_q4k_gemm_kernel<GGML_CUDA_Q4K_GEMM_PLANT, DUAL, EMIT>), Q4G_SMEM_BYTES);
+        mmq_q4k_gemm_kernel<GGML_CUDA_Q4K_GEMM_PLANT, DUAL, EMIT><<<grid, Q4G_NTHREADS, Q4G_SMEM_BYTES, ctx.stream()>>>(args...);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
 static int q4g_choose_split(int M, int N, int K, int nsm) {
     const int tiles = (M / Q4G_BM) * (N / Q4G_BN), G = K / Q4G_SB_K;
     const double per_sm_ops = 242e12 / 48.0 * 0.45;
@@ -740,12 +971,10 @@ static void q4g_run(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, f
     if (S > 1) {
         ws = ws_a.alloc((size_t) S * M * N);
     }
-    CUDA_SET_SHARED_MEMORY_LIMIT((mmq_q4k_gemm_kernel<GGML_CUDA_Q4K_GEMM_PLANT, false>), Q4G_SMEM_BYTES);
     const size_t row_bytes = (size_t) K / Q4G_SB_K * Q4G_SB_BYTES;
     dim3 grid((M / Q4G_BM) * (N / Q4G_BN), S);
-    mmq_q4k_gemm_kernel<GGML_CUDA_Q4K_GEMM_PLANT, false><<<grid, Q4G_NTHREADS, Q4G_SMEM_BYTES, stream>>>(
-        (const char *) src0->data, im.xq, im.xd, im.xs, S == 1 ? y : ws, M, m_valid, N, K, S, row_bytes, q4g_wfast_max_k(ctx.device));
-    CUDA_CHECK(cudaGetLastError());
+    q4g_launch<false, Q4G_EMIT_Q8>(ctx, grid, M, (const char *) src0->data, im.xq, im.xd, im.xs, S == 1 ? y : ws, M, m_valid, N, K, S,
+                                   row_bytes, q4g_wfast_max_k(ctx.device));
     if (S > 1) {
         const size_t mn4 = (size_t) m_valid * N / 4;
         mmq_q4k_reduce<<<(unsigned) ((mn4 + 255) / 256), 256, 0, stream>>>((const float4 *) ws, (float4 *) y, mn4, (size_t) M * N / 4, S);
@@ -824,11 +1053,6 @@ void ggml_cuda_mul_mat_q4k_gemm_ffn(ggml_backend_cuda_context & ctx, const ggml_
         q4g_quantize<false>((const float *) input->data + (size_t) m0 * K, nullptr,
                             q4g_x_at(x_image + (m0 / Q4G_SLICE_M) * x_slice_bytes, Msp, K), (int) K, (int) Msp, (int) Ms, stream);
     }
-    if (down_int8) {
-        CUDA_SET_SHARED_MEMORY_LIMIT((mmq_q4k_gemm_kernel<GGML_CUDA_Q4K_GEMM_PLANT, true, Q4G_EMIT_Q8>), Q4G_SMEM_BYTES);
-    } else {
-        CUDA_SET_SHARED_MEMORY_LIMIT((mmq_q4k_gemm_kernel<GGML_CUDA_Q4K_GEMM_PLANT, true, Q4G_EMIT_F16>), Q4G_SMEM_BYTES);
-    }
     const size_t row_bytes = (size_t) K / Q4G_SB_K * Q4G_SB_BYTES;
     for (int64_t m0 = 0; m0 < M; m0 += Q4G_SLICE_M) {
         const int64_t Ms = std::min<int64_t>(Q4G_SLICE_M, M - m0);
@@ -838,18 +1062,17 @@ void ggml_cuda_mul_mat_q4k_gemm_ffn(ggml_backend_cuda_context & ctx, const ggml_
         dim3 grid((unsigned) ((Msp / Q4G_BM) * (F / Q4G_DUAL_BN)), 1);
         if (down_int8) {
             const q4g_x_image hi = q4g_x_at(h_a.ptr, Msp, F);
-            mmq_q4k_gemm_kernel<GGML_CUDA_Q4K_GEMM_PLANT, true, Q4G_EMIT_Q8><<<grid, Q4G_NTHREADS, Q4G_SMEM_BYTES, stream>>>(
-                (const char *) w_gate->data, xi.xq, xi.xd, xi.xs, nullptr, (int) Msp, (int) Msp, (int) F, (int) K, 1, row_bytes,
-                q4g_wfast_max_k(ctx.device), (const char *) w_up->data, hi.xq, hi.xd, hi.xs);
-            CUDA_CHECK(cudaGetLastError());
+            q4g_launch<true, Q4G_EMIT_Q8>(ctx, grid, (int) Msp, (const char *) w_gate->data, xi.xq, xi.xd, xi.xs, (float *) nullptr, (int) Msp,
+                                          (int) Msp, (int) F, (int) K, 1, row_bytes, q4g_wfast_max_k(ctx.device),
+                                          (const char *) w_up->data, hi.xq, hi.xd, hi.xs);
             q4g_run(ctx, w_down, (float *) dst->data + (size_t) m0 * N, hi, (int) Msp, (int) Ms, q4g_split_m(M), (int) N, (int) F, stream);
         } else {
             // rows past Ms of the last slice land in the buffer's slack (n_slices * Mslice >= M + padding)
             half * h = (half *) h_a.ptr + (size_t) m0 * F;
-            mmq_q4k_gemm_kernel<GGML_CUDA_Q4K_GEMM_PLANT, true, Q4G_EMIT_F16><<<grid, Q4G_NTHREADS, Q4G_SMEM_BYTES, stream>>>(
-                (const char *) w_gate->data, xi.xq, xi.xd, xi.xs, nullptr, (int) Msp, (int) Msp, (int) F, (int) K, 1, row_bytes,
-                q4g_wfast_max_k(ctx.device), (const char *) w_up->data, nullptr, nullptr, nullptr, h);
-            CUDA_CHECK(cudaGetLastError());
+            q4g_launch<true, Q4G_EMIT_F16>(ctx, grid, (int) Msp, (const char *) w_gate->data, xi.xq, xi.xd, xi.xs, (float *) nullptr, (int) Msp,
+                                           (int) Msp, (int) F, (int) K, 1, row_bytes, q4g_wfast_max_k(ctx.device),
+                                           (const char *) w_up->data, (int8_t *) nullptr, (float *) nullptr, (half *) nullptr,
+                                           (void *) h);
         }
     }
     if (!down_int8) {
@@ -874,7 +1097,6 @@ void ggml_cuda_mul_mat_q4k_gemm_glu(ggml_backend_cuda_context & ctx, const ggml_
         q4g_quantize<false>((const float *) input->data + (size_t) m0 * K, nullptr,
                             q4g_x_at(x_a.ptr + (m0 / Q4G_SLICE_M) * x_slice_bytes, Msp, K), (int) K, (int) Msp, (int) Ms, stream);
     }
-    CUDA_SET_SHARED_MEMORY_LIMIT((mmq_q4k_gemm_kernel<GGML_CUDA_Q4K_GEMM_PLANT, true, Q4G_EMIT_F32>), Q4G_SMEM_BYTES);
     const size_t row_bytes = (size_t) K / Q4G_SB_K * Q4G_SB_BYTES;
     for (int64_t m0 = 0; m0 < M; m0 += Q4G_SLICE_M) {
         const int64_t Ms = std::min<int64_t>(Q4G_SLICE_M, M - m0);
@@ -882,10 +1104,10 @@ void ggml_cuda_mul_mat_q4k_gemm_glu(ggml_backend_cuda_context & ctx, const ggml_
         const q4g_x_image xi = q4g_x_at(x_a.ptr + (m0 / Q4G_SLICE_M) * x_slice_bytes, Msp, K);
         dim3 grid((unsigned) ((Msp / Q4G_BM) * (F / Q4G_DUAL_BN)), 1);
         // rows >= Ms (padding) are not stored: the GLU output holds exactly M rows
-        mmq_q4k_gemm_kernel<GGML_CUDA_Q4K_GEMM_PLANT, true, Q4G_EMIT_F32><<<grid, Q4G_NTHREADS, Q4G_SMEM_BYTES, stream>>>(
-            (const char *) w_gate->data, xi.xq, xi.xd, xi.xs, nullptr, (int) Msp, (int) Ms, (int) F, (int) K, 1, row_bytes,
-            q4g_wfast_max_k(ctx.device), (const char *) w_up->data, nullptr, nullptr, nullptr, (float *) glu->data + (size_t) m0 * F);
-        CUDA_CHECK(cudaGetLastError());
+        q4g_launch<true, Q4G_EMIT_F32>(ctx, grid, (int) Msp, (const char *) w_gate->data, xi.xq, xi.xd, xi.xs, (float *) nullptr, (int) Msp,
+                                       (int) Ms, (int) F, (int) K, 1, row_bytes, q4g_wfast_max_k(ctx.device),
+                                       (const char *) w_up->data, (int8_t *) nullptr, (float *) nullptr, (half *) nullptr,
+                                       (void *) ((float *) glu->data + (size_t) m0 * F));
     }
 }
 

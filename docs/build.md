@@ -307,6 +307,15 @@ exactly one CUDA device. Unset or empty means the default; `0`, `off` or `false`
 other value enables it. The repack runs once per weight at the first evaluation (about 0.4 s for a 27B Q8_0 model on
 GB10, about 0.24 s on an RTX PRO 6000). HIP, MUSA and `GGML_CUDA_FORCE_CUBLAS` builds never use it.
 
+#### GGML_CUDA_GEMM_RING
+
+The Q8_0 SoA GEMM and the int8 Q4_K GEMM run an mbarrier-ring main loop instead of a CTA barrier per stage, with
+bitwise identical outputs: on GB10 for padded slices of 1024 tokens or more (Q8_0) and 512 or more (Q4_K), on sm_120
+for Q8_0 slices of 256 tokens or more. It needs an sm_90 or newer image for the device in the build; with an older one
+(for example sm_80/sm_89 PTX JIT-compiled on sm_120) the GEMMs keep the barrier loop. `0`, `off` or `false` (any case)
+keeps the barrier loop on every device. `GGML_CUDA_RING_DEBUG_STALL=1` is for tests only: it adds 20 us sleeps to one
+warp per block to force the widest drift the ring allows.
+
 #### GGML_CUDA_CUBLAS_COMPUTE_TYPE
 
 Override default, speed-optimized compute types for cuBLAS matrix multiplications.

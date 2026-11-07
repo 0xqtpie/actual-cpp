@@ -16,6 +16,7 @@
 // d = 1/d_inv, amax == 0 -> q = 0, d = 0), so the int8 values and per-32 scales are identical
 // to MMQ's; only the fp32 accumulation order across K-blocks differs (not bitwise).
 
+#include "gemm-ring-gate.h"
 #include "mmq-soa-gemm.cuh"
 
 #include "unary.cuh"
@@ -77,6 +78,24 @@
 #define SOA_DUAL_SQ_STRIDE      (SOA_DUAL_BN + 16)
 #define SOA_DUAL_SQ_BYTES       (SOA_GEMM_BM * SOA_DUAL_SQ_STRIDE)        // 18432
 static_assert(SOA_DUAL_SU_BYTES + SOA_DUAL_SQ_BYTES <= SOA_GEMM_SMEM_BYTES, "dual epilogue smem");
+
+// mbarrier ring (RING kernels): the same 3 x 64-K stage slots without a CTA barrier per stage. Every thread copies
+// its chunks of a stage and signals the slot's full barrier with cp.async.mbarrier.arrive.noinc (count NTHREADS).
+// Every thread also releases the slot's empty barrier (count NTHREADS, a release-arrive of its own reads) at the top
+// of the next iteration, after each of its ldmatrix / ld.shared of the slot was consumed inside the previous loop
+// iteration (the loop backedge pins the release after the slot's last fragment load; ptxas may hoist an arrive above
+// an LDSM within one block). Each read is thus ordered before the phase by its own thread's release-arrive, with no
+// warp barrier for ptxas to elide (it emits no WARPSYNC for a __syncwarp in converged code). A thread refills the
+// slot of stage it - 2 with stage it + 1 after acquiring that slot's empty phase, so warps drift up to one stage
+// apart. The 2 x NS mbarriers are static shared memory, not part of the dynamic stage buffer: compute-sanitizer racecheck
+// (2025.4 to 2026.4) does not credit mbarrier-based cp.async completion when the mbarrier shares the dynamic
+// allocation with the copied bytes, and reports every stage read as a RAW hazard.
+// STALL (GGML_CUDA_RING_DEBUG_STALL=1, test only): one warp per CTA sleeps before issuing each refill and again after
+// each full wait. The first sleep makes its copies land last, so a full barrier that let readers through before every
+// thread's copies landed hands them stale bytes; the second lets the other warps run the widest drift the ring
+// allows, so a slot released too early is refilled before the sleeper reads it.
+#define SOA_RING_SMEM_BYTES  SOA_GEMM_SMEM_BYTES  // dynamic
+static_assert(SOA_RING_SMEM_BYTES + 2 * 8 * SOA_GEMM_STAGES <= 101376, "GB10 / sm_120 opt-in smem");
 static_assert(SOA_GEMM_WARPS_N == 4 && SOA_GEMM_WN * 2 == SOA_DUAL_BN, "dual tile: warp_n 0-1 gate, 2-3 up");
 
 // ---------------------------------------------------------------- int32 -> fp32 of the block dot
@@ -118,6 +137,24 @@ static __device__ __forceinline__ void soa_gemm_mma_s8(int (&d)[4], const uint32
         : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(0));
 }
+#if __CUDA_ARCH__ >= GGML_CUDA_CC_HOPPER
+#define SOA_RING_DEVICE_CODE
+static __device__ __forceinline__ void soa_ring_init(uint32_t bar, uint32_t count) {
+    asm volatile("mbarrier.init.shared.b64 [%0], %1;\n" ::"r"(bar), "r"(count) : "memory");
+}
+static __device__ __forceinline__ void soa_ring_arrive(uint32_t bar) {
+    asm volatile("{\n\t.reg .b64 st;\n\tmbarrier.arrive.shared.b64 st, [%0];\n\t}\n" ::"r"(bar) : "memory");
+}
+// the barrier's pending count drops by one once every cp.async this thread issued before it has landed
+static __device__ __forceinline__ void soa_ring_cp_arrive(uint32_t bar) {
+    asm volatile("cp.async.mbarrier.arrive.noinc.shared.b64 [%0];\n" ::"r"(bar) : "memory");
+}
+static __device__ __forceinline__ void soa_ring_wait(uint32_t bar, uint32_t parity) {
+    asm volatile("{\n\t.reg .pred p;\n\tSOA_RING_WAIT:\n\t"
+                 "mbarrier.try_wait.parity.shared.b64 p, [%0], %1;\n\t"
+                 "@!p bra SOA_RING_WAIT;\n\t}\n" ::"r"(bar), "r"(parity) : "memory");
+}
+#endif // __CUDA_ARCH__ >= GGML_CUDA_CC_HOPPER
 static __device__ __forceinline__ float soa_gemm_half_lo(uint32_t w) { return __half2float(__ushort_as_half((unsigned short) (w & 0xffffu))); }
 static __device__ __forceinline__ float soa_gemm_half_hi(uint32_t w) { return __half2float(__ushort_as_half((unsigned short) (w >> 16))); }
 
@@ -174,9 +211,14 @@ static __device__ __forceinline__ int soa_gemm_split_g0(int z, int S, int G) { r
 // grid.x = tiles (raster: see wfast), grid.y = K splits. Y: [S][M][N] fp32 (S == 1: dst itself).
 // M is the padded token count (multiple of SOA_GEMM_BM); only rows < m_valid are stored to Y.
 // PLANT: 1 skips K-block 1 (global index) -> the planted-bug build must fail every test.
+//        2 (RING only) releases each slot before its ldmatrix -> warps read refilled slots, tests must fail.
+//        3 (RING only) signals the full barrier with a plain arrive right after issuing the copies, without
+//          tracking their completion -> warps read slots before they land, tests must fail under STALL.
 // DUAL: gate/up dual tile with the swiglu X emit for ffn_down (W = gate, W2 = up, N = FFN width,
 // S == 1; Y unused, emit_xq/emit_xd receive the fixture-B image of silu(gate)*up).
-template <int PLANT, bool DUAL = false>
+// RING: the mbarrier ring main loop (SOA_RING_*), bitwise to the CTA-barrier loop; SOA_RING_SMEM_BYTES of smem.
+// STALL (RING only): the debug stall described at SOA_RING_SMEM_BYTES.
+template <int PLANT, bool DUAL = false, bool RING = false, bool STALL = false>
 static __global__ void __launch_bounds__(SOA_GEMM_NTHREADS, 1)
 mmq_soa_gemm_kernel(const char * __restrict__ W, const int8_t * __restrict__ Xq,
                     const float * __restrict__ Xd, float * __restrict__ Y, int M, int m_valid, int N, int K, int S,
@@ -235,9 +277,10 @@ mmq_soa_gemm_kernel(const char * __restrict__ W, const int8_t * __restrict__ Xq,
     static_assert(SOA_GEMM_SDW_ROW_BYTES / 16 == 2 && DW_CHUNKS_PER_THREAD % 2 == 0 &&
                   SOA_GEMM_NTHREADS * (DW_CHUNKS_PER_THREAD / 2) / 2 == SOA_DUAL_BN, "dual W d loader: gate/up row split");
 
-    auto load_stage = [&](int ls) {
+    // stage ls into stage slot `slot` (ls % SOA_GEMM_STAGES)
+    auto load_stage = [&](int ls, int slot) {
         const int s = s_begin + ls;
-        const uint32_t st = sbase + soa_gemm_stage_base(ls % SOA_GEMM_STAGES);
+        const uint32_t st = sbase + soa_gemm_stage_base(slot);
         const int k0 = s * SOA_GEMM_BK;
 #pragma unroll
         for (int i = 0; i < W_CHUNKS_PER_THREAD; i++) {
@@ -284,9 +327,10 @@ mmq_soa_gemm_kernel(const char * __restrict__ W, const int8_t * __restrict__ Xq,
 #pragma unroll
             for (int r = 0; r < 4; r++) acc[mi][ni][r] = 0.0f;
 
+    if constexpr (!RING) {
 #pragma unroll
     for (int ls = 0; ls < SOA_GEMM_STAGES - 1; ls++) {
-        if (ls < nst) load_stage(ls);
+        if (ls < nst) load_stage(ls, ls % SOA_GEMM_STAGES);
         soa_gemm_cp_async_commit();
     }
 
@@ -295,7 +339,7 @@ mmq_soa_gemm_kernel(const char * __restrict__ W, const int8_t * __restrict__ Xq,
         __syncthreads();
         {
             const int ls = it + SOA_GEMM_STAGES - 1;
-            if (ls < nst) load_stage(ls);
+            if (ls < nst) load_stage(ls, ls % SOA_GEMM_STAGES);
             soa_gemm_cp_async_commit();
         }
 
@@ -353,6 +397,125 @@ mmq_soa_gemm_kernel(const char * __restrict__ W, const int8_t * __restrict__ Xq,
         }
     }
     soa_gemm_cp_async_wait<0>();
+    } else {
+#ifdef SOA_RING_DEVICE_CODE
+        constexpr int NS = SOA_GEMM_STAGES, RD = 1;  // slots, drift in stages
+        __shared__ alignas(8) uint64_t ring_bar[2 * NS];
+        const uint32_t bar_full = (uint32_t) __cvta_generic_to_shared(ring_bar), bar_empty = bar_full + 8 * NS;
+        if (tid == 0) {
+#pragma unroll
+            for (int s = 0; s < NS; s++) {
+                soa_ring_init(bar_full + 8 * s, SOA_GEMM_NTHREADS);
+                soa_ring_init(bar_empty + 8 * s, SOA_GEMM_NTHREADS);
+            }
+        }
+        __syncthreads();
+
+        auto load_ring = [&](int ls, int slot) {
+            load_stage(ls, slot);
+            if (PLANT == 3) {
+                soa_ring_arrive(bar_full + 8 * slot);
+            } else {
+                soa_ring_cp_arrive(bar_full + 8 * slot);
+            }
+        };
+
+#pragma unroll
+        for (int ls = 0; ls < NS - 1 - RD; ls++) {
+            if (ls < nst) load_ring(ls, ls);
+        }
+        // Slot / parity bookkeeping. ptxas allocates the two instantiations differently: counters carried across
+        // iterations spill inside the dual kernel's loop, counters derived from it inside the plain kernel's
+        // (GB10 SASS), so each instantiation takes the form that keeps its loop free of local-memory traffic.
+        int k_cs = 0, k_rs = NS - 1, k_ps = NS - 1 - RD;
+        uint32_t k_cph = 0, k_pph = 0;
+#pragma unroll 1
+        for (int it = 0; it < nst; it++) {
+            int cs, rs, ps;      // slots of stages it, it - 1, it + NS - 1 - RD (= slot of stage it - 1 - RD)
+            uint32_t cph, eph;   // parities: fill of stage it, release of stage it - 1 - RD
+            if constexpr (DUAL) {
+                cs  = it % NS;
+                cph = (uint32_t) (it / NS) & 1u;
+                rs  = cs == 0 ? NS - 1 : cs - 1;
+                ps  = cs + NS - 1 - RD >= NS ? cs - 1 - RD : cs + NS - 1 - RD;
+                eph = cs + NS - 1 - RD >= NS ? cph : cph ^ 1u;
+            } else {
+                cs = k_cs; rs = k_rs; ps = k_ps; cph = k_cph; eph = k_pph ^ 1u;
+            }
+            if (PLANT != 2 && it > 0) soa_ring_arrive(bar_empty + 8 * rs);
+            if (it + NS - 1 - RD < nst) {
+                if (it + NS - 1 - RD >= NS) soa_ring_wait(bar_empty + 8 * ps, eph);
+                if constexpr (STALL) {
+                    if (warp == (int) (blockIdx.x % SOA_GEMM_NWARPS)) __nanosleep(20000);
+                }
+                load_ring(it + NS - 1 - RD, ps);
+            }
+            soa_ring_wait(bar_full + 8 * cs, cph);
+            if (PLANT == 2) soa_ring_arrive(bar_empty + 8 * cs);
+            if constexpr (STALL) {
+                if (warp == (int) (blockIdx.x % SOA_GEMM_NWARPS)) __nanosleep(20000);
+            }
+
+            const uint32_t st = sbase + soa_gemm_stage_base(cs);
+            const int dslot = (it / SOA_GEMM_DG_STAGES) % SOA_GEMM_DG_SLOTS;
+            const int dword = it % SOA_GEMM_DG_STAGES;
+            uint32_t dwv[SOA_GEMM_MI][2];
+#pragma unroll
+            for (int mi = 0; mi < SOA_GEMM_MI; mi++)
+#pragma unroll
+                for (int h = 0; h < 2; h++)
+                    dwv[mi][h] = soa_gemm_lds_u32(sbase + soa_gemm_sdw_off(dslot, soa_gemm_dw_row(warp_n, mi, h, lane), dword));
+
+#pragma unroll
+            for (int j = 0; j < SOA_GEMM_KB_STAGE; j++) {
+                const int kbg = (s_begin + it) * SOA_GEMM_KB_STAGE + j;
+                if (PLANT == 1 && kbg == 1) continue;
+
+                uint32_t b[SOA_GEMM_NI][2];
+#pragma unroll
+                for (int p = 0; p < SOA_GEMM_NI / 2; p++) {
+                    uint32_t r[4];
+                    soa_gemm_ldsm_x4(r[0], r[1], r[2], r[3], st + soa_gemm_b_ldsm_off(warp_m, p, j, lane));
+#pragma unroll
+                    for (int q = 0; q < 4; q++) b[soa_gemm_b_reg_ni(p, q)][soa_gemm_b_reg_hi(q)] = r[q];
+                }
+                float2 dx[SOA_GEMM_NI];
+#pragma unroll
+                for (int ni = 0; ni < SOA_GEMM_NI; ni++) dx[ni] = soa_gemm_lds_f2(st + soa_gemm_sdx_off(j, soa_gemm_dx_tok(warp_m, ni, lane)));
+
+#pragma unroll
+                for (int mi = 0; mi < SOA_GEMM_MI; mi++) {
+                    uint32_t a[4];
+                    soa_gemm_ldsm_x4(a[0], a[1], a[2], a[3], st + soa_gemm_a_ldsm_off(warp_n, mi, j, lane));
+                    float dw[2];
+#pragma unroll
+                    for (int h = 0; h < 2; h++) {
+                        dw[h] = j == 0 ? soa_gemm_half_lo(dwv[mi][h]) : soa_gemm_half_hi(dwv[mi][h]);
+                    }
+#pragma unroll
+                    for (int ni = 0; ni < SOA_GEMM_NI; ni++) {
+                        int d[4];
+                        soa_gemm_mma_s8(d, a, b[ni][0], b[ni][1]);
+#pragma unroll
+                        for (int r = 0; r < 4; r++) {
+                            const int h = soa_gemm_acc_h(r);
+                            const float fdot = __int2float_rn(d[r]);
+                            const float p    = __fmul_rn(dw[h], soa_gemm_acc_tk(r) ? dx[ni].y : dx[ni].x);
+                            acc[mi][ni][r] = __fmaf_rn(fdot, p, acc[mi][ni][r]);
+                        }
+                    }
+                }
+            }
+            if constexpr (!DUAL) {
+                k_rs = k_cs;
+                if (++k_cs == NS) { k_cs = 0; k_cph ^= 1u; }
+                if (++k_ps == NS) { k_ps = 0; k_pph ^= 1u; }
+            }
+        }
+#else
+        NO_DEVICE_CODE;
+#endif // SOA_RING_DEVICE_CODE
+    }
 
     if constexpr (DUAL) {
         // Gate/up dual tile + swiglu emit. The CTA's 256 weight rows are 128 gate rows (warps
@@ -556,6 +719,26 @@ static double soa_gemm_fold_bw(int device, int split_m) {
     return ggml_cuda_info().devices[device].cc == GGML_CUDA_CC_DGX_SPARK && split_m < SOA_GEMM_SLICE_M ? 0.2e12 : 1.5e12;
 }
 
+// The mbarrier-ring main loop (bitwise to the CTA-barrier loop) runs for padded slices of at least
+// ggml_cuda_soa_ring_min_m(cc) tokens (gemm-ring-gate.h: GB10 1024, sm_120 256, other archs never).
+// GGML_CUDA_GEMM_RING=0 keeps the CTA-barrier loop everywhere.
+static_assert(GGML_CUDA_RING_GATE_CC_GB10 == GGML_CUDA_CC_DGX_SPARK && GGML_CUDA_RING_GATE_CC_SM120 == GGML_CUDA_CC_BLACKWELL,
+              "gemm-ring-gate.h cc literals must match common.cuh");
+static_assert(GGML_CUDA_RING_GATE_MIN_ARCH == GGML_CUDA_CC_HOPPER, "gemm-ring-gate.h ring arch must match the device guard");
+static bool soa_gemm_ring(int device, int M) {
+    static const bool off = ggml_cuda_gemm_ring_env_off(getenv("GGML_CUDA_GEMM_RING"));
+    const int cc = ggml_cuda_info().devices[device].cc;
+    return !off && ggml_cuda_ring_compiled(ggml_cuda_highest_compiled_arch(cc)) && M >= ggml_cuda_soa_ring_min_m(cc);
+}
+// GGML_CUDA_RING_DEBUG_STALL=1 (ctest only) launches the ring kernels' STALL twins
+static bool soa_gemm_ring_stall() {
+    static const bool on = []() {
+        const char * env = getenv("GGML_CUDA_RING_DEBUG_STALL");
+        return env != nullptr && atoi(env) != 0;
+    }();
+    return on;
+}
+
 // split choice: minimise waves * K-per-split + fold traffic (fixture's wave model)
 static int mmq_soa_gemm_choose_split(int M, int N, int K, int nsm, double fold_bw) {
     const int tiles = (M / SOA_GEMM_BM) * (N / SOA_GEMM_BN), G = K / SOA_GEMM_DG_K;
@@ -671,11 +854,22 @@ static void ggml_cuda_mul_mat_soa_gemm_run(ggml_backend_cuda_context & ctx, cons
         GGML_ASSERT(ws != nullptr);
     }
 
-    CUDA_SET_SHARED_MEMORY_LIMIT(mmq_soa_gemm_kernel<GGML_CUDA_SOA_GEMM_PLANT>, SOA_GEMM_SMEM_BYTES);
-
     dim3 grid((M / SOA_GEMM_BM) * (N / SOA_GEMM_BN), S);
-    mmq_soa_gemm_kernel<GGML_CUDA_SOA_GEMM_PLANT><<<grid, SOA_GEMM_NTHREADS, SOA_GEMM_SMEM_BYTES, stream>>>(
-        (const char *) src0->data, xq, xd, S == 1 ? y : ws, M, m_valid, N, K, S, row_bytes, soa_gemm_wfast_max_k(ctx.device));
+    if (soa_gemm_ring(ctx.device, M) && soa_gemm_ring_stall()) {
+        ctx.pf_fusion_counters[GGML_CUDA_PF_SOA_RING]++;
+        CUDA_SET_SHARED_MEMORY_LIMIT((mmq_soa_gemm_kernel<GGML_CUDA_SOA_GEMM_PLANT, false, true, true>), SOA_RING_SMEM_BYTES);
+        mmq_soa_gemm_kernel<GGML_CUDA_SOA_GEMM_PLANT, false, true, true><<<grid, SOA_GEMM_NTHREADS, SOA_RING_SMEM_BYTES, stream>>>(
+            (const char *) src0->data, xq, xd, S == 1 ? y : ws, M, m_valid, N, K, S, row_bytes, soa_gemm_wfast_max_k(ctx.device));
+    } else if (soa_gemm_ring(ctx.device, M)) {
+        ctx.pf_fusion_counters[GGML_CUDA_PF_SOA_RING]++;
+        CUDA_SET_SHARED_MEMORY_LIMIT((mmq_soa_gemm_kernel<GGML_CUDA_SOA_GEMM_PLANT, false, true>), SOA_RING_SMEM_BYTES);
+        mmq_soa_gemm_kernel<GGML_CUDA_SOA_GEMM_PLANT, false, true><<<grid, SOA_GEMM_NTHREADS, SOA_RING_SMEM_BYTES, stream>>>(
+            (const char *) src0->data, xq, xd, S == 1 ? y : ws, M, m_valid, N, K, S, row_bytes, soa_gemm_wfast_max_k(ctx.device));
+    } else {
+        CUDA_SET_SHARED_MEMORY_LIMIT(mmq_soa_gemm_kernel<GGML_CUDA_SOA_GEMM_PLANT>, SOA_GEMM_SMEM_BYTES);
+        mmq_soa_gemm_kernel<GGML_CUDA_SOA_GEMM_PLANT><<<grid, SOA_GEMM_NTHREADS, SOA_GEMM_SMEM_BYTES, stream>>>(
+            (const char *) src0->data, xq, xd, S == 1 ? y : ws, M, m_valid, N, K, S, row_bytes, soa_gemm_wfast_max_k(ctx.device));
+    }
     CUDA_CHECK(cudaGetLastError());
 
     if (S > 1) {
@@ -943,7 +1137,6 @@ void ggml_cuda_mul_mat_soa_gemm_ffn(ggml_backend_cuda_context & ctx, const ggml_
         CUDA_CHECK(cudaGetLastError());
     }
 
-    CUDA_SET_SHARED_MEMORY_LIMIT((mmq_soa_gemm_kernel<GGML_CUDA_SOA_GEMM_PLANT, true>), SOA_GEMM_SMEM_BYTES);
     for (int64_t m0 = 0; m0 < M; m0 += SOA_GEMM_SLICE_M) {
         const int64_t Ms = std::min<int64_t>(SOA_GEMM_SLICE_M, M - m0);
         const int64_t Msp = soa_gemm_pad_m(Ms);
@@ -954,9 +1147,24 @@ void ggml_cuda_mul_mat_soa_gemm_ffn(ggml_backend_cuda_context & ctx, const ggml_
 
         // padding rows have q = 0, d = 0, so their emitted swiglu rows are q = 0, d = 0 as well
         dim3 grid((unsigned) ((Msp / SOA_GEMM_BM) * (F / SOA_DUAL_BN)), 1);
-        mmq_soa_gemm_kernel<GGML_CUDA_SOA_GEMM_PLANT, true><<<grid, SOA_GEMM_NTHREADS, SOA_GEMM_SMEM_BYTES, stream>>>(
-            (const char *) w_gate->data, xq, xd, nullptr, (int) Msp, (int) Msp, (int) F, (int) K, 1, row_bytes,
-            soa_gemm_wfast_max_k(ctx.device), (const char *) w_up->data, hq, hd);
+        if (soa_gemm_ring(ctx.device, (int) Msp) && soa_gemm_ring_stall()) {
+            ctx.pf_fusion_counters[GGML_CUDA_PF_SOA_RING]++;
+            CUDA_SET_SHARED_MEMORY_LIMIT((mmq_soa_gemm_kernel<GGML_CUDA_SOA_GEMM_PLANT, true, true, true>), SOA_RING_SMEM_BYTES);
+            mmq_soa_gemm_kernel<GGML_CUDA_SOA_GEMM_PLANT, true, true, true><<<grid, SOA_GEMM_NTHREADS, SOA_RING_SMEM_BYTES, stream>>>(
+                (const char *) w_gate->data, xq, xd, nullptr, (int) Msp, (int) Msp, (int) F, (int) K, 1, row_bytes,
+                soa_gemm_wfast_max_k(ctx.device), (const char *) w_up->data, hq, hd);
+        } else if (soa_gemm_ring(ctx.device, (int) Msp)) {
+            ctx.pf_fusion_counters[GGML_CUDA_PF_SOA_RING]++;
+            CUDA_SET_SHARED_MEMORY_LIMIT((mmq_soa_gemm_kernel<GGML_CUDA_SOA_GEMM_PLANT, true, true>), SOA_RING_SMEM_BYTES);
+            mmq_soa_gemm_kernel<GGML_CUDA_SOA_GEMM_PLANT, true, true><<<grid, SOA_GEMM_NTHREADS, SOA_RING_SMEM_BYTES, stream>>>(
+                (const char *) w_gate->data, xq, xd, nullptr, (int) Msp, (int) Msp, (int) F, (int) K, 1, row_bytes,
+                soa_gemm_wfast_max_k(ctx.device), (const char *) w_up->data, hq, hd);
+        } else {
+            CUDA_SET_SHARED_MEMORY_LIMIT((mmq_soa_gemm_kernel<GGML_CUDA_SOA_GEMM_PLANT, true>), SOA_GEMM_SMEM_BYTES);
+            mmq_soa_gemm_kernel<GGML_CUDA_SOA_GEMM_PLANT, true><<<grid, SOA_GEMM_NTHREADS, SOA_GEMM_SMEM_BYTES, stream>>>(
+                (const char *) w_gate->data, xq, xd, nullptr, (int) Msp, (int) Msp, (int) F, (int) K, 1, row_bytes,
+                soa_gemm_wfast_max_k(ctx.device), (const char *) w_up->data, hq, hd);
+        }
         CUDA_CHECK(cudaGetLastError());
 
         ggml_cuda_mul_mat_soa_gemm_run(ctx, w_down, (float *) dst->data + (size_t) m0 * N, hq, hd, (int) Msp, (int) Ms,

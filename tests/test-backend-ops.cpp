@@ -39,6 +39,7 @@
 #include <regex>
 #include <set>
 #include <sstream>
+#include <cctype>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -6334,6 +6335,65 @@ struct test_mul_mat_q8_0_soa_gemm : public test_case {
         GGML_UNUSED(tensor);
         return ggml_op_name(GGML_OP_MUL_MAT);
     }
+};
+
+// mbarrier-ring main loop of the Q8_0 SoA and int8 Q4_K GEMMs (bitwise to their CTA-barrier loop): every GEMM launch
+// of a slice padded to at least the arch's minimum must take it, no smaller one may, and GGML_CUDA_GEMM_RING=0 turns
+// it off. Minimums (ggml-cuda/gemm-ring-gate.h): GB10 1024 (Q8_0) / 512 (Q4_K), sm_120 256 (Q8_0). rings /
+// rings_sm120 are the expected launch counts with the ring on (one per 2048-token slice at or above the minimum;
+// split-K slices are one launch); rings_sm120 < 0 means the GEMM does not take the batch on sm_120 (the SoA GEMM needs
+// whole tiles of >= 2048 tokens there, and the int8 Q4_K GEMM does not run there).
+struct test_mul_mat_gemm_ring : public test_case {
+    const ggml_type type;
+    const int64_t n, k, t, rings, rings_sm120;
+    bool on_sm120 = false;
+
+    std::string vars() override { return "gemm_ring," + VARS_TO_STR5(type, n, k, t, rings); }
+    double max_nmse_err() override { return 5e-4; }
+
+    test_mul_mat_gemm_ring(ggml_type type, int64_t n, int64_t k, int64_t t, int64_t rings, int64_t rings_sm120)
+        : type(type), n(n), k(k), t(t), rings(rings), rings_sm120(rings_sm120) {}
+
+    bool use_weight_context() override { return true; }
+
+    const char * unsupported_reason(ggml_backend_t backend) override {
+        on_sm120 = false;
+        if (cuda_kq_route_counter(backend, "gb10") == 1) {
+            return nullptr;
+        }
+        if (cuda_kq_route_counter(backend, "sm120") == 1 && rings_sm120 >= 0) {
+            const bool takes = type == GGML_TYPE_Q8_0 ? soa_gemm_expected(backend, n, k, t) == 1 :
+                q4k_path_counter(backend, "gemm") >= 0;
+            if (takes) {
+                on_sm120 = true;
+                return nullptr;
+            }
+        }
+        return "needs GB10, or sm_120 with the GEMM taking the batch";
+    }
+
+    std::pair<const char *, int64_t> cuda_fusion_runs() override {
+        std::string env = getenv("GGML_CUDA_GEMM_RING") ? getenv("GGML_CUDA_GEMM_RING") : "";
+        for (char & c : env) {
+            c = (char) std::tolower((unsigned char) c);
+        }
+        const bool off = env == "0" || env == "off" || env == "false";
+        return { type == GGML_TYPE_Q8_0 ? "soa_ring" : "q4k_ring", off ? 0 : on_sm120 ? rings_sm120 : rings };
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override { GGML_UNUSED(ctx); GGML_ABORT("needs the weight context"); }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, t);
+        ggml_set_name(a, "a");
+        ggml_tensor * w = ggml_new_tensor_2d(ctx_weights, type, k, n);
+        ggml_set_name(w, "w");
+        ggml_tensor * out = ggml_mul_mat(ctx, w, a);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    std::string op_desc(ggml_tensor * tensor) override { GGML_UNUSED(tensor); return ggml_op_name(GGML_OP_MUL_MAT); }
 };
 
 // SoA GEMM batch invariance: the last 3072 of 4096 tokens computed as a 3072-token batch
@@ -13105,6 +13165,20 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // t = 2044 case above takes it on 70 and 188 but not on 170, see mmq_fusion_fills_waves)
     test_cases.emplace_back(new test_mul_mat_q8_0_soa_ffn(2048, 12032, 64));
     test_cases.emplace_back(new test_mul_mat_q8_0_soa_ffn(2048, 8960, 64));
+    // ring routing (GB10, sm_120): 2049 and 2100 are a 2048 slice plus a 128-token padded tail slice that keeps the barrier
+    // loop on both; 3072 is two ring slices; 900 pads to 1024 (Q8_0 GB10); 300 pads to 384 (Q4_K: below GB10's 512);
+    // 2304 has a 256-token tail (a ring slice on sm_120 only); n = 1024 runs split-K. On sm_120 the SoA GEMM takes only
+    // whole-tile batches of >= 2048 tokens and the int8 Q4_K GEMM does not run (-1 = not taken there).
+    for (auto [n, t, rings, rings_sm120] : std::vector<std::array<int64_t, 4>>{
+             { 5120, 2048, 1, 1 }, { 5120, 2049, 1, -1 }, { 5120, 3072, 2, 2 }, { 5120, 900, 1, -1 }, { 5120, 768, 0, -1 },
+             { 1024, 3072, 2, 2 }, { 5120, 2176, 1, 1 }, { 5120, 2304, 1, 2 } }) {
+        test_cases.emplace_back(new test_mul_mat_gemm_ring(GGML_TYPE_Q8_0, n, 5120, t, rings, rings_sm120));
+    }
+    for (auto [n, t, rings, rings_sm120] : std::vector<std::array<int64_t, 4>>{
+             { 2048, 2048, 1, -1 }, { 2048, 2100, 1, -1 }, { 2048, 512, 1, -1 }, { 2048, 300, 0, -1 }, { 5120, 3072, 2, -1 },
+             { 2048, 256, 0, -1 } }) {
+        test_cases.emplace_back(new test_mul_mat_gemm_ring(GGML_TYPE_Q4_K, n, 5120, t, rings, rings_sm120));
+    }
     // int8 Q4_K GEMM (GB10 default): plain, ragged (2044, 2100: padded tail slice), 2 slices, split-K
     // (k = 17408 at n = 2048), and the FFN arm with Q4_K and Q6_K ffn_down
     for (int64_t t : {256, 300, 1000, 2044, 2048, 2100, 4096}) {
