@@ -3924,6 +3924,13 @@ int ggml_metal_op_add_id(ggml_metal_op_t ctx, int idx) {
     return 1;
 }
 
+// GGML_METAL_FA_BLK_PART=0: the block map marks every block of a last, partial query tile as not masked (the kernel
+// before the partial tile was scanned). Read per call so that a test can compare both in one process.
+static int32_t ggml_metal_fa_blk_part(void) {
+    const char * e = getenv("GGML_METAL_FA_BLK_PART");
+    return e == nullptr || e[0] == 0 || atoi(e) != 0 ? 1 : 0;
+}
+
 bool ggml_metal_op_flash_attn_ext_use_vec(const ggml_tensor * op) {
     assert(op->op == GGML_OP_FLASH_ATTN_EXT);
 
@@ -4422,6 +4429,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
                 /*.nb31 =*/ nb31,
                 /*.nb32 =*/ nb32,
                 /*.nb33 =*/ nb33,
+                /*.part =*/ ggml_metal_fa_blk_part(),
             };
 
             auto pipeline0 = ggml_metal_library_get_pipeline_flash_attn_ext_blk(lib, op, nqptg, ncpsg);

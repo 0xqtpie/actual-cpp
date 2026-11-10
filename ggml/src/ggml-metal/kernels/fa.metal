@@ -142,7 +142,13 @@ kernel void kernel_flash_attn_ext_blk(
     const int32_t i1 = tgpig[1];
     const int32_t i0 = tgpig[0];
 
-    char res = i0*C + C > args.ne30 || i1*Q + Q > args.ne31 ? 1 : 0;
+    // A last tile with fewer than Q queries is scanned over the rows it has: a block that is masked for all of them
+    // adds exp(-INF) = 0 to each, exactly what the attention kernel computes for it when it is not skipped. Without
+    // this every block of the cache is computed for that tile, which costs more than the rest of a decode batch
+    // once a unified cache holds other sequences.
+    const int32_t nq = args.part != 0 && i1*Q + Q > args.ne31 ? args.ne31 - i1*Q : Q;
+
+    char res = i0*C + C > args.ne30 || (i1*Q + Q > args.ne31 && (args.part == 0 || nq <= 0)) ? 1 : 0;
 
     device const half * mask_src = (device const half *) (mask + (i1*Q)*args.nb31 + i2*args.nb32 + i3*args.nb33) + i0*C + tiisg;
 
@@ -152,9 +158,11 @@ kernel void kernel_flash_attn_ext_blk(
         half mmax = -MAXHALF;
 
         FOR_UNROLL (short j = 0; j < Q; ++j) {
-            FOR_UNROLL (short ii = 0; ii < C/NW; ++ii) {
-                mmin = min(mmin, mask_src[ii*NW]);
-                mmax = max(mmax, mask_src[ii*NW]);
+            if (j < nq) {
+                FOR_UNROLL (short ii = 0; ii < C/NW; ++ii) {
+                    mmin = min(mmin, mask_src[ii*NW]);
+                    mmax = max(mmax, mask_src[ii*NW]);
+                }
             }
 
             mask_src += args.nb31/2;
@@ -164,7 +172,8 @@ kernel void kernel_flash_attn_ext_blk(
         mmax = simd_max(mmax);
 
         if (mmax > -MAXHALF) {
-            if (mmin == 0.0 && mmax == 0.0) {
+            // a partial tile keeps the masked path (1) it always took
+            if (mmin == 0.0 && mmax == 0.0 && nq == Q) {
                 res = 2;
             } else {
                 res = 1;

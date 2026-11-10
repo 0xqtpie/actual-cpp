@@ -2017,8 +2017,8 @@ static int ggml_metal_fa_tens_env(void) {
 // One masked, GQA problem per head size: 40 query rows (a full and a partial 32-row block), 4 query heads on 2 KV
 // heads, 192 keys in three 64-key chunks whose K grows chunk by chunk (each chunk raises the row max, so a missing
 // O/S rescale shows), and a causal mask offset by 64 keys, so block (rows 0-31) x (chunk 0, 1, 2) is all-zero,
-// mixed and fully masked (blk map 2, 1, 0). The mask has exactly 40 rows: the partial row block must be classified
-// 1 without reading past them. The output must match a double-precision reference with f16-rounded Q.
+// mixed and fully masked (blk map 2, 1, 0). The mask has exactly 40 rows: the partial row block is scanned over
+// them without reading past them (blk map 1, 1, 0: a partial block never takes the all-zero path). The output must match a double-precision reference with f16-rounded Q.
 static bool ggml_metal_fa_tens_self_test(ggml_metal_device_t dev, int var, int dk) {
     enum { NQ = 40, NH = 4, NKVH = 2, NKV = 192, QT = OP_FLASH_ATTN_EXT_TENS_NQPTG, C = OP_FLASH_ATTN_EXT_NCPSG };
     const int nblk1 = (NQ  + QT - 1)/QT;
@@ -2097,6 +2097,7 @@ static bool ggml_metal_fa_tens_self_test(ggml_metal_device_t dev, int var, int d
         /*.nb31 =*/ NKV*sizeof(ggml_fp16_t),
         /*.nb32 =*/ NKV*NQ*sizeof(ggml_fp16_t),
         /*.nb33 =*/ NKV*NQ*sizeof(ggml_fp16_t),
+        /*.part =*/ 1,
     };
     const ggml_metal_kargs_flash_attn_ext at = {
         /*.ne01          =*/ NQ,
@@ -2167,11 +2168,11 @@ static bool ggml_metal_fa_tens_self_test(ggml_metal_device_t dev, int var, int d
     }
 
     if (ok) {
-        static const char blk_exp[] = { 2, 1, 0, 1, 1, 1 };
+        static const char blk_exp[] = { 2, 1, 0, 1, 1, 0 };
         const char * blk = (const char *) bb.contents;
         const bool blk_ok = memcmp(blk, blk_exp, sizeof(blk_exp)) == 0;
         if (!blk_ok) {
-            GGML_LOG_WARN("%s: dk %d: blk map %d %d %d / %d %d %d, expected 2 1 0 / 1 1 1\n", __func__, dk,
+            GGML_LOG_WARN("%s: dk %d: blk map %d %d %d / %d %d %d, expected 2 1 0 / 1 1 0\n", __func__, dk,
                     blk[0], blk[1], blk[2], blk[3], blk[4], blk[5]);
         }
 

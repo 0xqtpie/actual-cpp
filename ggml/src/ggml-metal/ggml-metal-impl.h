@@ -404,6 +404,7 @@ typedef struct {
     uint64_t nb31;
     uint64_t nb32;
     uint64_t nb33;
+    int32_t  part; // scan the rows of a last, partial query tile (0 = mark all of its blocks as not masked)
 } ggml_metal_kargs_flash_attn_ext_blk;
 
 typedef struct {
