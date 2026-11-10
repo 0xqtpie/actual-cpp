@@ -2341,6 +2341,21 @@ void common_prompt_checkpoint::clear() {
 // buffers at least one huge page in size are huge-page aligned so the kernel can back them with 2 MiB pages
 static constexpr size_t COMMON_STATE_HUGE_PAGE = 2u << 20;
 
+#if defined(__linux__)
+// MADV_POPULATE_WRITE needs Linux 5.14; older kernels and headers get one write per 4 KiB page
+static void common_state_prefault(void * ptr, size_t size) {
+#if defined(MADV_POPULATE_WRITE)
+    if (madvise(ptr, size, MADV_POPULATE_WRITE) == 0) {
+        return;
+    }
+#endif
+    volatile uint8_t * b = (volatile uint8_t *) ptr;
+    for (size_t i = 0; i < size; i += 4096) {
+        b[i] = 0;
+    }
+}
+#endif
+
 void * common_state_alloc(size_t size) {
     if (size == 0) {
         size = 1;
@@ -2352,6 +2367,9 @@ void * common_state_alloc(size_t size) {
             return nullptr;
         }
         madvise(p, size, MADV_HUGEPAGE); // advisory: without THP the buffer still works on 4 KiB pages
+        // fault the pages in on the CPU before the device copy: a CUDA copy into pageable memory that is not yet
+        // backed pays the fault inside the driver (~0.4 GB/s on GB10, against ~50 GB/s into resident huge pages)
+        common_state_prefault(p, size);
         return p;
     }
 #endif
