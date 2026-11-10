@@ -3065,8 +3065,9 @@ static int ggml_metal_q4kt_type_mode(ggml_type type) {
 
 // a pure function of type, shape, stride and view offset: allocation (scratch) and dispatch must agree.
 // ne00 <= 32768: the conversion holds a token row in registers.
-// ne00 >= 64 and ne11 >= 64 keep the op on the shapes where ggml_metal_op_mul_mat takes kernel_mul_mm
-// (ggml_metal_op_mul_mat_use_mm; not mul_mv / few-row MMA), the path this one is bitwise equal to.
+// ne00 >= 64 and ne11 >= ggml_metal_q4kt_min_ne11() (>= 9) keep the op on the shapes where ggml_metal_op_mul_mat takes
+// kernel_mul_mm (ggml_metal_op_mul_mat_use_mm; not mul_mv), the path this one is bitwise equal to; the few-row MMA is
+// dispatched before this path and keeps its rows.
 // src0 views stay on kernel_mul_mm: test_mul_mat_q4kt_exact compares the two paths through one.
 static bool ggml_metal_op_mul_mat_q4kt_eligible(const ggml_tensor * op) {
     if (op->op != GGML_OP_MUL_MAT || op->view_src != nullptr || !ggml_metal_q4kt_type_on(op->src[0]->type)) {
@@ -3077,9 +3078,9 @@ static bool ggml_metal_op_mul_mat_q4kt_eligible(const ggml_tensor * op) {
     return src0->view_src == nullptr &&
         src1->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
         src0->ne[0] % ggml_blck_size(src0->type) == 0 && src0->ne[0] >= 64 && src0->ne[0] <= 32768 &&
-        src0->ne[1] % 64 == 0 &&
+        (src0->ne[1] % 64 == 0 || (src1->ne[1] < 64 && src0->ne[1] % 16 == 0)) &&
         src0->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
-        src1->ne[1] >= 64 &&
+        src1->ne[1] >= ggml_metal_q4kt_min_ne11() &&
         src0->nb[0] == ggml_type_size(src0->type) && src0->nb[1] % ggml_metal_q4kt_src0_align(src0->type) == 0 &&
         src1->nb[0] == sizeof(float) && src1->nb[1] % 16 == 0 && src1->view_offs % 16 == 0 &&
         ggml_is_contiguous(op);
@@ -3172,7 +3173,8 @@ static int ggml_metal_op_mul_mat_q4kt(ggml_metal_op_t ctx, int idx) {
     };
 
     {
-        auto pipeline = ggml_metal_library_get_pipeline_cvt_q4kt(lib);
+        // under 64 rows these ops were kernel_mul_mm's, whose results the exact conversion reproduces bit for bit
+        auto pipeline = ggml_metal_library_get_pipeline_cvt_q4kt(lib, M < 64);
 
         ggml_metal_encoder_set_pipeline(enc, pipeline);
         ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
@@ -3190,7 +3192,9 @@ static int ggml_metal_op_mul_mat_q4kt(ggml_metal_op_t ctx, int idx) {
     ggml_metal_op_concurrency_reset(ctx);
 
     {
-        auto pipeline = ggml_metal_library_get_pipeline_mul_mm_q4kt(lib, op->src[0]->type);
+        // one token tile per op up to 64 tokens: a 128-token tile would pad a 32-token op four times over
+        const int nb = M <= 32 ? 32 : M <= 64 ? 64 : 128;
+        auto pipeline = ggml_metal_library_get_pipeline_mul_mm_q4kt(lib, op->src[0]->type, nb);
 
         ggml_metal_encoder_set_pipeline(enc, pipeline);
         ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
@@ -3203,7 +3207,7 @@ static int ggml_metal_op_mul_mat_q4kt(ggml_metal_op_t ctx, int idx) {
 
         ggml_metal_encoder_set_threadgroup_memory_size(enc, pipeline.smem, 0);
 
-        ggml_metal_encoder_dispatch_threadgroups(enc, (M + pipeline.nr1 - 1)/pipeline.nr1, N/pipeline.nr0, 1, 32, pipeline.nsg, 1);
+        ggml_metal_encoder_dispatch_threadgroups(enc, (M + pipeline.nr1 - 1)/pipeline.nr1, (N + pipeline.nr0 - 1)/pipeline.nr0, 1, 32, pipeline.nsg, 1);
     }
 
     return 1;

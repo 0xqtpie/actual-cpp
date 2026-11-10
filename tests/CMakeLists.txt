@@ -629,6 +629,10 @@ if (GGML_METAL)
     llama_test(test-backend-ops NAME test-backend-ops-metal-kq-exact
                ARGS test -b MTL0 -o MUL_MAT -p "type_a=q(4_K|6_K|8_0)")
     set_tests_properties(test-backend-ops-metal-kq-exact PROPERTIES ENVIRONMENT GGML_METAL_Q4KT_EXACT=1)
+    # ops of 17..63 tokens take the tensor GEMM by default; keep kernel_mul_mm covered for them on tensor-API devices
+    llama_test(test-backend-ops NAME test-backend-ops-metal-kq-min64
+               ARGS test -b MTL0 -o MUL_MAT -p "type_a=q(4_K|6_K|8_0)")
+    set_tests_properties(test-backend-ops-metal-kq-min64 PROPERTIES ENVIRONMENT GGML_METAL_Q4KT_MIN_NE11=64)
     # prefill flash attention runs on the tensor API by default; keep the simdgroup kernel covered for f16 K/V
     llama_test(test-backend-ops NAME test-backend-ops-metal-fa-off
                ARGS test -b MTL0 -o FLASH_ATTN_EXT -p "type_K=f16")

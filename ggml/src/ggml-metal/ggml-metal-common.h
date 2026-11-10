@@ -69,6 +69,9 @@ int ggml_metal_q4kt_mode(void);
 // (bitwise to kernel_mul_mm); 0 (default when unset) = only rows with |x| >= 2^40 or non-finite values
 int ggml_metal_q4kt_exact(void);
 
+// GGML_METAL_Q4KT_MIN_NE11: fewest src1 rows of the Q4_K/Q6_K/Q8_0 tensor GEMM (9..64, default 17)
+int64_t ggml_metal_q4kt_min_ne11(void);
+
 // GGML_METAL_Q8_0_TENSOR: 0 = off, 1 (default when unset) = Q8_0 f16 tensor-op GEMM (the Q4_K/Q6_K one with a Q8_0 decoder) where the
 // device passed its self-test, 2 = as 1, and abort when an eligible MUL_MAT does not take that path. An op the int8
 // Q8_0 GEMM takes (GGML_METAL_Q8_0_INT8) stays there.

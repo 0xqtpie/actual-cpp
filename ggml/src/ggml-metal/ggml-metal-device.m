@@ -1671,6 +1671,8 @@ static void ggml_metal_device_init_q8i(ggml_metal_device_t dev) {
 // f16-overflowing/subnormal row 7 is not refused (it still runs f32 with its tile), and tile 1 gets a copy of it,
 // row 133, which runs the half operand: its finite outputs must stay within 2^-20 of the row's largest finite
 // |output| of kernel_mul_mm, every other output bitwise equal.
+// The 32- and 64-token tiles (ops of 17..64 tokens) then run the same problem from the exact conversion and must
+// match bitwise everywhere, the 64-token one with a 48-row last weight tile.
 static bool ggml_metal_q4kt_self_test(ggml_metal_device_t dev, ggml_metal_library_t lib, enum ggml_type type) {
     enum { M = 328, N = 192, K = 512 };
     const int bs   = type == GGML_TYPE_Q4_K ? 144 : type == GGML_TYPE_Q6_K ? 210 : 34;
@@ -1687,9 +1689,13 @@ static bool ggml_metal_q4kt_self_test(ggml_metal_device_t dev, ggml_metal_librar
     td.op = GGML_OP_MUL_MAT; td.src[0] = &t0; td.src[1] = &t1;
 
     struct ggml_metal_pipeline_with_params pr = ggml_metal_library_get_pipeline_mul_mm(dev->library, &td);
-    struct ggml_metal_pipeline_with_params pc = ggml_metal_library_get_pipeline_cvt_q4kt(lib);
-    struct ggml_metal_pipeline_with_params pm = ggml_metal_library_get_pipeline_mul_mm_q4kt(lib, type);
-    if (!pr.pipeline || !pc.pipeline || !pm.pipeline) {
+    struct ggml_metal_pipeline_with_params pc = ggml_metal_library_get_pipeline_cvt_q4kt(lib, false);
+    struct ggml_metal_pipeline_with_params pm = ggml_metal_library_get_pipeline_mul_mm_q4kt(lib, type, 128);
+    // the tiles of ops under 64 tokens (32 tokens) and of 33..64 tokens (64 tokens), which run the exact conversion
+    struct ggml_metal_pipeline_with_params pce  = ggml_metal_library_get_pipeline_cvt_q4kt(lib, true);
+    struct ggml_metal_pipeline_with_params pm32 = ggml_metal_library_get_pipeline_mul_mm_q4kt(lib, type, 32);
+    struct ggml_metal_pipeline_with_params pm64 = ggml_metal_library_get_pipeline_mul_mm_q4kt(lib, type, 64);
+    if (!pr.pipeline || !pc.pipeline || !pm.pipeline || !pce.pipeline || !pm32.pipeline || !pm64.pipeline) {
         return false;
     }
     if ((int) pm.pipeline->obj.maxTotalThreadsPerThreadgroup < 32*pm.nsg || (size_t) pm.smem > dev->props.max_theadgroup_memory_size ||
@@ -1707,6 +1713,12 @@ static bool ggml_metal_q4kt_self_test(ggml_metal_device_t dev, ggml_metal_librar
     id<MTLBuffer> bxf = [dev->mtl_device newBufferWithLength:M*sizeof(int32_t) options:MTLResourceStorageModeShared];
     id<MTLBuffer> byr = [dev->mtl_device newBufferWithLength:M*N*sizeof(float) options:MTLResourceStorageModeShared];
     id<MTLBuffer> byc = [dev->mtl_device newBufferWithLength:M*N*sizeof(float) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bxe = [dev->mtl_device newBufferWithLength:M*K*2             options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bes = [dev->mtl_device newBufferWithLength:M*sizeof(float)   options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bef = [dev->mtl_device newBufferWithLength:M*sizeof(int32_t) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> by32 = [dev->mtl_device newBufferWithLength:M*N*sizeof(float) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> by64 = [dev->mtl_device newBufferWithLength:M*N*sizeof(float) options:MTLResourceStorageModeShared];
+    memset(by64.contents, 0, M*N*sizeof(float));
 
     uint8_t * w = (uint8_t *) bw.contents;
     float   * x = (float   *) bx.contents;
@@ -1802,6 +1814,11 @@ static bool ggml_metal_q4kt_self_test(ggml_metal_device_t dev, ggml_metal_librar
         /*.nb01 =*/ (uint64_t) nb01,
         /*.nb11 =*/ K*sizeof(float),
     };
+    // the 64-token tile also gets weight rows that are not a multiple of 64 (N_PART % 64 == 48, as the 48-row
+    // projections under 64 tokens): its last weight tile must store 48 rows and leave the rest of dst alone
+    enum { N_PART = N - 16 };
+    ggml_metal_kargs_mul_mm_q8i ap = ac;
+    ap.ne01 = N_PART;
 
     bool ok = false;
     @autoreleasepool {
@@ -1836,7 +1853,33 @@ static bool ggml_metal_q4kt_self_test(ggml_metal_device_t dev, ggml_metal_librar
         [enc setBuffer:bxf offset:0 atIndex:5];
         [enc setBuffer:byc offset:0 atIndex:6];
         [enc setThreadgroupMemoryLength:pm.smem atIndex:0];
-        [enc dispatchThreadgroups:MTLSizeMake((M + pm.nr1 - 1)/pm.nr1, N/pm.nr0, 1) threadsPerThreadgroup:MTLSizeMake(32, pm.nsg, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake((M + pm.nr1 - 1)/pm.nr1, (N + pm.nr0 - 1)/pm.nr0, 1) threadsPerThreadgroup:MTLSizeMake(32, pm.nsg, 1)];
+
+        [enc setComputePipelineState:pce.pipeline->obj];
+        [enc setBytes:&ac length:sizeof(ac) atIndex:0];
+        [enc setBuffer:bx  offset:0 atIndex:1];
+        [enc setBuffer:bxe offset:0 atIndex:2];
+        [enc setBuffer:bes offset:0 atIndex:3];
+        [enc setBuffer:bef offset:0 atIndex:4];
+        [enc setThreadgroupMemoryLength:pce.smem atIndex:0];
+        [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(32*pce.nsg, 1, 1)];
+
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+        for (int v = 0; v < 2; ++v) {
+            const struct ggml_metal_pipeline_with_params pv = v == 0 ? pm32 : pm64;
+            const int nv = v == 0 ? N : N_PART;
+            [enc setComputePipelineState:pv.pipeline->obj];
+            [enc setBytes:(v == 0 ? &ac : &ap) length:sizeof(ac) atIndex:0];
+            [enc setBuffer:bw  offset:0 atIndex:1];
+            [enc setBuffer:bx  offset:0 atIndex:2];
+            [enc setBuffer:bxe offset:0 atIndex:3];
+            [enc setBuffer:bes offset:0 atIndex:4];
+            [enc setBuffer:bef offset:0 atIndex:5];
+            [enc setBuffer:(v == 0 ? by32 : by64) offset:0 atIndex:6];
+            [enc setThreadgroupMemoryLength:pv.smem atIndex:0];
+            [enc dispatchThreadgroups:MTLSizeMake((M + pv.nr1 - 1)/pv.nr1, (nv + pv.nr0 - 1)/pv.nr0, 1) threadsPerThreadgroup:MTLSizeMake(32, pv.nsg, 1)];
+        }
 
         [enc endEncoding];
         [cmd commit];
@@ -1880,9 +1923,25 @@ static bool ggml_metal_q4kt_self_test(ggml_metal_device_t dev, ggml_metal_librar
                 n_bad++;
             }
         }
-        GGML_LOG_INFO("%s: %s: %d/%d outputs bitwise equal to kernel_mul_mm, %d/%d fallback flags as expected\n", __func__,
-                ggml_type_name(type), M*N - n_bad, M*N, M - n_flag_bad, M);
-        ok = n_bad == 0 && n_flag_bad == 0;
+        // the 32- and 64-token tiles with the exact conversion: every output bitwise equal, and nothing stored past
+        // the 64-token run's N_PART weight rows
+        const float * y32 = (const float *) by32.contents;
+        const float * y64 = (const float *) by64.contents;
+        int n_bad_tile = 0;
+        for (int i = 0; i < M*N; ++i) {
+            const bool bad32 = memcmp(&yr[i], &y32[i], sizeof(float)) != 0;
+            const bool bad64 = i%N < N_PART ? memcmp(&yr[i], &y64[i], sizeof(float)) != 0 : memcmp(&y64[i], &(uint32_t){ 0 }, sizeof(float)) != 0;
+            if (bad32 || bad64) {
+                if (n_bad_tile < 4) {
+                    GGML_LOG_WARN("%s: %s: token %d row %d: kernel_mul_mm %.9g, 32-token tile %.9g, 64-token tile %.9g\n", __func__,
+                            ggml_type_name(type), i/N, i%N, (double) yr[i], (double) y32[i], (double) y64[i]);
+                }
+                n_bad_tile++;
+            }
+        }
+        GGML_LOG_INFO("%s: %s: %d/%d outputs bitwise equal to kernel_mul_mm, %d/%d fallback flags as expected, %d mismatches on the 32- and 64-token tiles\n", __func__,
+                ggml_type_name(type), M*N - n_bad, M*N, M - n_flag_bad, M, n_bad_tile);
+        ok = n_bad == 0 && n_flag_bad == 0 && n_bad_tile == 0;
     } else {
         GGML_LOG_WARN("%s: %s: command buffer failed\n", __func__, ggml_type_name(type));
     }
@@ -1894,6 +1953,11 @@ static bool ggml_metal_q4kt_self_test(ggml_metal_device_t dev, ggml_metal_librar
     [bxf release];
     [byr release];
     [byc release];
+    [bxe release];
+    [bes release];
+    [bef release];
+    [by32 release];
+    [by64 release];
 
     return ok;
 }

@@ -135,6 +135,25 @@ int ggml_metal_q8t_mode(void) {
     return mode;
 }
 
+// GGML_METAL_Q4KT_MIN_NE11: the fewest src1 rows the tensor GEMM takes (decimal 9..64, default 17); below 64 the
+// activations always take the exact conversion, so those ops stay bitwise to kernel_mul_mm
+int64_t ggml_metal_q4kt_min_ne11(void) {
+    static const int64_t v = [] {
+        const char * e = getenv("GGML_METAL_Q4KT_MIN_NE11");
+        if (e == nullptr || e[0] == '\0') {
+            return (int64_t) 17;
+        }
+        char * end = nullptr;
+        const long n = strtol(e, &end, 10);
+        if (*end != '\0' || n < 9 || n > 64) {
+            GGML_LOG_WARN("%s: ignoring GGML_METAL_Q4KT_MIN_NE11='%s' (decimal 9..64), using 17\n", __func__, e);
+            return (int64_t) 17;
+        }
+        return (int64_t) n;
+    }();
+    return v;
+}
+
 // GGML_METAL_Q4KT_EXACT=1: the tensor GEMM hands every row the scaled half operand cannot hold exactly to the f32
 // operand (bitwise to kernel_mul_mm); unset or 0: only rows with |x| >= 2^40 or non-finite values
 int ggml_metal_q4kt_exact(void) {

@@ -177,15 +177,17 @@ static inline void q4kt_dec16_q8_0(device const char * blk, int kc, threadgroup 
 #define Q4KT_NRA 64    // weight rows per threadgroup
 #define Q4KT_NRB 128   // tokens per threadgroup
 #define Q4KT_NSG 4
-#define Q4KT_CAP (Q4KT_NRA*Q4KT_NRB/(32*Q4KT_NSG))   // destination elements per thread
+#define Q4KT_CAP(NB) (Q4KT_NRA*(NB)/(32*Q4KT_NSG))   // destination elements per thread
 
 typedef tensor<device      half,  dextents<int32_t, 2>, tensor_inline> q4kt_tb_t;
 typedef tensor<device      float, dextents<int32_t, 2>, tensor_inline> q4kt_tbf_t;
 typedef tensor<threadgroup half,  dextents<int32_t, 2>, tensor_inline> q4kt_ta_t;
 
 // src1: the f32 activations; xh, xs, xf: kernel_cvt_q4kt's output. dst: [ne11][ne0] f32.
-// Requires ne01 % 64 == 0 and ne00 % 256 == 0 (Q4_K, Q6_K) or ne00 % 32 == 0 (Q8_0).
-template <int QT>
+// Requires ne00 % 256 == 0 (Q4_K, Q6_K) or ne00 % 32 == 0 (Q8_0). The last weight tile of an op whose ne01 is not a
+// multiple of 64 repeats the last row and stores only the rows that exist (the host allows that under 64 tokens).
+// NB: tokens per threadgroup (Q4KT_NRB; 32 or 64 for ops under 64 tokens, the tile kernel_mul_mm uses is 32).
+template <int QT, int NB>
 kernel void kernel_mul_mm_q4kt(
         constant ggml_metal_kargs_mul_mm_q8i & args,
         device const char  * src0,
@@ -198,7 +200,7 @@ kernel void kernel_mul_mm_q4kt(
         uint3  tgpig [[threadgroup_position_in_grid]],
         ushort tid   [[thread_index_in_threadgroup]],
         ushort sg    [[simdgroup_index_in_threadgroup]]) {
-    constexpr int NRA = Q4KT_NRA, NRB = Q4KT_NRB, NT = 32*Q4KT_NSG;
+    constexpr int NRA = Q4KT_NRA, NRB = NB, NT = 32*Q4KT_NSG;
     constexpr int STAGE = NRA*32*sizeof(half);
     constexpr int BS = QT == 0 ? 144 : QT == 1 ? 210 : 34;   // block_q4_K / block_q6_K / block_q8_0 bytes
     constexpr int QK = QT == 2 ? 32 : 256;                   // weights per block
@@ -209,7 +211,7 @@ kernel void kernel_mul_mm_q4kt(
     // does any of this tile's tokens need the f32 operand?
     threadgroup int * sflag = (threadgroup int *) (shmem + 2*STAGE);
     {
-        const bool f = simd_any(xf[min(rb + (int) tid, M - 1)] != 0);
+        const bool f = simd_any(xf[min(rb + min((int) tid, NRB - 1), M - 1)] != 0);
         if (tid % 32 == 0) {
             sflag[sg] = f;
         }
@@ -222,7 +224,8 @@ kernel void kernel_mul_mm_q4kt(
         threadgroup half * sa = (threadgroup half *) (shmem + buf*STAGE);
         FOR_UNROLL (int w = tid; w < NRA*2; w += NT) {
             const int row = w/2, kc = w%2;
-            device const char * blk = src0 + (uint64_t) args.nb01*(ra + row) + BS*(k0/QK);
+            // rows past ne01 (a tile of an op whose ne01 is not a multiple of 64) repeat the last row; they are not stored
+            device const char * blk = src0 + (uint64_t) args.nb01*min(ra + row, args.ne01 - 1) + BS*(k0/QK);
             if (QT == 0) {
                 q4kt_dec16_q4_K(blk, (k0/32)%8, kc, sa + row*32 + 16*kc);
             } else if (QT == 1) {
@@ -243,7 +246,7 @@ kernel void kernel_mul_mm_q4kt(
 
     // the tile origin in 64-bit and a tile-sized tensor: a slice's byte offset is int32 and wraps past 2 GiB of output
     // (the Qwen3.8 output head at ubatch 4096: 248320 x 4096 f32), as in kernel_mul_mm
-    auto tD = tensor(dst + (uint64_t) rb*args.ne0 + ra, dextents<int32_t, 2>(NRA, min(NRB, M - rb)), array<int, 2>({1, args.ne0}));
+    auto tD = tensor(dst + (uint64_t) rb*args.ne0 + ra, dextents<int32_t, 2>(min(NRA, args.ne01 - ra), min(NRB, M - rb)), array<int, 2>({1, args.ne0}));
     const int S = K/32;
 
     if (!use_f32) {
@@ -259,10 +262,10 @@ kernel void kernel_mul_mm_q4kt(
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
         // undo the per-token scale 2^s (exact). The loop must be unrolled: a runtime index into the cooperative
-        // tensor moves the whole accumulator out of registers (-25% on the GEMM). Elements past Q4KT_CAP would
+        // tensor moves the whole accumulator out of registers (-25% on the GEMM). Elements past Q4KT_CAP(NB) would
         // stay scaled, which the device self-test would catch.
         const int cap = cT.get_capacity();
-        FOR_UNROLL (uint16_t i = 0; i < Q4KT_CAP; i++) {
+        FOR_UNROLL (uint16_t i = 0; i < Q4KT_CAP(NB); i++) {
             if (i < cap && cT.is_valid_element(i)) {
                 const auto ix = cT.get_multidimensional_index(i);
                 cT[i] *= xs[min(rb + (int) ix[1], M - 1)];
@@ -287,10 +290,16 @@ kernel void kernel_mul_mm_q4kt(
     }
 }
 
-typedef decltype(kernel_mul_mm_q4kt<0>) kernel_mul_mm_q4kt_t;
+typedef decltype(kernel_mul_mm_q4kt<0, Q4KT_NRB>) kernel_mul_mm_q4kt_t;
 
-template [[host_name("kernel_mul_mm_q4kt_q4_K")]] kernel kernel_mul_mm_q4kt_t kernel_mul_mm_q4kt<0>;
-template [[host_name("kernel_mul_mm_q4kt_q6_K")]] kernel kernel_mul_mm_q4kt_t kernel_mul_mm_q4kt<1>;
-template [[host_name("kernel_mul_mm_q4kt_q8_0")]] kernel kernel_mul_mm_q4kt_t kernel_mul_mm_q4kt<2>;
+template [[host_name("kernel_mul_mm_q4kt_q4_K")]] kernel kernel_mul_mm_q4kt_t kernel_mul_mm_q4kt<0, Q4KT_NRB>;
+template [[host_name("kernel_mul_mm_q4kt_q6_K")]] kernel kernel_mul_mm_q4kt_t kernel_mul_mm_q4kt<1, Q4KT_NRB>;
+template [[host_name("kernel_mul_mm_q4kt_q8_0")]] kernel kernel_mul_mm_q4kt_t kernel_mul_mm_q4kt<2, Q4KT_NRB>;
+template [[host_name("kernel_mul_mm_q4kt_q4_K_32")]] kernel kernel_mul_mm_q4kt_t kernel_mul_mm_q4kt<0, 32>;
+template [[host_name("kernel_mul_mm_q4kt_q6_K_32")]] kernel kernel_mul_mm_q4kt_t kernel_mul_mm_q4kt<1, 32>;
+template [[host_name("kernel_mul_mm_q4kt_q8_0_32")]] kernel kernel_mul_mm_q4kt_t kernel_mul_mm_q4kt<2, 32>;
+template [[host_name("kernel_mul_mm_q4kt_q4_K_64")]] kernel kernel_mul_mm_q4kt_t kernel_mul_mm_q4kt<0, 64>;
+template [[host_name("kernel_mul_mm_q4kt_q6_K_64")]] kernel kernel_mul_mm_q4kt_t kernel_mul_mm_q4kt<1, 64>;
+template [[host_name("kernel_mul_mm_q4kt_q8_0_64")]] kernel kernel_mul_mm_q4kt_t kernel_mul_mm_q4kt<2, 64>;
 
 #endif

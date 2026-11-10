@@ -1065,9 +1065,12 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_q8_0_i8_s
     return res;
 }
 
-ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_q4kt(ggml_metal_library_t lib, ggml_type type) {
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_q4kt(ggml_metal_library_t lib, ggml_type type, int nb) {
     GGML_ASSERT(type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q8_0);
-    const char * name = type == GGML_TYPE_Q4_K ? "kernel_mul_mm_q4kt_q4_K" : type == GGML_TYPE_Q6_K ? "kernel_mul_mm_q4kt_q6_K" : "kernel_mul_mm_q4kt_q8_0";
+    GGML_ASSERT(nb == 32 || nb == 64 || nb == 128);
+    char name[64];
+    snprintf(name, sizeof(name), "kernel_mul_mm_q4kt_%s%s", type == GGML_TYPE_Q4_K ? "q4_K" : type == GGML_TYPE_Q6_K ? "q6_K" : "q8_0",
+            nb == 32 ? "_32" : nb == 64 ? "_64" : "");
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
@@ -1076,15 +1079,15 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_q4kt(ggml
 
     // double-buffered half weight tile [2][64][32] + 4 tile flags; activations are read from device
     res.nr0  = 64;
-    res.nr1  = 128;
+    res.nr1  = nb;
     res.nsg  = 4;
     res.smem = 2*64*32*sizeof(ggml_fp16_t) + 16;
 
     return res;
 }
 
-ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_cvt_q4kt(ggml_metal_library_t lib) {
-    const char * name = ggml_metal_q4kt_exact() != 0 ? "kernel_cvt_q4kt_exact" : "kernel_cvt_q4kt";
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_cvt_q4kt(ggml_metal_library_t lib, bool exact) {
+    const char * name = exact || ggml_metal_q4kt_exact() != 0 ? "kernel_cvt_q4kt_exact" : "kernel_cvt_q4kt";
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {

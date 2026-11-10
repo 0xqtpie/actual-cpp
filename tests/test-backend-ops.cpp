@@ -5729,9 +5729,15 @@ struct test_mul_mat_kq_paths : public test_case {
     // bit (NaN and Inf included: kernel_mul_mm's own results are not finite on them, so they stay out of the CPU
     // comparison). huge: |x| ~ 2^114 next to weights ~ 3e4 (the products overflow f32); far: 2^70 next to values of
     // ~2^-100 that a 2^-55 scale would flush to zero, with the 2^70 column weighted 0. Tokens 128.. are ordinary rows.
-    bool large_rows_bitwise(ggml_backend_t backend, bool huge) {
-        const int64_t nt = 256;
-        std::mt19937 rng(huge ? 5 : 6);
+    // sub (ops under 64 tokens, which must take the exact conversion): this case's n tokens, each 60000 in the column
+    // weighted 0 next to values of ~2^-16, which a half holds only as rounded subnormals; the default conversion
+    // would keep the half operand and change every output.
+    enum rows_kind { ROWS_HUGE, ROWS_FAR, ROWS_SUB };
+
+    bool large_rows_bitwise(ggml_backend_t backend, rows_kind kind) {
+        const bool huge = kind == ROWS_HUGE;
+        const int64_t nt = kind == ROWS_SUB ? n : 256;
+        std::mt19937 rng(huge ? 5 : kind == ROWS_FAR ? 6 : 7);
         std::uniform_real_distribution<float> u(-1.0f, 1.0f);
         auto pow2 = [&](int e) { const float v = std::ldexp(1.0f + 0.5f*(u(rng) + 1.0f)*0.999f, e); return rng() & 1 ? -v : v; };
 
@@ -5743,7 +5749,8 @@ struct test_mul_mat_kq_paths : public test_case {
         }
         for (int64_t t = 0; t < nt; t++) {
             for (int64_t i = 0; i < k; i++) {
-                x[t*k + i] = t >= 128 ? u(rng) : huge ? pow2(114) : i == 0 ? std::ldexp(1.0f, 70) : pow2(-100);
+                x[t*k + i] = kind == ROWS_SUB ? (i == 0 ? 60000.0f : pow2(-16)) :
+                             t >= 128 ? u(rng) : huge ? pow2(114) : i == 0 ? std::ldexp(1.0f, 70) : pow2(-100);
             }
         }
 
@@ -5772,7 +5779,7 @@ struct test_mul_mat_kq_paths : public test_case {
         for (size_t i = 0; i < o1.size(); i++) {
             if (memcmp(&o1[i], &o2[i], sizeof(float)) != 0) {
                 if (n_diff == 0) {
-                    printf("[%s rows: token %d row %d: %g vs kernel_mul_mm %g] ", huge ? "2^114" : "2^70", (int) (i/m), (int) (i%m), (double) o1[i], (double) o2[i]);
+                    printf("[%s rows: token %d row %d: %g vs kernel_mul_mm %g] ", huge ? "2^114" : kind == ROWS_FAR ? "2^70" : "subnormal-half", (int) (i/m), (int) (i%m), (double) o1[i], (double) o2[i]);
                 }
                 n_diff++;
             }
@@ -5791,18 +5798,20 @@ struct test_mul_mat_kq_paths : public test_case {
         if (!is_metal(backend)) {
             return true;
         }
-        const bool ok_huge = large_rows_bitwise(backend, true);
-        const bool ok_far  = large_rows_bitwise(backend, false);
-        return ok_huge && ok_far;
+        const bool ok_huge = large_rows_bitwise(backend, ROWS_HUGE);
+        const bool ok_far  = large_rows_bitwise(backend, ROWS_FAR);
+        const bool ok_sub  = n >= 64 || large_rows_bitwise(backend, ROWS_SUB);
+        return ok_huge && ok_far && ok_sub;
     }
 
-    // max |a - b|: any nonzero output fails on Metal. Unless GGML_METAL_Q4KT_EXACT=1, tokens < 64 (whose small
+    // max |a - b|: any nonzero output fails on Metal. An op under 64 tokens (this->n, not err's element count) always
+    // takes the exact conversion and gets no tolerance. From 64 tokens, unless GGML_METAL_Q4KT_EXACT=1, tokens < 64 (whose small
     // values the half operand rounds to f16 subnormals, each by at most 2^-25 next to a row maximum in [2^15, 2^16))
     // run the half operand; there the two paths may differ by the f32 accumulators' rounding, at most one ulp of
     // 2^18 (|output| < 2^18) per 32-wide K step, k*2^-10 in all, and only the excess over that counts.
     double err(const float * a, const float * b, size_t n) override {
         static const bool exact = getenv("GGML_METAL_Q4KT_EXACT") != nullptr && atoi(getenv("GGML_METAL_Q4KT_EXACT")) != 0;
-        const double tol_soft = exact ? 0.0 : std::ldexp((double) k, -10);
+        const double tol_soft = exact || this->n < 64 ? 0.0 : std::ldexp((double) k, -10);
         double e = 0.0;
         for (size_t i = 0; i < n; i++) {
             const double d = std::fabs(a[i] - b[i]);
@@ -5811,7 +5820,19 @@ struct test_mul_mat_kq_paths : public test_case {
         return e;
     }
 
-    std::pair<ggml_type, bool> metal_tensor_gemm() override { return { type_a, true }; }
+    // the fewest tokens the tensor GEMM takes, as the backend reads GGML_METAL_Q4KT_MIN_NE11 (decimal 9..64, else 17);
+    // below it the op must stay on kernel_mul_mm
+    static int64_t metal_min_tokens() {
+        const char * e = getenv("GGML_METAL_Q4KT_MIN_NE11");
+        if (e == nullptr || e[0] == '\0') {
+            return 17;
+        }
+        char * end = nullptr;
+        const long v = strtol(e, &end, 10);
+        return *end != '\0' || v < 9 || v > 64 ? 17 : v;
+    }
+
+    std::pair<ggml_type, bool> metal_tensor_gemm() override { return { type_a, n >= metal_min_tokens() }; }
 
     test_mul_mat_kq_paths(ggml_type type_a, int64_t m, int64_t n, int64_t k) : type_a(type_a), m(m), n(n), k(k) {}
 
@@ -13532,6 +13553,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat_kq_exact(type_a, 192, 512, 512));
         test_cases.emplace_back(new test_mul_mat_kq_paths(type_a, 192, 200, 1024));
         test_cases.emplace_back(new test_mul_mat_kq_paths(type_a, 512, 2085, 1024));
+        // 17-64 tokens: the 32- and 64-token tiles (GGML_METAL_Q4KT_MIN_NE11)
+        for (int64_t n : {17, 32, 33, 48, 64}) {
+            test_cases.emplace_back(new test_mul_mat_kq_paths(type_a, 192, n, 1024));
+        }
+        // weight rows not a multiple of 64 (the GDN alpha/beta projections: 48), below 64 tokens only
+        test_cases.emplace_back(new test_mul_mat_kq_paths(type_a, 48, 32, 1024));
+        test_cases.emplace_back(new test_mul_mat_kq_paths(type_a, 80, 48, 1024));
     }
     // Metal Q8_0 tensor GEMM (GGML_METAL_Q8_0_TENSOR): the Q8_0 shapes above (token tails at K = 17408, 320 rows,
     // the row-padded src1) plus its exactness against kernel_mul_mm, with K = 96 and 160 (not a multiple of 64:
@@ -13541,6 +13569,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_kq_paths(GGML_TYPE_Q8_0, 192, 200, 1024));
     test_cases.emplace_back(new test_mul_mat_kq_paths(GGML_TYPE_Q8_0, 512, 2085, 1024));
     test_cases.emplace_back(new test_mul_mat_kq_paths(GGML_TYPE_Q8_0, 128, 200, 160));
+    for (int64_t n : {17, 32, 33, 48, 64}) {
+        test_cases.emplace_back(new test_mul_mat_kq_paths(GGML_TYPE_Q8_0, 192, n, 1024));
+    }
+    test_cases.emplace_back(new test_mul_mat_kq_paths(GGML_TYPE_Q8_0, 48, 32, 1024));
+    test_cases.emplace_back(new test_mul_mat_kq_paths(GGML_TYPE_Q8_0, 80, 48, 1024));
     // K = 32: master never runs kernel_mul_mm below K = 64, so the tensor GEMM must not take it either
     test_cases.emplace_back(new test_mul_mat_kq_exact(GGML_TYPE_Q8_0, 128, 64, 32));
     // f32 output larger than 2 GiB (262144 x 2176): Q8_0 tensor GEMM tile stores past 2 GiB must not wrap
