@@ -482,7 +482,20 @@ bool ggml_metal_cpy_tensor_async(ggml_metal_t ctx_src, ggml_metal_t ctx_dst, con
 
         [cmd_buf retain];
 
-        ggml_metal_event_wait(ctx_dst, ev_cpy);
+        if (ggml_metal_device_get_queue(ctx_dst->dev) == queue) {
+            // Both contexts commit to the same serial queue, so whatever ctx_dst commits from here on already runs
+            // after the copy. A wait-for-event buffer would add nothing and is unsafe: it stays blocked behind all
+            // the work ctx_src still has in flight, and the driver fails a command buffer that is blocked for about
+            // 5 s with a GPU timeout, which puts ctx_dst in its error state. ctx_dst waits on the copy itself.
+            if (ctx_dst != ctx_src) {
+                [ctx_dst->cmd_bufs_ext addObject:cmd_buf];
+                ctx_dst->cmd_buf_last = cmd_buf;
+
+                [cmd_buf retain];
+            }
+        } else {
+            ggml_metal_event_wait(ctx_dst, ev_cpy);
+        }
 
         return true;
     }
@@ -781,6 +794,13 @@ void ggml_metal_event_record(ggml_metal_t ctx, ggml_metal_event_t ev) {
 }
 
 void ggml_metal_event_wait(ggml_metal_t ctx, ggml_metal_event_t ev) {
+    // A command buffer that waits for an event not yet signaled is failed by the driver with a GPU timeout after
+    // about 5 s, which a signal queued behind a long graph exceeds. Command buffers of one queue run in commit order,
+    // so a signal encoded on this queue is already ordered before anything this context commits from here on.
+    if (ggml_metal_event_signaled_on_queue(ev, ctx->dev)) {
+        return;
+    }
+
     @autoreleasepool {
         id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx->dev);
         id<MTLCommandBuffer> cmd_buf = [queue commandBuffer];

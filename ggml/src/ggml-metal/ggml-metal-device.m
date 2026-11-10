@@ -2542,6 +2542,8 @@ struct ggml_metal_event {
     void * obj; // id<MTLSharedEvent>
 
     atomic_int value;
+
+    _Atomic(void *) queue_signal; // id<MTLCommandQueue> of the latest signal
 };
 
 void ggml_metal_event_encode_signal(ggml_metal_event_t ev, ggml_metal_cmd_buf_t cmd_buf_raw) {
@@ -2550,6 +2552,16 @@ void ggml_metal_event_encode_signal(ggml_metal_event_t ev, ggml_metal_cmd_buf_t 
     id<MTLCommandBuffer> cmd_buf = (id<MTLCommandBuffer>) cmd_buf_raw;
 
     [cmd_buf encodeSignalEvent:event value:atomic_fetch_add_explicit(&ev->value, 1, memory_order_relaxed) + 1];
+
+    atomic_store_explicit(&ev->queue_signal, (void *) [cmd_buf commandQueue], memory_order_relaxed);
+}
+
+bool ggml_metal_event_signaled_on_queue(ggml_metal_event_t ev, ggml_metal_device_t dev) {
+    if (atomic_load_explicit(&ev->value, memory_order_relaxed) == 0) {
+        return true;
+    }
+
+    return atomic_load_explicit(&ev->queue_signal, memory_order_relaxed) == (void *) dev->mtl_queue;
 }
 
 void ggml_metal_event_encode_wait(ggml_metal_event_t ev, ggml_metal_cmd_buf_t cmd_buf_raw) {

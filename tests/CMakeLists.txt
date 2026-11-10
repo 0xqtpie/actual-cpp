@@ -661,6 +661,11 @@ if (APPLE)
     llama_build(test-rset-release.cpp)
 endif()
 
+if (GGML_METAL AND NOT GGML_BACKEND_DL)
+    # an async copy behind several seconds of queued work, within one Metal backend and between two
+    llama_build_and_test(test-metal-cpy-async.cpp)
+endif()
+
 if (NOT GGML_BACKEND_DL)
     # these tests use the backends directly and cannot be built with dynamic loading
     llama_build_and_test(test-barrier.cpp)

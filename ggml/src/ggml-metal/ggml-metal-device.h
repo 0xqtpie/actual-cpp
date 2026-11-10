@@ -323,6 +323,9 @@ typedef struct ggml_metal_event * ggml_metal_event_t;
 void ggml_metal_event_encode_signal(ggml_metal_event_t ev, ggml_metal_cmd_buf_t cmd_buf);
 void ggml_metal_event_encode_wait  (ggml_metal_event_t ev, ggml_metal_cmd_buf_t cmd_buf);
 
+// true when the event's latest signal was encoded on dev's command queue (or it was never signaled)
+bool ggml_metal_event_signaled_on_queue(ggml_metal_event_t ev, ggml_metal_device_t dev);
+
 ggml_metal_device_t ggml_metal_device_init(int device);
 void ggml_metal_device_free(ggml_metal_device_t dev);
 
