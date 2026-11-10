@@ -26,6 +26,9 @@
 
 struct ggml_metal_command_buffer {
     id<MTLCommandBuffer> obj;
+
+    // test only: synchronize treats this buffer as failed once it has completed (GGML_METAL_TEST_FAIL_CMDBUF)
+    bool test_fail;
 };
 
 struct ggml_metal {
@@ -90,8 +93,11 @@ struct ggml_metal {
     void *              abort_callback_data;
 
     // error state - set when a command buffer fails during synchronize
-    // once set, graph_compute will return GGML_STATUS_FAILED until the backend is recreated
+    // the next graph_compute reports the failure and resets the failed work
     bool has_error;
+
+    // test only (GGML_METAL_TEST_FAIL_CMDBUF=N): the main command buffer of the Nth graph is reported as failed
+    int test_fail_cmdbuf;
 };
 
 ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
@@ -205,6 +211,11 @@ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
 
         res->has_error = false;
 
+        {
+            const char * val = getenv("GGML_METAL_TEST_FAIL_CMDBUF");
+            res->test_fail_cmdbuf = val ? MAX(atoi(val), 0) : 0;
+        }
+
         res->gf = nil;
         res->encode_async = nil;
         for (int i = 0; i < GGML_METAL_MAX_COMMAND_BUFFERS; ++i) {
@@ -299,6 +310,10 @@ void ggml_metal_synchronize(ggml_metal_t ctx) {
             }
 
             MTLCommandBufferStatus status = [cmd_buf status];
+            if (status == MTLCommandBufferStatusCompleted && ctx->cmd_bufs[cb_idx].test_fail) {
+                GGML_LOG_ERROR("%s: command buffer %d completed, reported as failed (GGML_METAL_TEST_FAIL_CMDBUF)\n", __func__, cb_idx);
+                status = MTLCommandBufferStatusError;
+            }
             if (status != MTLCommandBufferStatusCompleted) {
                 GGML_LOG_ERROR("%s: error: command buffer %d failed with status %d\n", __func__, cb_idx, (int) status);
                 if (status == MTLCommandBufferStatusError) {
@@ -583,9 +598,39 @@ static enum ggml_status ggml_metal_graph_compute_prof(ggml_metal_t ctx, struct g
     return GGML_STATUS_SUCCESS;
 }
 
+// Forgets the command buffers of the work that failed, so that the next graph starts from a clean backend.
+static void ggml_metal_reset_after_error(ggml_metal_t ctx) {
+    if (ctx->cmd_buf_last) {
+        [ctx->cmd_buf_last waitUntilCompleted];
+        ctx->cmd_buf_last = nil;
+    }
+
+    // synchronize checks these again: a failed one left in place would raise the error on every later call
+    for (int cb_idx = 0; cb_idx <= GGML_METAL_MAX_COMMAND_BUFFERS; ++cb_idx) {
+        if (ctx->cmd_bufs[cb_idx].obj) {
+            [ctx->cmd_bufs[cb_idx].obj release];
+            ctx->cmd_bufs[cb_idx].obj = nil;
+        }
+    }
+
+    for (size_t i = 0; i < ctx->cmd_bufs_ext.count; ++i) {
+        [ctx->cmd_bufs_ext[i] release];
+    }
+    [ctx->cmd_bufs_ext removeAllObjects];
+
+    @autoreleasepool {
+        [ctx->buf_refs removeAllObjects];
+    }
+
+    ctx->has_error = false;
+}
+
 enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph * gf) {
     if (ctx->has_error) {
-        GGML_LOG_ERROR("%s: backend is in error state from a previous command buffer failure - recreate the backend to recover\n", __func__);
+        // The failure was found after the graph call that caused it had returned, so this call is the first chance
+        // to report it: it fails without computing, and the graphs after it run normally.
+        GGML_LOG_ERROR("%s: a command buffer failed since the previous graph: its results are not valid, this graph is not computed\n", __func__);
+        ggml_metal_reset_after_error(ctx);
         return GGML_STATUS_FAILED;
     }
 
@@ -669,6 +714,7 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
                 [ctx->cmd_bufs[n_cb].obj release];
             }
             ctx->cmd_bufs[n_cb].obj = cmd_buf;
+            ctx->cmd_bufs[n_cb].test_fail = ctx->test_fail_cmdbuf > 0 && --ctx->test_fail_cmdbuf == 0;
 
             [cmd_buf enqueue];
 

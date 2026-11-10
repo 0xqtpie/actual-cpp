@@ -671,6 +671,8 @@ endif()
 if (GGML_METAL AND NOT GGML_BACKEND_DL)
     # an async copy behind several seconds of queued work, within one Metal backend and between two
     llama_build_and_test(test-metal-cpy-async.cpp)
+    # a failed command buffer is reported once and the backend then works again
+    llama_build_and_test(test-metal-recover.cpp)
     # the block map of a partial query tile keeps the flash attention output bitwise
     llama_build_and_test(test-metal-fa-partial.cpp)
 endif()
