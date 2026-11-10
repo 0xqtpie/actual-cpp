@@ -740,6 +740,15 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     }
     shared_f16_convert.retired.clear();
 
+    if (fattn_act.buffer != nullptr) {
+        CUDA_CHECK(cudaFree(fattn_act.buffer));
+        fattn_act.buffer = nullptr;
+    }
+    for (auto & b : fattn_act.retired) {
+        CUDA_CHECK(cudaFree(b.first));
+    }
+    fattn_act.retired.clear();
+
     if (soa_x_quant.buffer != nullptr) {
         CUDA_CHECK(cudaFree(soa_x_quant.buffer));
         soa_x_quant.buffer = nullptr;
@@ -5884,6 +5893,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 sf.pending_src1 = nullptr;
                 cuda_ctx->shared_f16_convert_generation++;
 
+                cuda_ctx->fattn_act.invalidate();
+                cuda_ctx->fattn_act_generation++;
+
                 auto & sx = cuda_ctx->soa_x_quant;
                 sx.pending_src1 = nullptr;
                 sx.src1 = nullptr;
@@ -6088,6 +6100,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 }
                 if (cuda_ctx->mmvq_shared_quant.invalidates(node)) {
                     cuda_ctx->mmvq_shared_quant.invalidate();
+                }
+                if (cuda_ctx->fattn_act.invalidates(node)) {
+                    cuda_ctx->fattn_act.invalidate();
                 }
                 cuda_ctx->shared_f16_convert.commit_pending();
                 if (cuda_ctx->shared_f16_convert.invalidates(node)) {
@@ -7601,7 +7616,11 @@ static int64_t ggml_backend_cuda_fusion_counter(ggml_backend_t backend, const ch
     if (strcmp(name, "gdn_mma_enabled") == 0) {
         return ggml_cuda_gdn_mma_enabled(ggml_cuda_info().devices[ctx->device].cc);
     }
-    static const char * const pf_names[GGML_CUDA_PF_COUNT] = { "f16_shared_hit", "f16_shared_publish", "swiglu_f16", "kqf16_glu", "rms_silu_projection", "f16_norm_emit", "soa_norm_emit", "soa_ffn_x_hit", "soa_x_hit", "q4k_x_hit", "soa_ring", "q4k_ring" };
+    if (strcmp(name, "fattn_skip_build") == 0) {
+        // 1 when FLASH_ATTN_EXT runs on the mma kernel that reads the chunk map on this device
+        return turing_mma_available(ggml_cuda_info().devices[ctx->device].cc);
+    }
+    static const char * const pf_names[GGML_CUDA_PF_COUNT] = { "f16_shared_hit", "f16_shared_publish", "swiglu_f16", "kqf16_glu", "rms_silu_projection", "f16_norm_emit", "soa_norm_emit", "soa_ffn_x_hit", "soa_x_hit", "q4k_x_hit", "soa_ring", "q4k_ring", "fattn_act_scan", "fattn_act_hit" };
     for (int i = 0; i < GGML_CUDA_PF_COUNT; ++i) {
         if (strcmp(name, pf_names[i]) == 0) {
             return ctx->pf_fusion_counters[i];

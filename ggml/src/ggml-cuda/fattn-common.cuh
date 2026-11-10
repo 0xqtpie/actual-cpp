@@ -25,6 +25,7 @@ typedef void (* fattn_kernel_t)(
         const char * __restrict__ mask,
         const char * __restrict__ sinks,
         const int  * __restrict__ KV_max,
+        const uint32_t * __restrict__ KV_act,
         float      * __restrict__ dst,
         float2     * __restrict__ dst_meta,
         const float scale,
@@ -664,7 +665,7 @@ constexpr __device__ dequantize_V_t get_dequantize_V() {
 template <int ncols1>
 __launch_bounds__(FATTN_KQ_STRIDE/2, 1)
 static __global__ void flash_attn_mask_to_KV_max(
-        const half2 * mask_ptr, int * KV_max_ptr, const int ne30, const int64_t s31, const int64_t s33) {
+        const half2 * mask_ptr, int * KV_max_ptr, const int ne30, const int64_t s31, const int64_t s33, const int ne01) {
     const half2 * GGML_CUDA_RESTRICT mask   = mask_ptr;
     int         * GGML_CUDA_RESTRICT KV_max = KV_max_ptr;
 
@@ -688,6 +689,10 @@ static __global__ void flash_attn_mask_to_KV_max(
 
 #pragma unroll
         for (int j = 0; j < ncols1; ++j) {
+            // The mask has ne01 rows and no padding: the last Q tile may hold fewer than ncols1 rows.
+            if (jt*ncols1 + j >= ne01) {
+                break;
+            }
             const float2 tmp = __half22float2(mask[j*s31 + KV_max_sj/2 + tid]);
             all_inf = all_inf && int(isinf(tmp.x)) && int(isinf(tmp.y));
         }
@@ -716,6 +721,77 @@ static __global__ void flash_attn_mask_to_KV_max(
     }
 
     KV_max[sequence*ne31 + jt] = KV_max_sj;
+}
+
+// One bit per FATTN_KQ_STRIDE chunk of KV cells, set if any mask row of the Q tile keeps a cell of the chunk. With a KV
+// cache shared by many sequences most chunks are masked for every row of a tile; kernels that read KV_act skip them,
+// which is exact because a fully masked chunk adds exp(-inf) = 0 to the row sums and leaves the running max unchanged.
+// One block per (Q tile, sequence, 32-chunk word), one warp per chunk, so the scan depth does not grow with the cache.
+template <int ncols1>
+__launch_bounds__(FATTN_KQ_STRIDE/2, 1)
+static __global__ void flash_attn_mask_to_KV_act(
+        const half2 * mask_ptr, uint32_t * KV_act_ptr, const int ne30, const int64_t s31, const int64_t s33,
+        const int nwords, const int ne01) {
+    constexpr int nwarps = (FATTN_KQ_STRIDE/2)/WARP_SIZE;
+
+    const int ne31     = gridDim.x;
+    const int jt       = blockIdx.x;
+    const int sequence = blockIdx.y;
+    const int word     = blockIdx.z;
+    const int warp     = threadIdx.x / WARP_SIZE;
+    const int lane     = threadIdx.x % WARP_SIZE;
+
+    const half2 * GGML_CUDA_RESTRICT mask = mask_ptr + sequence*s33 + int64_t(jt)*ncols1*s31;
+
+    __shared__ uint32_t buf_w[nwarps];
+    ggml_cuda_pdl_sync();
+
+    uint32_t bits = 0;
+    for (int b = warp; b < 32; b += nwarps) {
+        const int c = word*32 + b;
+        if (c >= ne30) {
+            break;
+        }
+
+        int keep = 0;
+#pragma unroll
+        for (int j = 0; j < ncols1; ++j) {
+            // The mask has ne01 rows and no padding: the last Q tile may hold fewer than ncols1 rows.
+            if (jt*ncols1 + j >= ne01) {
+                break;
+            }
+#pragma unroll
+            for (int i = 0; i < nwarps; ++i) {
+                const float2 tmp = __half22float2(mask[j*s31 + int64_t(c)*(FATTN_KQ_STRIDE/2) + i*WARP_SIZE + lane]);
+                keep = keep || !isinf(tmp.x) || !isinf(tmp.y);
+            }
+        }
+
+        if (warp_reduce_any(keep)) {
+            bits |= 1u << b;
+        }
+    }
+
+    if (lane == 0) {
+        buf_w[warp] = bits;
+    }
+    __syncthreads();
+
+    if (threadIdx.x == 0) {
+        uint32_t res = 0;
+#pragma unroll
+        for (int w = 0; w < nwarps; ++w) {
+            res |= buf_w[w];
+        }
+        KV_act_ptr[(int64_t(sequence)*ne31 + jt)*nwords + word] = res;
+    }
+}
+
+// GGML_CUDA_FA_SKIP_MASKED=0 turns off the masked-chunk skip of the mma kernel. Unset or empty means on.
+// Read at every launch (not cached) so one process can run both paths; a captured CUDA graph keeps the path it captured.
+static bool ggml_cuda_fattn_skip_masked_enabled() {
+    const char * env = getenv("GGML_CUDA_FA_SKIP_MASKED");
+    return env == nullptr || env[0] == '\0' || atoi(env) != 0;
 }
 
 template<int D, int ncols1, int ncols2> // D == head size
@@ -972,7 +1048,8 @@ static __global__ void flash_attn_combine_results(
 template <int DV, int ncols1, int ncols2>
 void launch_fattn(
     ggml_backend_cuda_context & ctx, ggml_tensor * dst, fattn_kernel_t fattn_kernel, const int nwarps, const size_t nbytes_shared,
-    const int nbatch_fa, const bool need_f16_K, const bool need_f16_V, const bool stream_k, const int warp_size = WARP_SIZE, const bool async_kv_preload = false
+    const int nbatch_fa, const bool need_f16_K, const bool need_f16_V, const bool stream_k, const int warp_size = WARP_SIZE, const bool async_kv_preload = false,
+    const bool skip_masked = false
 ) {
     constexpr int ncols = ncols1 * ncols2;
 
@@ -1005,8 +1082,9 @@ void launch_fattn(
     const ggml_cuda_flash_attn_ext_f16_extra_data f16_extra =
         ggml_cuda_flash_attn_ext_get_f16_extra_data(KQV, need_f16_K, need_f16_V);
 
-    ggml_cuda_pool_alloc<int>    KV_max(pool);
-    ggml_cuda_pool_alloc<float>  dst_tmp(pool);
+    ggml_cuda_pool_alloc<int>      KV_max(pool);
+    ggml_cuda_pool_alloc<uint32_t> KV_act(pool);
+    ggml_cuda_pool_alloc<float>    dst_tmp(pool);
     ggml_cuda_pool_alloc<float2> dst_tmp_meta(pool);
 
     const char * K_data = (const char *) K->data;
@@ -1092,7 +1170,69 @@ void launch_fattn(
     // Only worth the overhead if there is at lease one FATTN_KQ_STRIDE x FATTN_KQ_STRIDE square to be skipped or
     //     multiple sequences of possibly different lengths.
     const bool scan_mask = mask && K->ne[1] % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1);
-    if (scan_mask) {
+    // The chunk skip is read by the mma kernel only (the one launch_fattn caller that sets async_kv_preload or
+    // ncols2 > 1 on the mma path passes skip_masked). It is worth its scan once the cache spans several chunks.
+    uint32_t * KV_act_ptr = nullptr;
+    const bool scan_act = skip_masked && ggml_cuda_fattn_skip_masked_enabled() && mask &&
+        K->ne[1] % FATTN_KQ_STRIDE == 0 && K->ne[1] >= 4*FATTN_KQ_STRIDE;
+    if (scan_act) {
+        // The kernel walks only the chunks marked in KV_act, which also trims the masked tail, so KV_max is not needed.
+        const int64_t s31 = mask->nb[1] / sizeof(half2);
+        const int64_t s33 = mask->nb[3] / sizeof(half2);
+
+        const int iter_k = K->ne[1] / FATTN_KQ_STRIDE;
+        const int nwords = (iter_k + 31) / 32;
+
+        const dim3 blocks_num_KV_act(ntiles_x, Q->ne[3], nwords);
+        const dim3 block_dim_KV_act(FATTN_KQ_STRIDE/2, 1, 1);
+
+        // Every attention layer of a graph reads the same mask: scan it once per graph evaluation and share the map.
+        const size_t n_act  = size_t(ntiles_x)*Q->ne[3]*nwords;
+        auto &       ac     = ctx.fattn_act;
+        const bool   share  = ctx.curr_stream_no == 0;
+        bool         launch = true;
+        if (share && ac.mask == mask && ac.mask_data == mask->data && ac.generation == ctx.fattn_act_generation &&
+                ac.buffer != nullptr && ac.ncols1 == ncols1 && ac.ne01 == Q->ne[1] && ac.ne03 == Q->ne[3] && ac.ne11 == K->ne[1] &&
+                ac.buffer_size >= n_act*sizeof(uint32_t)) {
+            KV_act_ptr = ac.buffer;
+            launch     = false;
+            ctx.pf_fusion_counters[GGML_CUDA_PF_FATTN_ACT_HIT]++;
+        } else if (share) {
+            if (ac.buffer_size < n_act*sizeof(uint32_t) && !ctx.cuda_graph_capture_active) {
+                const size_t new_size = std::max(n_act*sizeof(uint32_t), 2*ac.buffer_size);
+                void * new_buffer = nullptr;
+                CUDA_CHECK(cudaMalloc(&new_buffer, new_size));
+                if (ac.buffer != nullptr) {
+                    ac.retired.push_back({ac.buffer, ac.buffer_size});
+                }
+                ac.buffer      = (uint32_t *) new_buffer;
+                ac.buffer_size = new_size;
+            }
+            if (ac.buffer_size >= n_act*sizeof(uint32_t)) {
+                ac.mask       = mask;
+                ac.mask_data  = mask->data;
+                ac.generation = ctx.fattn_act_generation;
+                ac.ncols1     = ncols1;
+                ac.ne01       = Q->ne[1];
+                ac.ne03       = Q->ne[3];
+                ac.ne11       = K->ne[1];
+                KV_act_ptr    = ac.buffer;
+            } else {
+                ac.invalidate();
+            }
+        }
+        if (KV_act_ptr == nullptr) {
+            KV_act.alloc(n_act);
+            KV_act_ptr = KV_act.ptr;
+        }
+        if (launch) {
+            ctx.pf_fusion_counters[GGML_CUDA_PF_FATTN_ACT_SCAN]++;
+            ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num_KV_act, block_dim_KV_act, 0, main_stream);
+            ggml_cuda_kernel_launch(flash_attn_mask_to_KV_act<ncols1>, launch_params,
+                (const half2 *) mask->data, KV_act_ptr, iter_k, s31, s33, nwords, (int) Q->ne[1]);
+            CUDA_CHECK(cudaGetLastError());
+        }
+    } else if (scan_mask) {
         const int64_t s31 = mask->nb[1] / sizeof(half2);
         const int64_t s33 = mask->nb[3] / sizeof(half2);
 
@@ -1105,7 +1245,7 @@ void launch_fattn(
         KV_max.alloc(ne_KV_max);
         ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num_KV_max, block_dim_KV_max, 0, main_stream);
         ggml_cuda_kernel_launch(flash_attn_mask_to_KV_max<ncols1>, launch_params,
-            (const half2 *) mask->data, KV_max.ptr, iter_k, s31, s33);
+            (const half2 *) mask->data, KV_max.ptr, iter_k, s31, s33, (int) Q->ne[1]);
         CUDA_CHECK(cudaGetLastError());
     }
 
@@ -1220,6 +1360,7 @@ void launch_fattn(
         mask ? ((const char *) mask->data) : nullptr,
         sinks ? ((const char *) sinks->data) : nullptr,
         KV_max.ptr,
+        KV_act_ptr,
         !stream_k && parallel_blocks > 1 ? dst_tmp.ptr : (float *) KQV->data, dst_tmp_meta.ptr,
         scale, max_bias, m0, m1, n_head_log2, logit_softcap,
         Q->ne[0], ne01,     Q->ne[2], Q->ne[3], Q->nb[1], Q->nb[2], Q->nb[3],

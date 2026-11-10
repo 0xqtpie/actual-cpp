@@ -406,6 +406,9 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     # pinned host-buffer prompt-cache destinations; builds its
     # own synthetic qwen35, llama and gemma3 fixtures in-process
     llama_build_and_test(test-state-save-load-exact.cpp)
+
+    # the parallel KQ mask fill of a unified multi-sequence KV cache gives the logits of the serial fill
+    llama_build_and_test(test-kq-mask-parallel.cpp)
 endif()
 
 llama_build_and_test(test-chat-peg-parser.cpp peg-parser/simple-tokenize.cpp)
@@ -728,4 +731,7 @@ endif()
 if (GGML_CUDA)
     llama_build_and_test(test-cuda-weight-lifecycle.cpp)
     set_tests_properties(test-cuda-weight-lifecycle PROPERTIES SKIP_RETURN_CODE 77)
+    # masked-chunk skip of the mma flash attention kernel: bit-identical to GGML_CUDA_FA_SKIP_MASKED=0
+    llama_build_and_test(test-cuda-fattn-skip.cpp)
+    set_tests_properties(test-cuda-fattn-skip PROPERTIES SKIP_RETURN_CODE 77)
 endif()

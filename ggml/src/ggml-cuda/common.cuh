@@ -1460,6 +1460,8 @@ enum ggml_cuda_pf_counter {
     GGML_CUDA_PF_Q4K_X_HIT,           // an int8 Q4_K GEMM (plain or FFN arm) read a cached X image instead of quantizing
     GGML_CUDA_PF_SOA_RING,            // a Q8_0 SoA GEMM launch ran the mbarrier-ring main loop
     GGML_CUDA_PF_Q4K_RING,            // an int8 Q4_K GEMM launch ran the mbarrier-ring main loop
+    GGML_CUDA_PF_FATTN_ACT_SCAN,      // a FLASH_ATTN_EXT launch scanned its mask for the masked-chunk skip
+    GGML_CUDA_PF_FATTN_ACT_HIT,       // a FLASH_ATTN_EXT launch reused the chunk map of an earlier node of the walk
     GGML_CUDA_PF_COUNT,
 };
 
@@ -1833,6 +1835,38 @@ struct ggml_backend_cuda_context {
         bool                q4k;  // the first reader runs the int8 Q4_K GEMM: the image also needs its xs plane
     };
     std::vector<x_emit_entry> soa_x_emit;
+    // Shared flash attention chunk-activity map (fattn-common.cuh): within one graph evaluation every FLASH_ATTN_EXT
+    // node that reads the same KQ mask with the same tile geometry reuses one flash_attn_mask_to_KV_act scan. The map
+    // is a pure function of the mask bytes, which are written before the first consumer, so sharing is bitwise exact.
+    // Same dedicated-cudaMalloc, retire-on-growth and no-growth-under-capture rules as mmq_shared_quant.
+    struct fattn_act_cache {
+        const ggml_tensor * mask       = nullptr;
+        const void        * mask_data  = nullptr;
+        uint64_t            generation = 0;
+        int                 ncols1     = 0;
+        int64_t             ne01       = 0;
+        int64_t             ne03       = 0;
+        int64_t             ne11       = 0;
+        uint32_t          * buffer     = nullptr;
+        size_t              buffer_size = 0; // capacity in bytes
+        std::vector<std::pair<void *, size_t>> retired;
+
+        bool invalidates(const ggml_tensor * dst) const {
+            if (mask == nullptr || dst == nullptr) {
+                return false;
+            }
+            const uintptr_t c_begin = (uintptr_t) mask->data;
+            const uintptr_t d_begin = (uintptr_t) dst->data;
+            return d_begin < c_begin + (uintptr_t) ggml_nbytes(mask) &&
+                   c_begin < d_begin + (uintptr_t) ggml_nbytes(dst);
+        }
+        void invalidate() {
+            mask      = nullptr;
+            mask_data = nullptr;
+        }
+    } fattn_act;
+    // bumped at every graph evaluation walk (ggml-cuda.cu)
+    uint64_t fattn_act_generation = 0;
 };
 
 struct ggml_cuda_mm_fusion_args_host {

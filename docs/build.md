@@ -323,6 +323,22 @@ for slices of 256 tokens or more (both GEMMs). It needs an sm_90 or newer image 
 keeps the barrier loop on every device. `GGML_CUDA_RING_DEBUG_STALL=1` is for tests only: it adds 20 us sleeps to one
 warp per block to force the widest drift the ring allows.
 
+#### GGML_CUDA_FA_SKIP_MASKED
+
+The tensor-core flash attention kernel skips every 256-cell chunk of the KV cache that the mask drops for all rows of a
+query tile, on by default with bitwise identical outputs (a fully masked chunk adds exactly zero to every row). It
+applies to masked attention with grouped queries (two or more query heads per KV head) over a cache of 1024 cells or
+more, which is where a cache shared by several sequences (`--kv-unified`) spends its time. The chunk map is computed
+once per graph evaluation and shared by the attention layers that read the same mask. `0` keeps the full walk. The
+variable is read at every launch.
+
+#### LLAMA_KQ_MASK_THREADS
+
+Not CUDA specific. The attention mask of a batch is filled on up to 8 threads (half the hardware threads) once it has
+4M cells or more, for example 64 decode rows over a 65k-cell shared cache; smaller masks are filled on the calling
+thread as before. The rows hold the same bytes either way. `1` keeps the serial fill, any other positive value sets
+the thread count.
+
 #### GGML_CUDA_CUBLAS_COMPUTE_TYPE
 
 Override default, speed-optimized compute types for cuBLAS matrix multiplications.

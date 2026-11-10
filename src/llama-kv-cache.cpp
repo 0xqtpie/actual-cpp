@@ -6,12 +6,16 @@
 #include "llama-context.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cmath>
 #include <cstring>
+#include <deque>
 #include <limits>
 #include <map>
 #include <stdexcept>
+#include <thread>
+#include <unordered_map>
 
 static bool ggml_is_power_of_2(int n) {
     return (n & (n - 1)) == 0;
@@ -1568,6 +1572,21 @@ struct args_set_input_kq_mask {
     int64_t n_tps;
 };
 
+// Number of threads that fill a KQ mask of n_elements cells. LLAMA_KQ_MASK_THREADS overrides the default (1 = serial).
+static size_t kq_mask_n_threads(uint64_t n_elements) {
+    if (n_elements < (1u << 22)) {
+        return 1;
+    }
+
+    const char * env   = getenv("LLAMA_KQ_MASK_THREADS");
+    const int    n_env = env != nullptr && env[0] != '\0' ? std::max(1, atoi(env)) : 0;
+    if (n_env > 0) {
+        return n_env;
+    }
+
+    return std::max(1u, std::min(8u, std::thread::hardware_concurrency()/2));
+}
+
 template<typename T, bool causal, bool swa, bool is_2d, bool alibi>
 static void set_input_kq_mask_impl(const args_set_input_kq_mask & args, T * data) {
   //const auto & hparams = args.hparams;
@@ -1596,125 +1615,183 @@ static void set_input_kq_mask_impl(const args_set_input_kq_mask & args, T * data
         seq_pos_min[seq_id] = std::min(seq_pos_min[seq_id], ubatch->pos[i]);
     }
 
-    for (uint32_t s = 0; s < n_stream; ++s) {
-        // bookkeeping of the KQ mask cells that could change for other tokens of the same sequence
-        std::unordered_map<llama_seq_id, uint32_t>              seq_srct;
-        std::unordered_map<llama_seq_id, std::vector<uint32_t>> seq_idxs;
+    // One row of the mask. A row either scans every cell (first token of its sequence in the stream, which also records
+    // in idxs the cells that can differ for later tokens) or starts as a copy of that first row and re-evaluates only
+    // the cells in idxs. Rows therefore depend only on the first row of their sequence and can be filled in parallel.
+    const auto fill_row = [&](const uint32_t i, const bool prev, const uint32_t srct, std::vector<uint32_t> & idxs) {
+        const llama_seq_id seq_id = ubatch->seq_id[i][0];
 
+        const auto & cells = v_cells.at(seq_to_stream[seq_id]);
+
+              llama_pos p0 = -1;
+        const llama_pos p1 = ubatch->pos[i];
+
+        // for M-RoPE
+        const llama_pos p1_x = is_2d ? ubatch->pos[i + ubatch->n_tokens*2] : 0;
+        const llama_pos p1_y = is_2d ? ubatch->pos[i + ubatch->n_tokens]   : 0;
+
+        const uint64_t idst = n_kv*i;
+
+        if (prev) {
+            const uint64_t idst_prev = n_kv*srct;
+
+            std::copy(data + idst_prev, data + idst_prev + n_kv, data + idst);
+        }
+
+        for (uint32_t jj = 0; jj < n_kv; ++jj) {
+            uint32_t j = jj;
+
+            // we have an exiting mask for this sequence -> update just seq_idxs
+            if (!alibi) {
+                if (prev) {
+                    if (jj >= idxs.size()) {
+                        break;
+                    }
+
+                    j = idxs[jj];
+                }
+            }
+
+            if (cells.is_empty(j)) {
+                goto skip;
+            }
+
+            // mask the token if not the same sequence
+            if (!cells.seq_has(j, seq_id)) {
+                goto skip;
+            }
+
+            p0 = cells.pos_get(j);
+
+            if (!alibi) {
+                if (!prev) {
+                    // record all cells for which: p0 >= seq_pos_min[seq_id] - n_swa - 32
+                    if (p0 + (int32_t) (n_swa + 32) >= seq_pos_min[seq_id]) {
+                        idxs.push_back(j);
+                    }
+                }
+            }
+
+            if (causal) {
+                // mask future tokens
+                if (p0 > p1) {
+                    goto skip;
+                }
+
+                // M-RoPE causal mask
+                if (is_2d) {
+                    if (p0 == p1) {
+                        const auto & p0_ext = cells.ext_get(j);
+
+                        if (p0_ext.is_2d_gt(p1_x, p1_y)) {
+                            goto skip;
+                        }
+                    }
+                }
+            }
+
+            // apply SWA if any
+            if (swa) {
+                if (llama_hparams::is_masked_swa(n_swa, swa_type, p0, p1)) {
+                    goto skip;
+                }
+            }
+
+            if (alibi) {
+                data[idst + j] = llama_cast<T>(static_cast<float>(-std::abs(p0 - p1)));
+            } else {
+                data[idst + j] = mask_keep;
+            }
+
+            continue;
+skip:
+            data[idst + j] = mask_drop;
+        }
+    };
+
+    // for tokens of the same sequence, the mask is mostly the same, so we can reuse it
+    // the only cells that could change are the ones that are with similar positions as the
+    //   ones in the batch (i.e. due to causal masking, SWA, etc.)
+    // note: this optimization is not compatible with Alibi position encoding
+    // ref:  https://github.com/ggml-org/llama.cpp/pull/18842
+    struct row_job {
+        uint32_t                i;
+        uint32_t                srct;
+        std::vector<uint32_t> * idxs;
+    };
+
+    std::vector<row_job> rows_first;
+    std::vector<row_job> rows_prev;
+
+    std::vector<std::unordered_map<llama_seq_id, row_job>> seq_first(n_stream);
+    std::deque<std::vector<uint32_t>>                      idxs_store(1);
+
+    for (uint32_t s = 0; s < n_stream; ++s) {
         for (uint32_t ii = 0; ii < n_tps; ++ii) {
             const uint32_t i = s*n_tps + ii;
 
             const llama_seq_id seq_id = ubatch->seq_id[i][0];
 
-            const auto & cells = v_cells.at(seq_to_stream[seq_id]);
-
-                  llama_pos p0 = -1;
-            const llama_pos p1 = ubatch->pos[i];
-
-            // for M-RoPE
-            const llama_pos p1_x = is_2d ? ubatch->pos[i + ubatch->n_tokens*2] : 0;
-            const llama_pos p1_y = is_2d ? ubatch->pos[i + ubatch->n_tokens]   : 0;
-
-            const uint64_t idst = n_kv*i;
-
-            // for tokens of the same sequence, the mask is mostly the same, so we can reuse it
-            // the only cells that could change are the ones that are with similar positions as the
-            //   ones in the batch (i.e. due to causal masking, SWA, etc.)
-            // keep track of those cells and shortcut the loop to save time
-            // note: this optimization is not compatible with Alibi position encoding
-            // ref:  https://github.com/ggml-org/llama.cpp/pull/18842
-            bool prev = false;
-
-            auto & idxs = seq_idxs[seq_id];
-
-            if (!alibi) {
-                if (seq_srct.find(seq_id) != seq_srct.end()) {
-                    const uint32_t srct = seq_srct[seq_id];
-
-                    const uint64_t idst_prev = n_kv*srct;
-
-                    std::copy(data + idst_prev, data + idst_prev + n_kv, data + idst);
-
-                    prev = true;
-                } else {
-                    idxs.clear();
-                    idxs.reserve(ubatch->n_tokens + n_swa + 32);
-
-                    seq_srct[seq_id] = i;
-                }
+            if (alibi) {
+                rows_first.push_back({ i, i, &idxs_store[0] });
+                continue;
             }
 
-            for (uint32_t jj = 0; jj < n_kv; ++jj) {
-                uint32_t j = jj;
+            auto it = seq_first[s].find(seq_id);
+            if (it == seq_first[s].end()) {
+                idxs_store.emplace_back();
+                auto * idxs = &idxs_store.back();
+                idxs->reserve(ubatch->n_tokens + n_swa + 32);
 
-                // we have an exiting mask for this sequence -> update just seq_idxs
-                if (!alibi) {
-                    if (prev) {
-                        if (jj >= idxs.size()) {
-                            break;
-                        }
-
-                        j = idxs[jj];
-                    }
-                }
-
-                if (cells.is_empty(j)) {
-                    goto skip;
-                }
-
-                // mask the token if not the same sequence
-                if (!cells.seq_has(j, seq_id)) {
-                    goto skip;
-                }
-
-                p0 = cells.pos_get(j);
-
-                if (!alibi) {
-                    if (!prev) {
-                        // record all cells for which: p0 >= seq_pos_min[seq_id] - n_swa - 32
-                        if (p0 + (int32_t) (n_swa + 32) >= seq_pos_min[seq_id]) {
-                            idxs.push_back(j);
-                        }
-                    }
-                }
-
-                if (causal) {
-                    // mask future tokens
-                    if (p0 > p1) {
-                        goto skip;
-                    }
-
-                    // M-RoPE causal mask
-                    if (is_2d) {
-                        if (p0 == p1) {
-                            const auto & p0_ext = cells.ext_get(j);
-
-                            if (p0_ext.is_2d_gt(p1_x, p1_y)) {
-                                goto skip;
-                            }
-                        }
-                    }
-                }
-
-                // apply SWA if any
-                if (swa) {
-                    if (llama_hparams::is_masked_swa(n_swa, swa_type, p0, p1)) {
-                        goto skip;
-                    }
-                }
-
-                if (alibi) {
-                    data[idst + j] = llama_cast<T>(static_cast<float>(-std::abs(p0 - p1)));
-                } else {
-                    data[idst + j] = mask_keep;
-                }
-
-                continue;
-skip:
-                data[idst + j] = mask_drop;
+                seq_first[s][seq_id] = { i, i, idxs };
+                rows_first.push_back({ i, i, idxs });
+            } else {
+                rows_prev.push_back({ i, it->second.i, it->second.idxs });
             }
         }
     }
+
+    const size_t n_workers = kq_mask_n_threads((uint64_t) n_kv*ubatch->n_tokens);
+
+    const auto run = [&](const std::vector<row_job> & jobs, const bool prev) {
+        const size_t n_thr = std::min(n_workers, jobs.size());
+        if (n_thr <= 1) {
+            for (const auto & job : jobs) {
+                fill_row(job.i, prev, job.srct, *job.idxs);
+            }
+            return;
+        }
+
+        std::atomic<size_t> next{0};
+        const auto work = [&]() {
+            // rows are handed out in blocks to keep each thread on neighbouring memory
+            const size_t n_blk = std::max<size_t>(1, jobs.size()/(8*n_thr));
+            while (true) {
+                const size_t j0 = next.fetch_add(n_blk);
+                if (j0 >= jobs.size()) {
+                    break;
+                }
+                const size_t j1 = std::min(jobs.size(), j0 + n_blk);
+                for (size_t j = j0; j < j1; ++j) {
+                    fill_row(jobs[j].i, prev, jobs[j].srct, *jobs[j].idxs);
+                }
+            }
+        };
+
+        std::vector<std::thread> threads;
+        threads.reserve(n_thr - 1);
+        for (size_t t = 0; t + 1 < n_thr; ++t) {
+            threads.emplace_back(work);
+        }
+        work();
+        for (auto & t : threads) {
+            t.join();
+        }
+    };
+
+    run(rows_first, false);
+    run(rows_prev,  true);
+
 }
 
 template<typename T, bool causal, bool swa, bool is_2d>
