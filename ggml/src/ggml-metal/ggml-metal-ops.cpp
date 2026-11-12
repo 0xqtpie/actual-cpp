@@ -3427,7 +3427,9 @@ int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
     }
     const ggml_metal_device_props * props_dev = ggml_metal_device_get_props(ctx->dev);
 
-    if (ggml_metal_op_mul_mat_use_mma(op, props_dev->has_simdgroup_mm)) {
+    if (ggml_metal_op_mul_mat_use_mma(op, props_dev->has_simdgroup_mm) &&
+            !(ggml_metal_op_mul_mat_mma_yields(op) &&
+                (props_dev->has_q4kt || props_dev->has_q8t || ggml_metal_op_mul_mat_use_q8i(props_dev, op)))) {
         return ggml_metal_op_mul_mat_mma(ctx, idx);
     }
 

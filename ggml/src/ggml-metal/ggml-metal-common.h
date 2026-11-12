@@ -56,6 +56,10 @@ bool ggml_metal_op_mul_mat_id_use_mm(const struct ggml_tensor * op, bool has_sim
 
 bool ggml_metal_op_mul_mat_use_mma(const struct ggml_tensor * op, bool has_simdgroup_mm);
 
+// 17 to 64 src1 rows go to the few-row MMA only on devices without a tensor GEMM, and never ahead of the int8 GEMM
+// (GGML_METAL_MMA_ROWS_MAX unset)
+bool ggml_metal_op_mul_mat_mma_yields(const struct ggml_tensor * op);
+
 // GGML_METAL_Q8_0_INT8: 0 = off, 1 = int8 Q8_0 GEMM where the device passed its self-test,
 // 2 = as 1, and abort when an eligible MUL_MAT does not take the int8 path
 int ggml_metal_q8i_mode(void);

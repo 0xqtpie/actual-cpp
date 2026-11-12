@@ -677,6 +677,14 @@ if (GGML_METAL AND NOT GGML_BACKEND_DL)
     llama_build_and_test(test-metal-fa-partial.cpp)
 endif()
 
+if (APPLE AND GGML_METAL AND NOT GGML_BACKEND_DL)
+    llama_build(test-metal-mma-rows.cpp)
+    llama_test(test-metal-mma-rows NAME test-metal-mma-rows-32)
+    set_tests_properties(test-metal-mma-rows-32 PROPERTIES ENVIRONMENT GGML_METAL_MMA_ROWS_MAX=32)
+    llama_test(test-metal-mma-rows NAME test-metal-mma-rows-64)
+    set_tests_properties(test-metal-mma-rows-64 PROPERTIES ENVIRONMENT GGML_METAL_MMA_ROWS_MAX=64)
+endif()
+
 if (NOT GGML_BACKEND_DL)
     # these tests use the backends directly and cannot be built with dynamic loading
     llama_build_and_test(test-barrier.cpp)
