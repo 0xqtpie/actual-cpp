@@ -18,6 +18,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <cstdint>
+#include <filesystem>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -71,7 +72,7 @@ static void set_tensor_data(struct ggml_tensor * tensor, void * userdata) {
 }
 
 static void usage(char ** argv) {
-    printf("Usage: %s [-a/--arch arch] [-s/--seed seed] [-v/--verbose] [--extract-test] [--backend-sampling-test] [--ssm-ab-test] [--nextn-src-test] [--multi-seq-mm-test]\n", argv[0]);
+    printf("Usage: %s [-a/--arch arch] [-s/--seed seed] [-v/--verbose] [--extract-test] [--backend-sampling-test] [--ssm-ab-test] [--nextn-src-test] [--multi-seq-mm-test] [--merged-layout-test]\n", argv[0]);
 }
 
 static std::vector<llama_token> get_tokens(const uint32_t n_tokens, const uint32_t n_vocab, const size_t seed){
@@ -774,6 +775,253 @@ static int test_multi_seq_weight_mm(const llm_arch target_arch, const size_t see
     }
     printf("multi_seq_weight_mm: %d configs, %s\n", n_checked, n_fail == 0 && n_checked > 0 ? "OK" : "FAIL");
     return n_fail == 0 && n_checked > 0 ? 0 : 1;
+}
+
+// A qwen3.5 GGUF in the layout upstream llama.cpp v1.0.0 converts to, with [attn_qkv | attn_gate] and
+// [ssm_beta | ssm_alpha] stored as one weight each, must load and run bitwise identically to the same model with
+// the four separate weights. A file that mixes the layouts or lacks a half must fail at load naming the tensor.
+enum merged_layout_variant {
+    MERGED_LAYOUT_OK,
+    MERGED_LAYOUT_SWAPPED,      // halves in the wrong order: loads, must compute something else
+    MERGED_LAYOUT_MIXED,        // merged attn_qkv_gate next to a separate attn_gate
+    MERGED_LAYOUT_SHORT,        // merged attn_qkv_gate without the gate rows
+    MERGED_LAYOUT_MISSING_HALF, // separate ssm_beta, no ssm_alpha, no merged weight
+};
+
+static bool name_has_suffix(const std::string & name, const char * suffix) {
+    const size_t n = strlen(suffix);
+    return name.size() >= n && name.compare(name.size() - n, n, suffix) == 0;
+}
+
+// rewrites the separate-layout GGUF at path_in and returns the number of weights written merged
+static int write_merged_layout(const std::string & path_in, const std::string & path_out, const merged_layout_variant variant) {
+    ggml_context * ctx_data_raw = nullptr;
+    gguf_init_params gip = { /*.no_alloc =*/ false, /*.ctx =*/ &ctx_data_raw };
+    gguf_context_ptr src(gguf_init_from_file(path_in.c_str(), gip));
+    ggml_context_ptr ctx_data(ctx_data_raw);
+    if (!src || !ctx_data) {
+        throw std::runtime_error("failed to read " + path_in);
+    }
+
+    gguf_context_ptr dst(gguf_init_empty());
+    gguf_set_kv(dst.get(), src.get());
+
+    const int64_t n_tensors = gguf_get_n_tensors(src.get());
+    ggml_init_params ip = { (size_t) n_tensors*ggml_tensor_overhead(), nullptr, true };
+    ggml_context_ptr ctx_new(ggml_init(ip));
+    std::vector<std::vector<uint8_t>> storage;
+
+    static const struct { const char * first; const char * second; const char * merged; } pairs[] = {
+        { ".attn_qkv.weight", ".attn_gate.weight",  ".attn_qkv_gate.weight"  },
+        { ".ssm_beta.weight", ".ssm_alpha.weight",  ".ssm_beta_alpha.weight" },
+    };
+
+    int n_merged = 0;
+    for (int64_t i = 0; i < n_tensors; i++) {
+        const std::string name = gguf_get_tensor_name(src.get(), i);
+        ggml_tensor * t = ggml_get_tensor(ctx_data.get(), name.c_str());
+        GGML_ASSERT(t != nullptr);
+
+        bool handled = false;
+        for (const auto & pair : pairs) {
+            const bool is_qkv = strcmp(pair.first, ".attn_qkv.weight") == 0;
+            if (name_has_suffix(name, pair.second)) {
+                const std::string first = name.substr(0, name.size() - strlen(pair.second)) + pair.first;
+                if (ggml_get_tensor(ctx_data.get(), first.c_str()) == nullptr) {
+                    break; // not half of a pair (the gate of a full-attention arch), keep it
+                }
+                handled = !(variant == MERGED_LAYOUT_MIXED && is_qkv);
+                break;
+            }
+            if (!name_has_suffix(name, pair.first)) {
+                continue;
+            }
+            const std::string prefix = name.substr(0, name.size() - strlen(pair.first));
+            ggml_tensor * t2 = ggml_get_tensor(ctx_data.get(), (prefix + pair.second).c_str());
+            if (t2 == nullptr) {
+                break;
+            }
+            GGML_ASSERT(t->type == t2->type && t->ne[0] == t2->ne[0]);
+            if (variant == MERGED_LAYOUT_MISSING_HALF && !is_qkv) {
+                break; // keep ssm_beta as it is; ssm_alpha is dropped above
+            }
+
+            const ggml_tensor * a = variant == MERGED_LAYOUT_SWAPPED ? t2 : t;
+            const ggml_tensor * b = variant == MERGED_LAYOUT_SWAPPED ? t  : t2;
+            const bool drop_second = variant == MERGED_LAYOUT_SHORT && is_qkv;
+            std::vector<uint8_t> data(ggml_nbytes(a) + (drop_second ? 0 : ggml_nbytes(b)));
+            memcpy(data.data(), a->data, ggml_nbytes(a));
+            if (!drop_second) {
+                memcpy(data.data() + ggml_nbytes(a), b->data, ggml_nbytes(b));
+            }
+
+            ggml_tensor * m = ggml_new_tensor_2d(ctx_new.get(), t->type, t->ne[0], a->ne[1] + (drop_second ? 0 : b->ne[1]));
+            ggml_set_name(m, (prefix + pair.merged).c_str());
+            storage.push_back(std::move(data));
+            m->data = storage.back().data();
+            gguf_add_tensor(dst.get(), m);
+            n_merged++;
+            handled = true;
+            break;
+        }
+        if (!handled) {
+            gguf_add_tensor(dst.get(), t);
+        }
+    }
+
+    if (!gguf_write_to_file(dst.get(), path_out.c_str(), false)) {
+        throw std::runtime_error("failed to write " + path_out);
+    }
+    return n_merged;
+}
+
+struct merged_layout_run {
+    bool loaded = false;
+    std::vector<float> logits;
+    ssm_ab_capture cap;
+};
+
+static bool merged_layout_eval_cb(struct ggml_tensor * t, bool ask, void * user_data) {
+    const char * name = ggml_get_name(t);
+    const bool want = strncmp(name, "beta_sigmoid-", 13) == 0 || strncmp(name, "gate-", 5) == 0 ||
+                      strncmp(name, "z-", 2) == 0 || strncmp(name, "linear_attn_qkv_mixed-", 22) == 0;
+    if (ask) {
+        return want;
+    }
+    if (want) {
+        auto * cap = (ssm_ab_capture *) user_data;
+        std::vector<uint8_t> data(ggml_nbytes(t));
+        ggml_backend_tensor_get(t, data.data(), 0, data.size());
+        cap->tensors.emplace_back(name, std::move(data));
+    }
+    return true;
+}
+
+static merged_layout_run merged_layout_load_and_run(
+        const std::string & path, const std::vector<ggml_backend_dev_t> & devs, const llama_load_mode load_mode,
+        const std::vector<llama_token> & tokens) {
+    merged_layout_run ret;
+    llama_model_params model_params = llama_model_default_params();
+    model_params.progress_callback = silent_model_load_progress;
+    std::vector<ggml_backend_dev_t> devs_copy = devs;
+    devs_copy.push_back(nullptr);
+    model_params.devices  = devs_copy.data();
+    model_params.load_mode = load_mode;
+    llama_model_ptr model(llama_model_load_from_file(path.c_str(), model_params));
+    if (!model) {
+        return ret;
+    }
+    ret.loaded = true;
+    if (tokens.empty()) {
+        return ret;
+    }
+    llama_context_params ctx_params = llama_context_default_params();
+    ctx_params.n_ctx = 0;
+    ctx_params.n_threads = 4;
+    ctx_params.n_threads_batch = 4;
+    ctx_params.n_ubatch = 64;
+    ctx_params.cb_eval = merged_layout_eval_cb;
+    ctx_params.cb_eval_user_data = &ret.cap;
+    llama_context_ptr lctx(llama_init_from_model(model.get(), ctx_params));
+    if (!lctx) {
+        throw std::runtime_error("failed to create llama context");
+    }
+    ret.cap.tensors.clear();
+    ret.logits = get_logits(model.get(), lctx.get(), tokens);
+    return ret;
+}
+
+static int test_merged_layout(const size_t seed) {
+    static std::string log_text;
+    static int n_split_logs = 0;
+    llama_log_set([](ggml_log_level /*level*/, const char * text, void * /*user_data*/) {
+        log_text += text;
+        if (strstr(text, "merged attn_qkv_gate/ssm_beta_alpha weights")) {
+            n_split_logs++;
+        }
+    }, nullptr);
+
+    const std::string base = (std::filesystem::temp_directory_path() /
+        ("test-merged-layout-" + std::to_string(seed) + "-" + std::to_string(std::random_device()()))).string();
+    const std::string path_separate = base + "-separate.gguf";
+    const std::string path_merged   = base + "-merged.gguf";
+    const std::string path_swapped  = base + "-swapped.gguf";
+    const std::string path_bad      = base + "-bad.gguf";
+    struct cleanup {
+        std::vector<std::string> paths;
+        ~cleanup() {
+            for (const auto & p : paths) {
+                std::remove(p.c_str());
+            }
+        }
+    } files { { path_separate, path_merged, path_swapped, path_bad } };
+
+    {
+        gguf_context_ptr gguf_ctx = get_gguf_ctx(LLM_ARCH_QWEN35, false);
+        auto model_and_ctx = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, {});
+        llama_model_save_to_file(model_and_ctx.first.get(), path_separate.c_str());
+    }
+
+    int n_fail = 0;
+    const int n_merged = write_merged_layout(path_separate, path_merged, MERGED_LAYOUT_OK);
+    write_merged_layout(path_separate, path_swapped, MERGED_LAYOUT_SWAPPED);
+    printf("merged weights written: %d\n", n_merged);
+    n_fail += n_merged < 2 || n_merged % 2 != 0;
+
+    std::vector<std::pair<std::string, std::vector<ggml_backend_dev_t>>> configs = { { "CPU", {} } };
+    for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
+        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        const enum ggml_backend_dev_type type = ggml_backend_dev_type(dev);
+        if (type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+            configs.push_back({ ggml_backend_dev_name(dev), { dev } });
+        }
+    }
+
+    for (const auto & [label, devs] : configs) {
+        for (const llama_load_mode load_mode : { LLAMA_LOAD_MODE_MMAP, LLAMA_LOAD_MODE_NONE, LLAMA_LOAD_MODE_DIRECT_IO }) {
+            for (const uint32_t n_tokens : { 1u, 5u, 64u }) {
+                const std::vector<llama_token> tokens = get_tokens(n_tokens, 128, seed);
+                const merged_layout_run separate = merged_layout_load_and_run(path_separate, devs, load_mode, tokens);
+                const int before = n_split_logs;
+                const merged_layout_run merged   = merged_layout_load_and_run(path_merged,   devs, load_mode, tokens);
+                const bool split = n_split_logs - before == 1;
+                const merged_layout_run swapped  = merged_layout_load_and_run(path_swapped,  devs, load_mode, tokens);
+
+                const bool loaded = separate.loaded && merged.loaded && swapped.loaded;
+                const bool logits = loaded && !separate.logits.empty() && separate.logits.size() == merged.logits.size() &&
+                    memcmp(separate.logits.data(), merged.logits.data(), separate.logits.size()*sizeof(float)) == 0;
+                const bool acts = loaded && !separate.cap.tensors.empty() && separate.cap.tensors == merged.cap.tensors;
+                // the negative control: a split at the wrong row must not go unnoticed by this comparison
+                const bool control = loaded && separate.cap.tensors != swapped.cap.tensors;
+                printf("%-10s load=%-9s n_tokens=%2u loaded=%s split=%s activations=%zu bitwise_activations=%s bitwise_logits=%s swapped_differs=%s\n",
+                    label.c_str(), llama_load_mode_name(load_mode), n_tokens, loaded ? "yes" : "NO", split ? "yes" : "NO", separate.cap.tensors.size(),
+                    acts ? "yes" : "NO", logits ? "yes" : "NO", control ? "yes" : "NO");
+                n_fail += !(loaded && split && logits && acts && control);
+            }
+        }
+    }
+
+    static const struct { merged_layout_variant variant; const char * label; std::vector<const char *> expect; } bad[] = {
+        { MERGED_LAYOUT_MIXED,        "mixed",        { "blk.0.attn_gate.weight", "blk.0.attn_qkv_gate.weight" } },
+        { MERGED_LAYOUT_SHORT,        "short",        { "blk.0.attn_qkv_gate.weight", "wrong shape" } },
+        { MERGED_LAYOUT_MISSING_HALF, "missing half", { "blk.0.ssm_alpha.weight" } },
+    };
+    for (const auto & b : bad) {
+        write_merged_layout(path_separate, path_bad, b.variant);
+        for (const llama_load_mode load_mode : { LLAMA_LOAD_MODE_MMAP, LLAMA_LOAD_MODE_NONE, LLAMA_LOAD_MODE_DIRECT_IO }) {
+            log_text.clear();
+            const merged_layout_run run = merged_layout_load_and_run(path_bad, {}, load_mode, {});
+            bool named = true;
+            for (const char * e : b.expect) {
+                named = named && log_text.find(e) != std::string::npos;
+            }
+            printf("%-12s load=%-9s refused=%s names_tensor=%s\n", b.label, llama_load_mode_name(load_mode), run.loaded ? "NO" : "yes", named ? "yes" : "NO");
+            n_fail += run.loaded || !named;
+        }
+    }
+
+    printf("merged_layout: %s\n", n_fail == 0 ? "OK" : "FAIL");
+    return n_fail == 0 ? 0 : 1;
 }
 
 static int save_models(const llm_arch target_arch, const size_t seed, const ggml_log_level log_level, const std::string & dir) {
@@ -1508,6 +1756,7 @@ int main(int argc, char ** argv) {
     bool ssm_ab_test = false;
     bool nextn_src_test = false;
     bool multi_seq_mm_test = false;
+    bool merged_layout_test = false;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-a") == 0 || strcmp(argv[i], "--arch") == 0) {
@@ -1555,6 +1804,10 @@ int main(int argc, char ** argv) {
             multi_seq_mm_test = true;
             continue;
         }
+        if (strcmp(argv[i], "--merged-layout-test") == 0) {
+            merged_layout_test = true;
+            continue;
+        }
         if (strcmp(argv[i], "-o") == 0 || strcmp(argv[i], "--out") == 0) {
             if (i + 1 < argc) {
                 out = argv[++i];
@@ -1584,6 +1837,9 @@ int main(int argc, char ** argv) {
         }
         if (multi_seq_mm_test) {
             return test_multi_seq_weight_mm(arch, seed);
+        }
+        if (merged_layout_test) {
+            return test_merged_layout(seed);
         }
         return test_backends(arch, seed, log_level);
     } catch (const std::exception & err) {

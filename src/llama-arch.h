@@ -499,6 +499,8 @@ enum llm_tensor {
     LLM_TENSOR_SSM_OUT,
     LLM_TENSOR_SSM_BETA_ALPHA,      // qwen3next
     LLM_TENSOR_SSM_ALPHA,           // qwen3.5
+    LLM_TENSOR_ATTN_QKV_GATE,       // qwen3.5: [attn_qkv | attn_gate] rows in one weight
+    LLM_TENSOR_SSM_BETA_ALPHA_CAT,  // qwen3.5: [ssm_beta | ssm_alpha] rows in one weight, unlike the grouped qwen3next ssm_ba
     // Kimi Linear KDA (using SSM_ prefix for consistency)
     LLM_TENSOR_SSM_CONV1D_Q,        // kimi: Q conv1d weight
     LLM_TENSOR_SSM_CONV1D_K,        // kimi: K conv1d weight

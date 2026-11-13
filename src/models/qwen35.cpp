@@ -41,6 +41,33 @@ void llama_model_qwen35::load_arch_tensors(llama_model_loader & ml) {
     const int trunk_flags = mtp_only ? TENSOR_NOT_REQUIRED : 0;
     int mtp_flags = !ml.load_mtp ? TENSOR_SKIP : 0;
 
+    // upstream llama.cpp v1.0.0 converts [attn_qkv | attn_gate] and [ssm_beta | ssm_alpha] into one weight each;
+    // either layout is read into the separate weights the graph and the kernels use.
+    // done before the first create_tensor, which sizes its context from the number of weights
+    int n_merged = 0;
+    auto split_merged = [&](llm_tensor merged, llm_tensor first, llm_tensor second, int64_t n_rows_first, int64_t n_rows_second, int il) {
+        const std::string name = tn(merged, "weight", il).str();
+        if (ml.get_weight(name.c_str()) == nullptr) {
+            return;
+        }
+        ml.check_tensor_dims(name, { n_embd, n_rows_first + n_rows_second }, true, false);
+        ml.split_tensor_rows(name, tn(first, "weight", il).str(), tn(second, "weight", il).str(), n_rows_first);
+        n_merged++;
+    };
+    for (int il = 0; il < n_layer; ++il) {
+        if (!hparams.is_recr(il)) {
+            continue;
+        }
+        const int64_t n_v_heads = hparams.ssm_dt_rank;
+        const int64_t key_dim   = hparams.ssm_d_state * hparams.ssm_n_group;
+        const int64_t value_dim = hparams.ssm_d_state * n_v_heads;
+        split_merged(LLM_TENSOR_ATTN_QKV_GATE,      LLM_TENSOR_ATTN_QKV, LLM_TENSOR_ATTN_GATE, key_dim * 2 + value_dim, value_dim, il);
+        split_merged(LLM_TENSOR_SSM_BETA_ALPHA_CAT, LLM_TENSOR_SSM_BETA, LLM_TENSOR_SSM_ALPHA, n_v_heads,               n_v_heads, il);
+    }
+    if (n_merged > 0) {
+        LLAMA_LOG_INFO("%s: reading %d merged attn_qkv_gate/ssm_beta_alpha weights as separate weights\n", __func__, n_merged);
+    }
+
     tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, 0);
 
     // output
@@ -78,8 +105,8 @@ void llama_model_qwen35::load_arch_tensors(llama_model_loader & ml) {
         } else {
             // Linear attention (gated delta net) specific tensors
             // Create tensors with calculated dimensions
-            layer.wqkv           = create_tensor(tn(LLM_TENSOR_ATTN_QKV,       "weight", il), { n_embd, key_dim * 2 + value_dim }, TENSOR_NOT_REQUIRED);
-            layer.wqkv_gate      = create_tensor(tn(LLM_TENSOR_ATTN_GATE,      "weight", il), { n_embd, value_dim }, TENSOR_NOT_REQUIRED);
+            layer.wqkv           = create_tensor(tn(LLM_TENSOR_ATTN_QKV,       "weight", il), { n_embd, key_dim * 2 + value_dim }, flags);
+            layer.wqkv_gate      = create_tensor(tn(LLM_TENSOR_ATTN_GATE,      "weight", il), { n_embd, value_dim }, flags);
             layer.ssm_conv1d     = create_tensor(tn(LLM_TENSOR_SSM_CONV1D,     "weight", il), { hparams.ssm_d_conv, conv_dim }, flags);
             layer.ssm_dt         = create_tensor(tn(LLM_TENSOR_SSM_DT,         "bias",   il), { hparams.ssm_dt_rank }, flags);
             layer.ssm_a          = create_tensor(tn(LLM_TENSOR_SSM_A_NOSCAN,             il), { hparams.ssm_dt_rank }, flags);

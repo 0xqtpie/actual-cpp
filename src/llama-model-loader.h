@@ -47,6 +47,8 @@ struct llama_model_loader {
                 throw std::runtime_error(format("tensor '%s' data is not within the file bounds, model is corrupted or incomplete", ggml_get_name(tensor)));
             }
         }
+
+        llama_tensor_weight(uint16_t idx, size_t offs, ggml_tensor * tensor) : idx(idx), offs(offs), tensor(tensor) {}
     };
 
     // custom comparator to sort weights more nicely by layer
@@ -187,6 +189,10 @@ struct llama_model_loader {
     struct ggml_tensor * create_tensor(
         const llama_hparams & hparams, const buft_list_t * buft_list_cpu, const buft_list_t * buft_list_input, const buft_list_t * buft_list_output,
         const buft_list_t * buft_list_layer, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags);
+
+    // Replaces the weight `merged`, whose rows are the rows of `first` followed by the rows of `second`, with those
+    // two weights. Each reads its own byte range of the merged tensor's file data, so nothing is loaded twice.
+    void split_tensor_rows(const std::string & merged, const std::string & first, const std::string & second, int64_t n_rows_first);
 
     void done_getting_tensors(bool partial = false) const;
 

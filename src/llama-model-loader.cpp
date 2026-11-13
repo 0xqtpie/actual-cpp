@@ -1310,6 +1310,52 @@ struct ggml_tensor * llama_model_loader::create_tensor(
     return tensor;
 }
 
+void llama_model_loader::split_tensor_rows(const std::string & merged, const std::string & first, const std::string & second, int64_t n_rows_first) {
+    const auto it = weights_map.find(merged);
+    if (it == weights_map.end()) {
+        throw std::runtime_error(format("%s: tensor '%s' not found", __func__, merged.c_str()));
+    }
+    for (const std::string & name : { first, second }) {
+        if (weights_map.find(name) != weights_map.end()) {
+            throw std::runtime_error(format("invalid model: tensor '%s' is present together with the merged tensor '%s'",
+                    name.c_str(), merged.c_str()));
+        }
+    }
+
+    const llama_tensor_weight w = it->second;
+    const ggml_tensor * t = w.tensor;
+    const int64_t n_rows = t->ne[1];
+    if (t->ne[2] != 1 || t->ne[3] != 1 || n_rows_first <= 0 || n_rows_first >= n_rows) {
+        throw std::runtime_error(format("%s: tensor '%s' with shape %s cannot be split after row %" PRId64,
+                __func__, merged.c_str(), llama_format_tensor_shape(t).c_str(), n_rows_first));
+    }
+
+    // quantized blocks never span rows, so each half is a contiguous byte range
+    const size_t row_size = ggml_row_size(t->type, t->ne[0]);
+    GGML_ASSERT(ggml_nbytes(t) == row_size*n_rows);
+
+    ggml_init_params params = {
+        /*.mem_size   =*/ 2*ggml_tensor_overhead(),
+        /*.mem_buffer =*/ NULL,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context * ctx = ggml_init(params);
+    if (!ctx) {
+        throw std::runtime_error(format("failed to create ggml context"));
+    }
+    contexts.emplace_back(ctx);
+
+    ggml_tensor * t_first  = ggml_new_tensor_2d(ctx, t->type, t->ne[0], n_rows_first);
+    ggml_tensor * t_second = ggml_new_tensor_2d(ctx, t->type, t->ne[0], n_rows - n_rows_first);
+    ggml_set_name(t_first,  first.c_str());
+    ggml_set_name(t_second, second.c_str());
+
+    weights_map.erase(it);
+    weights_map.emplace(first,  llama_tensor_weight(w.idx, w.offs, t_first));
+    weights_map.emplace(second, llama_tensor_weight(w.idx, w.offs + row_size*n_rows_first, t_second));
+    n_tensors = weights_map.size();
+}
+
 void llama_model_loader::done_getting_tensors(bool partial) const {
     if (n_created > n_tensors) {
         throw std::runtime_error(format("%s: too many tensors created; expected %d, got %d", __func__, n_tensors, n_created));
