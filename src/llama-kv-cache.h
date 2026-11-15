@@ -151,6 +151,11 @@ public:
 
     bool get_can_shift() const override;
 
+    void set_flash_attn(bool enabled) override;
+
+    // cells per block of the per-sequence placement (see find_slot_seq_extent()), 0 when it is off
+    uint32_t get_n_seq_blk() const { return n_seq_blk; }
+
     void clear(bool data) override;
 
     bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;
@@ -216,6 +221,11 @@ public:
     // if cont == true, then the slot must be continuous
     // return empty slot_info on failure
     slot_info find_slot(const llama_ubatch & ubatch, bool cont) const;
+
+    // placement for a cache shared by several sequences: every sequence fills blocks of n_seq_blk cells (the granularity
+    // at which flash attention skips masked cells) that it does not share with other sequences
+    // return false if some token cannot be placed that way (idxs is then left empty)
+    bool find_slot_seq_extent(const llama_ubatch & ubatch, const llama_kv_cells & cells, std::vector<uint32_t> & idxs) const;
 
     // emplace the ubatch context into slot: [sinfo.idxs[0...ubatch.n_tokens - 1]]
     void apply_ubatch(const slot_info & sinfo, const llama_ubatch & ubatch);
@@ -292,6 +302,24 @@ private:
     // the current index from where we start searching for a free slot in the ring buffer of KV cells (see find_slot())
     // note: this is not part of the KV state and it's only used to speed-up the find_slot() method
     std::vector<uint32_t> v_heads;
+
+    // block size of the per-sequence placement that this cache can use (0 = none): the chunk size at which flash
+    // attention skips masked cells on every device that holds its layers, or the value forced by LLAMA_KV_SEQ_EXTENT
+    uint32_t n_seq_blk_cap    = 0;
+    bool     n_seq_blk_forced = false;
+
+    // block size in use: n_seq_blk_cap once the context has confirmed flash attention, otherwise 0
+    uint32_t n_seq_blk = 0;
+
+    // per sequence, the cell after the one that holds its highest position, 0 if it has no cell
+    // (see find_slot_seq_extent()); kept only while n_seq_blk > 0
+    // like v_heads this is a search hint and not part of the KV state
+    std::vector<uint32_t> v_seq_heads;
+
+    // recompute the hint of one sequence / of every sequence from the cells; every operation that removes cells of a
+    // sequence or gives it cells outside apply_ubatch() must call this, otherwise the sequence abandons its block
+    void seq_head_refresh(llama_seq_id seq_id);
+    void seq_heads_refresh();
 
     // TODO: temporary until we refactor to be able to share the same cells between 2 kv caches [TAG_KV_CACHE_SHARE_CELLS]
     llama_kv_cache * other;

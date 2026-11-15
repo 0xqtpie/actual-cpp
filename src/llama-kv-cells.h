@@ -96,6 +96,13 @@ public:
         return has_shift;
     }
 
+    // true if none of the cells [i0, i0 + n) is used
+    bool is_range_empty(uint32_t i0, uint32_t n) const {
+        const auto it = used.lower_bound(i0);
+
+        return it == used.end() || *it >= i0 + n;
+    }
+
     // move cell isrc to idst (used during defrag)
     //void mv(uint32_t isrc, uint32_t idst) {
     //    assert(isrc < pos.size());

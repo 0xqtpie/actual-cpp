@@ -341,6 +341,27 @@ Not CUDA specific. The attention mask of a batch is filled on up to 8 threads (h
 thread as before. The rows hold the same bytes either way. `1` keeps the serial fill, any other positive value sets
 the thread count.
 
+#### LLAMA_KV_SEQ_EXTENT
+
+Not CUDA specific. In a KV cache shared by several sequences (`--kv-unified`) each sequence fills its own blocks of
+256 cells instead of taking the next free cells, so a sequence's cells are not scattered between those of the other
+slots (decode steps of parallel streams, and prompts that reuse the holes of released slots, otherwise interleave
+them cell by cell). It is on by default where flash attention skips masked chunks of the cache: the CUDA tensor-core
+kernel and the Metal kernels, for models with two or more query heads per KV head and no ALiBi bias, with flash
+attention on. Only the placement of cells changes; a context with one sequence, a cache with one stream per sequence
+and every other backend keep the dense placement. No capacity is lost: when no empty block is left, the free cells
+inside the blocks are used as before.
+
+| value | meaning |
+|---|---|
+| unset or empty | automatic: 256-cell blocks under the conditions above, the dense placement otherwise |
+| `0` | off: the dense placement everywhere |
+| `1` | automatic, the same as unset |
+| `N` above 1 | blocks of `N` cells in every shared cache, whatever the backend, the model's heads and the flash attention setting. This is for tests: it does not make a backend skip anything, and attention skips whole blocks only when `N` is a multiple of the backend's chunk (256 on CUDA, 64 on Metal) |
+
+Only decimal integers of at most 9 digits are accepted. Any other value (`on`, `true`, `-1`, `256x`) logs one warning
+and keeps the automatic default, it does not switch the placement off.
+
 #### GGML_CUDA_CUBLAS_COMPUTE_TYPE
 
 Override default, speed-optimized compute types for cuBLAS matrix multiplications.

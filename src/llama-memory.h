@@ -140,6 +140,10 @@ struct llama_memory_i {
     // getters
     virtual bool get_can_shift() const = 0;
 
+    // the context reports whether attention runs as flash attention (known only after the memory is created);
+    // KV caches use it to choose how they place cells
+    virtual void set_flash_attn(bool /*enabled*/) {}
+
     //
     // ops
     //

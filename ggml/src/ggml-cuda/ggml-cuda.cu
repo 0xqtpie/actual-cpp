@@ -7629,8 +7629,19 @@ static int64_t ggml_backend_cuda_fusion_counter(ggml_backend_t backend, const ch
     return -1;
 }
 
+// Cells per chunk that FLASH_ATTN_EXT skips on this device when a chunk is masked for every row of a query tile
+// (the mma kernel, see fattn-common.cuh), 0 if the device runs a kernel without the skip. KV caches shared by several
+// sequences place each sequence in blocks of this size.
+static uint32_t ggml_backend_cuda_dev_fattn_chunk_cells(ggml_backend_dev_t dev) {
+    const ggml_backend_cuda_device_context * ctx = (const ggml_backend_cuda_device_context *) dev->context;
+    return ggml_cuda_fattn_chunk_cells(ctx->device);
+}
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
+    if (strcmp(name, "ggml_backend_dev_fattn_chunk_cells") == 0) {
+        return (void *)ggml_backend_cuda_dev_fattn_chunk_cells;
+    }
     if (strcmp(name, "ggml_backend_cuda_fusion_counter") == 0) {
         return (void *)ggml_backend_cuda_fusion_counter;
     }

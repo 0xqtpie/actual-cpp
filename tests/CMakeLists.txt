@@ -411,6 +411,11 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
 
     # the parallel KQ mask fill of a unified multi-sequence KV cache gives the logits of the serial fill
     llama_build_and_test(test-kq-mask-parallel.cpp)
+
+    # per-sequence block placement in a KV cache shared by several sequences: block purity, off switch, tail removal,
+    # release and refill, capacity (CPU, forced); "auto" runs the default-on gate on the build's own devices
+    llama_build_and_test(test-kv-seq-blocks.cpp)
+    llama_test(test-kv-seq-blocks NAME test-kv-seq-blocks-auto ARGS auto)
 endif()
 
 llama_build_and_test(test-chat-peg-parser.cpp peg-parser/simple-tokenize.cpp)

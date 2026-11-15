@@ -13,9 +13,11 @@
 #include <deque>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <stdexcept>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 
 static bool ggml_is_power_of_2(int n) {
     return (n & (n - 1)) == 0;
@@ -64,6 +66,26 @@ static void ggml_gen_hadamard(ggml_tensor * tensor) {
 //
 // llama_kv_cache
 //
+
+// LLAMA_KV_SEQ_EXTENT as a block size: 0 = off, 1 = automatic (also when unset, empty or not a decimal integer)
+static uint32_t seq_extent_from_env() {
+    const char * env = getenv("LLAMA_KV_SEQ_EXTENT");
+    if (env == nullptr || env[0] == '\0') {
+        return 1;
+    }
+
+    // atoi() would read "on" as 0 and switch the placement off
+    const size_t n_digits = strspn(env, "0123456789");
+    if (env[n_digits] != '\0' || n_digits > 9) {
+        static std::once_flag warned;
+        std::call_once(warned, [env]() {
+            LLAMA_LOG_WARN("llama_kv_cache: LLAMA_KV_SEQ_EXTENT=\"%s\" is not a decimal integer of at most 9 digits, using the default\n", env);
+        });
+        return 1;
+    }
+
+    return (uint32_t) strtoul(env, nullptr, 10);
+}
 
 llama_kv_cache::llama_kv_cache(
         const llama_model & model,
@@ -126,6 +148,8 @@ llama_kv_cache::llama_kv_cache(
 
     const uint32_t n_layer = hparams.n_layer_all;
 
+    uint32_t n_layer_kv = 0; // layers held by this cache
+
     // define a comparator for the buft -> ctx map to ensure that the order is well-defined:
     struct ggml_backend_buft_comparator {
         bool operator()(const ggml_backend_buffer_type_t & lhs, const ggml_backend_buffer_type_t & rhs) const {
@@ -163,6 +187,8 @@ llama_kv_cache::llama_kv_cache(
     for (uint32_t s = 0; s < n_stream; ++s) {
         v_heads[s] = 0;
     }
+
+    v_seq_heads.assign(LLAMA_MAX_SEQ, 0);
 
     v_cells.resize(n_stream);
     for (uint32_t s = 0; s < n_stream; ++s) {
@@ -238,12 +264,28 @@ llama_kv_cache::llama_kv_cache(
 
         ggml_backend_buffer_type_t buft = ggml_backend_cpu_buffer_type();
 
+        uint32_t n_chunk = 0; // cells per chunk that flash attention skips when masked, for this layer
+
         if (offload) {
             auto * dev = model.dev_layer(il);
             buft = ggml_backend_dev_buffer_type(dev);
 
             dev_name = ggml_backend_dev_name(dev);
+
+            // the skip needs grouped queries (more than one query head per KV head) and no ALiBi bias
+            typedef uint32_t (*fattn_chunk_cells_t)(ggml_backend_dev_t);
+            // a device that splits tensors over several backends has no registry
+            ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+            const auto fn = reg == nullptr ? nullptr : (fattn_chunk_cells_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_fattn_chunk_cells");
+            const uint32_t n_head    = hparams.n_head(il);
+            const uint32_t n_head_kv = hparams.n_head_kv(il);
+            if (fn != nullptr && n_head_kv > 0 && n_head % n_head_kv == 0 && n_head/n_head_kv > 1 && hparams.f_max_alibi_bias == 0.0f) {
+                n_chunk = fn(dev);
+            }
         }
+
+        n_seq_blk_cap = n_layer_kv == 0 ? n_chunk : (n_chunk == n_seq_blk_cap ? n_chunk : 0);
+        n_layer_kv++;
 
         LLAMA_LOG_DEBUG("%s: layer %3d: dev = %s\n", __func__, il, dev_name);
 
@@ -272,6 +314,19 @@ llama_kv_cache::llama_kv_cache(
         map_layer_ids[il] = layers.size();
 
         layers.push_back({ il, k, v, k_stream, v_stream, });
+    }
+
+    // Per-sequence blocks only pay where attention skips masked chunks; elsewhere they would widen n_kv for nothing.
+    // LLAMA_KV_SEQ_EXTENT: 0 = off, 1 or unset = automatic, N > 1 = use blocks of N cells whatever the backend (tests).
+    {
+        const uint32_t n_env = seq_extent_from_env();
+        if (n_stream != 1 || n_seq_max <= 1 || n_env == 0 || other != nullptr) {
+            n_seq_blk_cap = 0;
+        } else if (n_env > 1) {
+            n_seq_blk_cap    = n_env;
+            n_seq_blk_forced = true;
+            n_seq_blk        = n_env;
+        }
     }
 
     if (reuse) {
@@ -396,6 +451,8 @@ void llama_kv_cache::clear(bool data) {
         v_heads[s] = 0;
     }
 
+    std::fill(v_seq_heads.begin(), v_seq_heads.end(), 0);
+
     if (data) {
         for (auto & [_, buf] : ctxs_bufs) {
             ggml_backend_buffer_clear(buf.get(), 0);
@@ -441,6 +498,10 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
         if (new_head != cells.size() && new_head < head) {
             head = new_head;
         }
+
+        if (new_head != cells.size()) {
+            seq_head_refresh(seq_id);
+        }
     } else {
         // match any sequence
         for (uint32_t s = 0; s < n_stream; ++s) {
@@ -466,9 +527,47 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
                 head = new_head;
             }
         }
+
+        seq_heads_refresh();
     }
 
     return true;
+}
+
+void llama_kv_cache::seq_head_refresh(llama_seq_id seq_id) {
+    if (n_seq_blk == 0) {
+        return;
+    }
+
+    const auto & cells = v_cells[seq_to_stream[seq_id]];
+
+    uint32_t & hint = v_seq_heads[seq_id];
+
+    const llama_pos pos_max = cells.seq_pos_max(seq_id);
+    if (pos_max < 0) {
+        hint = 0;
+        return;
+    }
+
+    // after a tail removal the cell is just below the old hint, so search backwards from there
+    const uint32_t n = cells.size();
+
+    uint32_t i = std::min(hint, n);
+    for (uint32_t k = 0; k < n; ++k) {
+        i = i == 0 ? n - 1 : i - 1;
+        if (!cells.is_empty(i) && cells.seq_has(i, seq_id) && cells.pos_get(i) == pos_max) {
+            hint = i + 1;
+            return;
+        }
+    }
+
+    hint = 0;
+}
+
+void llama_kv_cache::seq_heads_refresh() {
+    for (uint32_t s = 0; s < n_seq_max; ++s) {
+        seq_head_refresh(s);
+    }
 }
 
 void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
@@ -510,6 +609,8 @@ void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, ll
                 cells.seq_add(i, seq_id_dst);
             }
         }
+
+        seq_head_refresh(seq_id_dst);
 
         return;
     }
@@ -588,6 +689,8 @@ void llama_kv_cache::seq_keep(llama_seq_id seq_id) {
     if (new_head != cells.size() && new_head < head) {
         head = new_head;
     }
+
+    seq_heads_refresh();
 }
 
 void llama_kv_cache::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos shift) {
@@ -638,6 +741,10 @@ void llama_kv_cache::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, ll
     // If we freed up a slot, set head to it so searching can start there.
     // Otherwise we just start the next search from the beginning.
     head = new_head != cells.size() ? new_head : 0;
+
+    if (new_head != cells.size()) {
+        seq_head_refresh(seq_id);
+    }
 }
 
 void llama_kv_cache::seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p1, int d) {
@@ -790,6 +897,8 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
 
         std::vector<uint32_t> v_heads_old; // old positions of the heads, before placing the ubatch
 
+        std::vector<uint32_t> v_seq_heads_old; // old per-sequence hints, before placing the ubatch
+
         std::vector<llama_kv_cells> v_cells; // copy of the old cells, before placing the ubatch
     };
 
@@ -811,7 +920,7 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
 
         // store the old state of the cells in the recovery stack
         {
-            state_t state = { sinfo_new, v_heads, {} };
+            state_t state = { sinfo_new, v_heads, v_seq_heads, {} };
 
             for (uint32_t s = 0; s < sinfo_new.n_stream(); ++s) {
                 auto & cells = v_cells[sinfo_new.strm[s]];
@@ -839,6 +948,8 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
             cells.set(sinfo.idxs[s], it->v_cells[s]);
             head = it->v_heads_old[s];
         }
+
+        v_seq_heads = it->v_seq_heads_old;
     }
 
     if (!success) {
@@ -927,6 +1038,70 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
     }
 
     return updated;
+}
+
+bool llama_kv_cache::find_slot_seq_extent(const llama_ubatch & ubatch, const llama_kv_cells & cells, std::vector<uint32_t> & idxs) const {
+    const uint32_t n_blk = n_seq_blk;
+
+    const uint32_t n_cells  = cells.size();
+    const uint32_t n_blocks = n_cells/n_blk;
+
+    std::unordered_map<llama_seq_id, uint32_t> cand;    // next cell to try, for sequences seen in this ubatch
+    std::unordered_set<uint32_t>               claimed; // blocks started in this ubatch
+    std::unordered_set<uint32_t>               taken;   // cells given out in this ubatch
+
+    uint32_t b_next = 0;
+
+    for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+        const llama_seq_id seq_id = ubatch.seq_id[i][0];
+
+        bool     found = false;
+        uint32_t c     = 0;
+
+        // continue in the block that holds the latest cell of the sequence
+        const auto it = cand.find(seq_id);
+        if (it != cand.end()) {
+            c     = it->second;
+            found = c % n_blk != 0;
+        } else {
+            c     = v_seq_heads[seq_id];
+            found = c % n_blk != 0 && c < n_blocks*n_blk && !cells.is_empty(c - 1) && cells.seq_has(c - 1, seq_id);
+        }
+
+        if (found) {
+            const uint32_t c_end = (c/n_blk + 1)*n_blk;
+            while (c < c_end && (!cells.is_empty(c) || taken.count(c) > 0)) {
+                c++;
+            }
+            found = c < c_end;
+        }
+
+        // start a block: the first one without used cells that no sequence started in this ubatch
+        if (!found) {
+            while (b_next < n_blocks && (claimed.count(b_next) > 0 || !cells.is_range_empty(b_next*n_blk, n_blk))) {
+                b_next++;
+            }
+            if (b_next >= n_blocks) {
+                idxs.clear();
+                return false;
+            }
+
+            claimed.insert(b_next);
+            c = b_next*n_blk;
+            b_next++;
+        }
+
+        if (taken.count(c) > 0) {
+            idxs.clear();
+            return false;
+        }
+
+        taken.insert(c);
+        idxs.push_back(c);
+        cand[seq_id] = c + 1;
+    }
+
+    return true;
 }
 
 llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch, bool cont) const {
@@ -1043,6 +1218,12 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
         if (n_tokens > cells.size()) {
             LLAMA_LOG_ERROR("%s: n_tokens = %d > size = %u\n", __func__, n_tokens, cells.size());
             return { };
+        }
+
+        if (!cont && n_seq_blk > 0) {
+            if (find_slot_seq_extent(ubatch, cells, res.idxs[s])) {
+                continue;
+            }
         }
 
         uint32_t n_tested = 0;
@@ -1174,6 +1355,10 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
 
             for (int32_t s = 0; s < ubatch.n_seq_id[i]; s++) {
                 cells.seq_add(idx, ubatch.seq_id[i][s]);
+
+                if (n_seq_blk > 0) {
+                    v_seq_heads[ubatch.seq_id[i][s]] = idx + 1;
+                }
             }
         }
     }
@@ -1203,6 +1388,21 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
         auto & head = v_heads[sinfo.strm[s]];
 
         head = sinfo.idxs[s].back() + 1;
+    }
+}
+
+void llama_kv_cache::set_flash_attn(bool enabled) {
+    const uint32_t n_blk = n_seq_blk_forced || enabled ? n_seq_blk_cap : 0;
+    if (n_blk != n_seq_blk) {
+        LLAMA_LOG_INFO("%s: per-sequence blocks of %u cells in the shared cache: %s\n", __func__, n_seq_blk_cap, n_blk > 0 ? "on" : "off");
+    }
+    const bool turned_on = n_seq_blk == 0 && n_blk > 0;
+
+    n_seq_blk = n_blk;
+
+    // the hints are not kept while the placement is off
+    if (turned_on) {
+        seq_heads_refresh();
     }
 }
 
@@ -2435,6 +2635,8 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
         }
 
         head = 0;
+
+        seq_heads_refresh();
     }
 
     return true;

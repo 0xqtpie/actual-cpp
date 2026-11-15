@@ -587,3 +587,7 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
 bool ggml_cuda_flash_attn_ext_supported(int device, const ggml_tensor * dst) {
     return ggml_cuda_get_best_fattn_kernel(device, dst) != BEST_FATTN_KERNEL_NONE;
 }
+
+uint32_t ggml_cuda_fattn_chunk_cells(const int device) {
+    return turing_mma_available(ggml_cuda_info().devices[device].cc) ? FATTN_KQ_STRIDE : 0;
+}

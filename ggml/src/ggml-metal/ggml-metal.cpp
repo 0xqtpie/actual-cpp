@@ -4,6 +4,7 @@
 #include "ggml-backend-impl.h"
 
 #include "ggml-metal-device.h"
+#include "ggml-metal-impl.h"
 #include "ggml-metal-context.h"
 #include "ggml-metal-ops.h"
 #include "ggml-metal-tuning.h"
@@ -930,7 +931,23 @@ static int64_t ggml_backend_metal_q4kt_counter(ggml_backend_t backend, ggml_type
     return ggml_metal_op_q4kt_counter(ggml_metal_device_get_props((ggml_metal_device_t) dev->context), type);
 }
 
+// Cells per block for KV caches shared by several sequences (see llama_kv_cache::find_slot_seq_extent): the flash
+// attention block maps skip masked cells in chunks of OP_FLASH_ATTN_EXT_NCPSG (OP_FLASH_ATTN_EXT_VEC_NCPSG for the
+// vec kernels) per query tile, so a sequence must own whole chunks for its neighbours to be skipped.
+static uint32_t ggml_backend_metal_dev_fattn_chunk_cells(ggml_backend_dev_t dev) {
+    GGML_UNUSED(dev);
+
+    constexpr uint32_t n_cells = 256;
+    static_assert(n_cells % OP_FLASH_ATTN_EXT_NCPSG == 0 && n_cells % OP_FLASH_ATTN_EXT_VEC_NCPSG == 0,
+            "blocks must be whole flash attention chunks");
+
+    return n_cells;
+}
+
 static void * ggml_backend_metal_get_proc_address(ggml_backend_reg_t reg, const char * name) {
+    if (strcmp(name, "ggml_backend_dev_fattn_chunk_cells") == 0) {
+        return (void *)ggml_backend_metal_dev_fattn_chunk_cells;
+    }
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *)ggml_backend_metal_get_features;
     }
