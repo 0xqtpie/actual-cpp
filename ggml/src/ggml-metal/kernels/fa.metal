@@ -1319,6 +1319,7 @@ constant bool FC_flash_attn_ext_vec_has_sinks [[function_constant(FC_FLASH_ATTN_
 constant bool FC_flash_attn_ext_vec_has_bias  [[function_constant(FC_FLASH_ATTN_EXT_VEC + 2)]];
 constant bool FC_flash_attn_ext_vec_has_scap  [[function_constant(FC_FLASH_ATTN_EXT_VEC + 3)]];
 constant bool FC_flash_attn_ext_vec_has_kvpad [[function_constant(FC_FLASH_ATTN_EXT_VEC + 4)]];
+constant bool FC_flash_attn_ext_vec_row_list  [[function_constant(FC_FLASH_ATTN_EXT_VEC + 5)]];
 
 //constant float FC_flash_attn_ext_vec_scale         [[function_constant(FC_FLASH_ATTN_EXT_VEC + 10)]];
 //constant float FC_flash_attn_ext_vec_max_bias      [[function_constant(FC_FLASH_ATTN_EXT_VEC + 11)]];
@@ -1400,6 +1401,9 @@ kernel void kernel_flash_attn_ext_vec(
     threadgroup s4_t  * ss4 = (threadgroup s4_t  *) (shmem_f16 +   sgitg*SH         + Q*NSG*PK); // same as above but in s4_t
     threadgroup half  * sm  = (threadgroup half  *) (shmem_f16 +   sgitg*SH + 2*Q*C + Q*NSG*PK); // scratch buffer for mask
     threadgroup o4_t  * so4 = (threadgroup o4_t  *) (shmem_f16 + 2*sgitg*Q*PV       + Q*NSG*PK + NSG*SH); // scratch buffer for the results
+
+    // FC_flash_attn_ext_vec_row_list: the K/V row numbers of the current block
+    threadgroup int   * srow = (threadgroup int *) (shmem_f16 + Q*NSG*PK + NSG*SH + 2*NSG*Q*PV) + sgitg*C;
 
     // store the result for all queries in shared memory (the O matrix from the paper)
     so4 += tiisg;
@@ -1521,6 +1525,18 @@ kernel void kernel_flash_attn_ext_vec(
                 ic = 0;
             }
 
+            // row-list read of F16/F32 K and V: the same rows in the same order as the strided read below, each
+            // addressed through its entry of the list. On GPUs where the strided read slows down past a KV length
+            // (ggml_metal_op_flash_attn_ext_vec_row_list) this form keeps its cost per row.
+            if (FC_flash_attn_ext_vec_row_list) {
+                FOR_UNROLL (short ii = 0; ii < C/NW; ++ii) {
+                    const short i = ii*NW + tiisg;
+
+                    srow[i] = ic + i;
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+            }
+
             if (FC_flash_attn_ext_vec_has_mask) {
                 FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
                     if ((iq1*Q + qq) < args.ne01) {
@@ -1564,7 +1580,19 @@ kernel void kernel_flash_attn_ext_vec(
 
                 // each simdgroup processes Q queries and NE (NW/NL) cache elements
                 FOR_UNROLL (short cc = 0; cc < C/NE; ++cc) {
-                    if (is_same<kd4_t, k4_t>::value) {
+                    if (is_same<kd4_t, k4_t>::value && FC_flash_attn_ext_vec_row_list) {
+                        // the check is always true; without it the read slows down with the KV span like the strided one
+                        const int i11 = srow[NE*cc + ty];
+                        if (i11 >= 0) {
+                            device const k4_t * pk4r = (device const k4_t *) (k + i11*args.nb11) + tx;
+                            FOR_UNROLL (short ii = 0; ii < DK4/NL; ++ii) {
+                                const k4_t k_elem = pk4r[ii*NL];
+                                FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
+                                    mqk[qq][cc] += dot((float4) k_elem, (float4) sq4[qq*PK4 + ii*NL + tx]);
+                                }
+                            }
+                        }
+                    } else if (is_same<kd4_t, k4_t>::value) {
                         FOR_UNROLL (short ii = 0; ii < DK4/NL; ++ii) {
                             const k4_t k_elem = pk4[cc*NE*NS10/4 + ii*NL];
                             FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
@@ -1679,7 +1707,21 @@ kernel void kernel_flash_attn_ext_vec(
                     }
                 }
 
-                if (is_same<vd4_t, v4_t>::value) {
+                if (is_same<vd4_t, v4_t>::value && FC_flash_attn_ext_vec_row_list) {
+                    FOR_UNROLL (short cc = 0; cc < C/NE; ++cc) {
+                        const int i11 = srow[NE*cc + ty];
+                        if (i11 >= 0) {
+                            device const v4_t * pv4r = (device const v4_t *) (v + i11*args.nb21) + tx;
+
+                            FOR_UNROLL (short ii = 0; ii < DV4/NL; ++ii) {
+                                const v4_t v_elem = pv4r[ii*NL];
+                                FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
+                                    lo[qq][ii] += o4_t(float4(v_elem)*float4(ss[qq*C + cc*NE + ty]));
+                                }
+                            }
+                        }
+                    }
+                } else if (is_same<vd4_t, v4_t>::value) {
                     device const v4_t * pv4 = (device const v4_t *) (v + ic*args.nb21);
 
                     pv4 += ty*NS20/4 + tx;

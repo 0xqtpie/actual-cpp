@@ -3933,6 +3933,36 @@ static int32_t ggml_metal_fa_blk_part(void) {
     return e == nullptr || e[0] == 0 || atoi(e) != 0 ? 1 : 0;
 }
 
+// Bytes spanned by the K rows of one head above which the one-row kernels read F16 K/V through a row list.
+// Measured on an M3 Ultra, head size 256: with the strided read the time per row doubles as the span grows past
+// about 130 MB (64k rows of a cache with 4 KV heads, 32k rows with 8), with the row list it stays level; below
+// the span given here (82,432 rows with 4 KV heads, 41,216 with 8) the row list is the slower one.
+#define OP_FLASH_ATTN_EXT_VEC_ROW_LIST_MIN_SPAN (82432LL*2048)
+
+// K/V read form of the one-row kernels (kernels/fa.metal, FC_flash_attn_ext_vec_row_list). Both forms read the same
+// rows in the same order, but the two shaders are not compiled to the same arithmetic everywhere: the outputs differ
+// in the last bits on an M2 Ultra, and on an M3 Ultra for head size 128. The row list is therefore taken only where
+// it was measured and gives the bits of the strided read: an M3 Ultra with head size 256 (on an M5 Max the strided
+// read is the faster one at every span). GGML_METAL_FA_VEC_ROW_LIST=0|1 forces one form; it is read per call so
+// that a test can compare both in one process.
+static bool ggml_metal_op_flash_attn_ext_vec_row_list(const ggml_tensor * op, const ggml_metal_device_props * props) {
+    assert(op->op == GGML_OP_FLASH_ATTN_EXT);
+
+    // the other types are dequantized row by row and have a single read form
+    if (op->src[1]->type != GGML_TYPE_F16) {
+        return false;
+    }
+
+    const char * e = getenv("GGML_METAL_FA_VEC_ROW_LIST");
+    if (e != nullptr && e[0] != 0) {
+        return atoi(e) != 0;
+    }
+
+    return props->device_id == GGML_METAL_DEVICE_M3_ULTRA &&
+        op->src[1]->ne[0] == 256 && op->src[2]->ne[0] == 256 &&
+        op->src[1]->ne[1]*(int64_t) op->src[1]->nb[1] > OP_FLASH_ATTN_EXT_VEC_ROW_LIST_MIN_SPAN;
+}
+
 bool ggml_metal_op_flash_attn_ext_use_vec(const ggml_tensor * op) {
     assert(op->op == GGML_OP_FLASH_ATTN_EXT);
 
@@ -4673,7 +4703,10 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
         // ne20*(nsg)
         // each simdgroup has a full f32 head vector in shared mem to accumulate results
         //
-#define FATTN_SMEM(nsg) (GGML_PAD(((GGML_PAD(ne00, 128) + 4*ncpsg + 2*GGML_PAD(ne20, 128))*(nsg)*nqptg)*(sizeof(float)/2), 16))
+        const bool row_list = ggml_metal_op_flash_attn_ext_vec_row_list(op, props_dev);
+
+        // the row list adds ncpsg row numbers per simdgroup
+#define FATTN_SMEM(nsg) (GGML_PAD(((GGML_PAD(ne00, 128) + 4*ncpsg + 2*GGML_PAD(ne20, 128))*(nsg)*nqptg)*(sizeof(float)/2) + (row_list ? (nsg)*ncpsg*sizeof(int32_t) : 0), 16))
 
         int64_t nsg = 1;
 
@@ -4737,7 +4770,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
             /*.logit_softcap =*/ logit_softcap,
         };
 
-        auto pipeline = ggml_metal_library_get_pipeline_flash_attn_ext_vec(lib, op, has_mask, has_sinks, has_bias, has_scap, has_kvpad, nqptg, cfg.NE, nsg, nwg, use_kv_f16, ns10, ns20);
+        auto pipeline = ggml_metal_library_get_pipeline_flash_attn_ext_vec(lib, op, has_mask, has_sinks, has_bias, has_scap, has_kvpad, nqptg, cfg.NE, nsg, nwg, use_kv_f16, ns10, ns20, row_list);
 
         GGML_ASSERT(nsg*32 <= ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
 

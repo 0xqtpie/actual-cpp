@@ -682,6 +682,8 @@ if (GGML_METAL AND NOT GGML_BACKEND_DL)
     llama_build_and_test(test-metal-recover.cpp)
     # the block map of a partial query tile keeps the flash attention output bitwise
     llama_build_and_test(test-metal-fa-partial.cpp)
+    # the two K/V read forms of the one-row flash attention kernels give the same bits
+    llama_build_and_test(test-metal-fa-vec-row-list.cpp)
 endif()
 
 if (APPLE AND GGML_METAL AND NOT GGML_BACKEND_DL)
