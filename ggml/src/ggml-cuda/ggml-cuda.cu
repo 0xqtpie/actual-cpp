@@ -30,6 +30,7 @@
 #include "ggml-cuda/im2col.cuh"
 #include "ggml-cuda/mmf.cuh"
 #include "ggml-cuda/mmq.cuh"
+#include "ggml-cuda/mmq-few.cuh"
 #include "ggml-cuda/mmq-soa-gemm.cuh"
 #include "ggml-cuda/kqf16-mm.cuh"
 #include "ggml-cuda/mmq-q4k-gemm.cuh"
@@ -731,6 +732,15 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     }
     mmvq_shared_quant.retired.clear();
 
+    if (mmq_few_shared_quant.buffer != nullptr) {
+        CUDA_CHECK(cudaFree(mmq_few_shared_quant.buffer));
+        mmq_few_shared_quant.buffer = nullptr;
+    }
+    for (auto & b : mmq_few_shared_quant.retired) {
+        CUDA_CHECK(cudaFree(b.first));
+    }
+    mmq_few_shared_quant.retired.clear();
+
     if (shared_f16_convert.buffer != nullptr) {
         CUDA_CHECK(cudaFree(shared_f16_convert.buffer));
         shared_f16_convert.buffer = nullptr;
@@ -806,7 +816,7 @@ static bool ggml_backend_buffer_is_cuda(ggml_backend_buffer_t buffer);
 
 static const char * const ggml_cuda_soa_counter_names[GGML_CUDA_SOA_COUNTER_COUNT] = {
     "repack", "mmvq", "mmvq_gate", "mmq", "mmq_gate", "gemm", "gemm_pair", "gemm_swiglu", "get_rows", "refuse",
-    "gemm_ffn",
+    "gemm_ffn", "mmq_few",
 };
 
 // Process-wide totals of the per-context counters, printed at exit with GGML_CUDA_SOA_DEBUG=1.
@@ -2460,6 +2470,10 @@ static bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_t
     if (ggml_cuda_should_use_mmvq(x_up->type, cc, y->ne[1]) || !ggml_cuda_should_use_mmq(x_up->type, cc, y->ne[1], 0, kqf16_takes)) {
         return false;
     }
+    // the mat-muls that the few-row kernel takes in ggml_cuda_mul_mat are not fused
+    if (ggml_cuda_should_use_mmq_few(x_up, y, up, cc)) {
+        return false;
+    }
 
     // The fused kernel needs one block per tile (no stream-k split), so only fuse if the tiling is efficient.
     return ggml_cuda_mmq_fusion_is_efficient(x_up->type, x_up->ne[1], y->ne[1], y->ne[2]*y->ne[3], device);
@@ -2496,7 +2510,9 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     const bool use_mmvq = ggml_cuda_should_use_mmvq(src0->type, cc, ne11);
     const bool use_mmq  = ggml_cuda_should_use_mmq(src0->type, cc, ne11, /*n_experts =*/ 0,
         cc == GGML_CUDA_CC_DGX_SPARK && ggml_cuda_kqf16_takes(src0, src1, dst, cc));
-    if (use_mmvq || use_mmq) {
+    // few-row MMQ takes the batches it is routed for (mmq-few.cu) ahead of MMVQ and MMQ, and only when it supports the op
+    const bool use_mmq_few = ggml_cuda_should_use_mmq_few(src0, src1, dst, cc);
+    if (use_mmvq || use_mmq || use_mmq_few) {
         ggml_cuda_soa_ensure(ctx, src0);
     }
 
@@ -2540,6 +2556,10 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     }
     if (ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, ne11, /*mul_mat_id =*/ false)) {
         ggml_cuda_mul_mat_f(ctx, src0, src1, nullptr, dst);
+        return;
+    }
+    if (use_mmq_few) {
+        ggml_cuda_mul_mat_q_few(ctx, src0, src1, dst);
         return;
     }
     if (use_mmvq) {
@@ -5885,6 +5905,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 sv.ne10_padded = 0;
                 cuda_ctx->mmvq_shared_quant_generation++;
 
+                cuda_ctx->mmq_few_shared_quant.invalidate();
+                cuda_ctx->mmq_few_shared_quant_generation++;
+
                 auto & sf = cuda_ctx->shared_f16_convert;
                 sf.src1 = nullptr;
                 sf.src1_data = nullptr;
@@ -6101,6 +6124,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 if (cuda_ctx->mmvq_shared_quant.invalidates(node)) {
                     cuda_ctx->mmvq_shared_quant.invalidate();
                 }
+                if (cuda_ctx->mmq_few_shared_quant.invalidates(node)) {
+                    cuda_ctx->mmq_few_shared_quant.invalidate();
+                }
                 if (cuda_ctx->fattn_act.invalidates(node)) {
                     cuda_ctx->fattn_act.invalidate();
                 }
@@ -6143,6 +6169,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                         }
                         if (cuda_ctx->mmvq_shared_quant.invalidates(cgraph->nodes[j])) {
                             cuda_ctx->mmvq_shared_quant.invalidate();
+                        }
+                        if (cuda_ctx->mmq_few_shared_quant.invalidates(cgraph->nodes[j])) {
+                            cuda_ctx->mmq_few_shared_quant.invalidate();
                         }
                         if (cuda_ctx->shared_f16_convert.invalidates(cgraph->nodes[j])) {
                             cuda_ctx->shared_f16_convert.invalidate();
@@ -7616,6 +7645,12 @@ static int64_t ggml_backend_cuda_fusion_counter(ggml_backend_t backend, const ch
     if (strcmp(name, "gdn_mma_enabled") == 0) {
         return ggml_cuda_gdn_mma_enabled(ggml_cuda_info().devices[ctx->device].cc);
     }
+    if (strcmp(name, "mmq_few") == 0) {
+        return ctx->mmq_few_launches;
+    }
+    if (strcmp(name, "mmq_few_quant_hit") == 0) {
+        return ctx->mmq_few_quant_hits;
+    }
     if (strcmp(name, "fattn_skip_build") == 0) {
         // 1 when FLASH_ATTN_EXT runs on the mma kernel that reads the chunk map on this device
         return turing_mma_available(ggml_cuda_info().devices[ctx->device].cc);
@@ -7629,6 +7664,47 @@ static int64_t ggml_backend_cuda_fusion_counter(ggml_backend_t backend, const ch
     return -1;
 }
 
+// Test hook (test-backend-ops): 1 when a MUL_MAT with this weight type, row length, number of weight rows and number of
+// src1 columns is routed to the few-row MMQ kernel on this backend's device (GGML_CUDA_MMQ_FEW and the routes in
+// mmq-few.cu), 0 when not, -1 when the backend is not CUDA. The kernel can still decline the op
+// (ggml_cuda_mmq_few_supported).
+static int64_t ggml_backend_cuda_mmq_few_routed(ggml_backend_t backend, int type, int64_t ne00, int64_t ne01, int64_t ncols) {
+    if (!ggml_backend_is_cuda(backend)) {
+        return -1;
+    }
+    const ggml_backend_cuda_context * ctx = (const ggml_backend_cuda_context *) backend->context;
+    const int cc = ggml_cuda_info().devices[ctx->device].cc;
+    return ggml_cuda_mmq_few_device_supported(cc) && ggml_cuda_mmq_few_routed((ggml_type) type, cc, ne00, ne01, ncols);
+}
+
+// Test hook (test-backend-ops): the route table for an explicit mode and compute capability, without the environment
+// and the device of any backend (ggml_cuda_mmq_few_route_table); -1 in builds without the kernel (HIP, MUSA).
+static int64_t ggml_backend_cuda_mmq_few_route_table(int mode, int cc, int type, int64_t ne00, int64_t ne01, int64_t ncols) {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    GGML_UNUSED_VARS(mode, cc, type, ne00, ne01, ncols);
+    return -1;
+#else
+    return ggml_cuda_mmq_few_route_table(mode, cc, (ggml_type) type, ne00, ne01, ncols);
+#endif
+}
+
+// Test hook (test-backend-ops): 1 when the few-row MMQ kernel supports this MUL_MAT node on the backend's device
+// (ggml_cuda_mmq_few_supported), 0 when it declines it, -1 when the backend is not CUDA.
+static int64_t ggml_backend_cuda_mmq_few_supported(ggml_backend_t backend, const ggml_tensor * mul_mat) {
+    if (!ggml_backend_is_cuda(backend)) {
+        return -1;
+    }
+    const ggml_backend_cuda_context * ctx = (const ggml_backend_cuda_context *) backend->context;
+    const int cc = ggml_cuda_info().devices[ctx->device].cc;
+    return ggml_cuda_mmq_few_supported(mul_mat->src[0], mul_mat->src[1], mul_mat, cc);
+}
+
+// Test hook (test-backend-ops): overrides the GGML_CUDA_MMQ_FEW mode (0 off, 1 measured routes, 2 all, 3 upstream; -1 ends the
+// override) and returns the previous override, so one process can compare a mat-mul with the kernel on and off.
+static int ggml_backend_cuda_mmq_few_set_mode(int mode) {
+    return ggml_cuda_mmq_few_set_mode_override(mode);
+}
+
 // Cells per chunk that FLASH_ATTN_EXT skips on this device when a chunk is masked for every row of a query tile
 // (the mma kernel, see fattn-common.cuh), 0 if the device runs a kernel without the skip. KV caches shared by several
 // sequences place each sequence in blocks of this size.
@@ -7639,6 +7715,21 @@ static uint32_t ggml_backend_cuda_dev_fattn_chunk_cells(ggml_backend_dev_t dev) 
 
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
+    if (strcmp(name, "ggml_backend_cuda_mmq_few_routed") == 0) {
+        return (void *)ggml_backend_cuda_mmq_few_routed;
+    }
+    if (strcmp(name, "ggml_backend_cuda_mmq_few_parse_mode") == 0) {
+        return (void *)ggml_cuda_mmq_few_parse_mode;
+    }
+    if (strcmp(name, "ggml_backend_cuda_mmq_few_route_table") == 0) {
+        return (void *)ggml_backend_cuda_mmq_few_route_table;
+    }
+    if (strcmp(name, "ggml_backend_cuda_mmq_few_supported") == 0) {
+        return (void *)ggml_backend_cuda_mmq_few_supported;
+    }
+    if (strcmp(name, "ggml_backend_cuda_mmq_few_set_mode") == 0) {
+        return (void *)ggml_backend_cuda_mmq_few_set_mode;
+    }
     if (strcmp(name, "ggml_backend_dev_fattn_chunk_cells") == 0) {
         return (void *)ggml_backend_cuda_dev_fattn_chunk_cells;
     }

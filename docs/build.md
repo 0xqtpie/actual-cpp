@@ -325,8 +325,36 @@ for slices of 256 tokens or more (both GEMMs). It needs an sm_90 or newer image 
 keeps the barrier loop on every device. `GGML_CUDA_RING_DEBUG_STALL=1` is for tests only: it adds 20 us sleeps to one
 warp per block to force the widest drift the ring allows.
 
-#### GGML_CUDA_FA_SKIP_MASKED
+#### GGML_CUDA_MMQ_FEW
 
+Quantized mat-muls with 2 to 32 input rows (batched decode, speculative verify batches) can run a few-row int8
+tensor-core kernel (a port of upstream llama.cpp's `mul_mat_q_few`) instead of MMVQ and MMQ. It is on by default only on
+a DGX Spark (GB10), the one device where it was measured faster than MMVQ and MMQ; every other GPU keeps MMVQ and MMQ for
+every mat-mul unless the variable is set. On a DGX Spark it needs a build that contains the sm_121 image
+(`-DCMAKE_CUDA_ARCHITECTURES=121` or a list that includes it) and takes Q8_0, Q4_K and Q6_K weights of 256 rows or
+more: every batch of 2 to 32 rows for row lengths under 8192, and for longer rows Q4_K at 2 to 24, Q8_0 at 2 to 16 and
+Q6_K at 9 to 32 rows. Q8_0 weights in the SoA layout are read in place. The outputs differ from MMVQ and MMQ in fp32
+rounding and in the precision of the activation scales; a mat-mul the kernel does not support (a row length that is not
+a multiple of 256 or of its ring stage, more than 32 rows, an unaligned view) keeps MMVQ or MMQ bit for bit. The kernel
+keeps one quantized copy of its input per context, at most about 0.6 MB of device memory, allocated on first use.
+
+Values: unset or empty is the default above. `0`, `off` or `false` (any case) never uses the kernel. `upstream` uses
+upstream's ranges (from 3 to 6 rows by weight type up to 24 rows, row lengths of 2048 or more) on every NVIDIA GPU from
+Ampere to Blackwell; they were tuned upstream on an RTX 5090 against upstream's kernels and are not measured against
+this tree's MMVQ and MMQ. `all` is for tests and measurements: it routes every mat-mul the kernel supports to it. Any
+other value (including one with surrounding whitespace) logs one warning and keeps the default. HIP, MUSA and
+`GGML_CUDA_FORCE_CUBLAS` builds never use it.
+
+#### GGML_CUDA_GEMM_RING
+
+The Q8_0 SoA GEMM and the int8 Q4_K GEMM run an mbarrier-ring main loop instead of a CTA barrier per stage, with
+bitwise identical outputs: on GB10 for padded slices of 1024 tokens or more (Q8_0) and 512 or more (Q4_K), on sm_120
+for slices of 256 tokens or more (both GEMMs). It needs an sm_90 or newer image for the device in the build; with an older one
+(for example sm_80/sm_89 PTX JIT-compiled on sm_120) the GEMMs keep the barrier loop. `0`, `off` or `false` (any case)
+keeps the barrier loop on every device. `GGML_CUDA_RING_DEBUG_STALL=1` is for tests only: it adds 20 us sleeps to one
+warp per block to force the widest drift the ring allows.
+
+#### GGML_CUDA_FA_SKIP_MASKED
 The tensor-core flash attention kernel skips every 256-cell chunk of the KV cache that the mask drops for all rows of a
 query tile, on by default with bitwise identical outputs (a fully masked chunk adds exactly zero to every row). It
 applies to masked attention with grouped queries (two or more query heads per KV head) over a cache of 1024 cells or

@@ -6212,6 +6212,527 @@ struct test_mul_mat_shared_input_replay : public test_case {
     }
 };
 
+// CUDA few-row MMQ (ggml-cuda/mmq-few.cu): an int8 tensor-core kernel for MUL_MAT with 2 to 32 src1 columns, routed
+// per device, weight type, row length and column count; GGML_CUDA_MMQ_FEW=0 turns it off, =all takes every mat-mul
+// the kernel supports.
+
+// 1 when the backend routes such a MUL_MAT to the kernel, 0 when not, -1 off CUDA.
+static int64_t cuda_mmq_few_routed(ggml_backend_t backend, ggml_type type, int64_t k, int64_t m, int64_t n) {
+    ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    if (reg == nullptr) {
+        return -1;
+    }
+    using routed_t = int64_t (*)(ggml_backend_t, int, int64_t, int64_t, int64_t);
+    auto fn = (routed_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_mmq_few_routed");
+    return fn ? fn(backend, (int) type, k, m, n) : -1;
+}
+
+// Overrides the kernel's mode on the CUDA backend (0 off, -1 back to the environment); returns the previous override.
+static int cuda_mmq_few_set_mode(ggml_backend_t backend, int mode) {
+    ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    using set_mode_t = int (*)(int);
+    auto fn = reg ? (set_mode_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_mmq_few_set_mode") : nullptr;
+    return fn ? fn(mode) : -1;
+}
+
+// The kernel's shape contract: 1 to 32 columns, rows of whole 256-value units, and a whole number of ring stages per row
+// (2 units per stage, 1 for Q6_K, three or four column groups and the 32-row tiles of two column groups on tall matrices).
+static bool cuda_mmq_few_shape_supported(ggml_backend_t backend, ggml_type type, int64_t m, int64_t n, int64_t k) {
+    const bool tall_type = type == GGML_TYPE_Q3_K || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K ||
+        type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_IQ4_XS;
+    if (!tall_type && type != GGML_TYPE_Q6_K && type != GGML_TYPE_Q8_0) {
+        return false;
+    }
+    if (n < 1 || n > 32 || k % 256 != 0) {
+        return false;
+    }
+    const int64_t ncg  = (n + 7) / 8;
+    const int64_t nsm  = cuda_kq_route_counter(backend, "nsm");
+    const bool    tall = tall_type && ncg == 2 && m >= nsm * 32;
+    const int64_t units_per_stage = type == GGML_TYPE_Q6_K || ncg > 2 || tall ? 1 : 2;
+    return (k / 256) % units_per_stage == 0;
+}
+
+// One MUL_MAT with n src1 columns. The kernel must run exactly when the backend routes the shape to it and the shape is
+// inside its contract (launch counter), and never otherwise. post_compute_check repeats the product with the kernel
+// off: a mat-mul the kernel did not take must not change by a bit, and with `signs` (src1 of +1 and -1 in equal parts,
+// which every activation quantizer represents exactly) a mat-mul it took must agree with MMVQ / MMQ to the rounding of
+// the src1 scales, which a wrong row, scale or min in the kernel does not.
+struct test_mul_mat_few : public test_case {
+    const ggml_type type_a;
+    const int64_t m;
+    const int64_t n;
+    const int64_t k;
+    const std::array<int64_t, 2> bs;
+    const std::array<int64_t, 2> nr;
+    const bool weights; // src0 in a weights buffer (the Q8_0 SoA layout on sm_120 and GB10)
+    const bool signs;
+    int64_t expected = 0;
+    bool on_cuda = false;
+
+    std::string vars() override {
+        return "mmq_few," + VARS_TO_STR8(type_a, m, n, k, bs, nr, weights, signs);
+    }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    uint64_t op_flops(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return 2 * m * n * k * bs[0] * nr[0] * bs[1] * nr[1];
+    }
+
+    test_mul_mat_few(ggml_type type_a, int64_t m, int64_t n, int64_t k, bool weights = false, bool signs = false,
+            std::array<int64_t, 2> bs = {1, 1}, std::array<int64_t, 2> nr = {1, 1})
+        : type_a(type_a), m(m), n(n), k(k), bs(bs), nr(nr), weights(weights), signs(signs) {}
+
+    bool use_weight_context() override { return weights; }
+
+    const char * unsupported_reason(ggml_backend_t backend) override {
+        const int64_t routed = cuda_mmq_few_routed(backend, type_a, k, m, n);
+        on_cuda  = routed >= 0;
+        expected = routed == 1 && cuda_mmq_few_shape_supported(backend, type_a, m, n, k) ? 1 : 0;
+        return nullptr;
+    }
+
+    std::pair<const char *, int64_t> cuda_fusion_runs() override { return { "mmq_few", expected }; }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (signs && strcmp(t->name, "b") == 0) {
+                std::vector<float> v(ggml_nelements(t));
+                std::default_random_engine gen(4321);
+                std::uniform_int_distribution<int> pick(0, 1);
+                for (float & x : v) {
+                    x = pick(gen) == 0 ? -1.0f : 1.0f;
+                }
+                ggml_backend_tensor_set(t, v.data(), 0, ggml_nbytes(t));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override { return build_graph(ctx, ctx); }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        ggml_tensor * a = ggml_new_tensor_4d(weights ? ctx_weights : ctx, type_a, k, m, bs[0], bs[1]);
+        ggml_set_name(a, "a");
+        ggml_tensor * b = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, k, n, bs[0]*nr[0], bs[1]*nr[1]);
+        ggml_set_name(b, "b");
+        ggml_tensor * out = ggml_mul_mat(ctx, a, b);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    bool post_compute_check(ggml_backend_t backend, ggml_context * ctx, ggml_context * ctx_weights) override {
+        GGML_UNUSED(ctx_weights);
+        if (!on_cuda) {
+            return true;
+        }
+        ggml_tensor * out = ggml_get_tensor(ctx, "out");
+        std::vector<float> on(ggml_nelements(out));
+        ggml_backend_tensor_get(out, on.data(), 0, ggml_nbytes(out));
+
+        const int prev = cuda_mmq_few_set_mode(backend, 0);
+        const ggml_status status = ggml_backend_graph_compute(backend, gf);
+        cuda_mmq_few_set_mode(backend, prev);
+        if (status != GGML_STATUS_SUCCESS) {
+            printf("[few-row MMQ off: compute failed] ");
+            return false;
+        }
+        std::vector<float> off(on.size());
+        ggml_backend_tensor_get(out, off.data(), 0, ggml_nbytes(out));
+
+        if (expected == 0) {
+            if (memcmp(on.data(), off.data(), on.size() * sizeof(float)) != 0) {
+                printf("[a mat-mul few-row MMQ does not take differs from the kernel-off path] ");
+                return false;
+            }
+            return true;
+        }
+        if (!signs) {
+            return true;
+        }
+        double max_abs = 0.0;
+        double max_diff = 0.0;
+        for (size_t i = 0; i < on.size(); ++i) {
+            max_abs  = std::max(max_abs, fabs((double) off[i]));
+            max_diff = std::max(max_diff, fabs((double) on[i] - (double) off[i]));
+        }
+        // The paths keep the src1 scales in different precision: fp16 in MMVQ, fp32 in MMQ and in this kernel; for the
+        // K-quants with mins both tensor-core kernels keep fp16 scales and block sums, which they round differently.
+        const double tol = type_a == GGML_TYPE_Q4_K || type_a == GGML_TYPE_Q5_K ? 1e-3 : 2e-4;
+        if (!(max_diff <= tol * max_abs)) {
+            printf("[few-row MMQ differs from the kernel-off path by %g of %g] ", max_diff, max_abs);
+            return false;
+        }
+        return true;
+    }
+
+    std::string op_desc(ggml_tensor * tensor) override { GGML_UNUSED(tensor); return ggml_op_name(GGML_OP_MUL_MAT); }
+};
+
+// The route table for an explicit mode (0 off, 1 the device's measured routes, 2 all, 3 upstream's ranges) and compute
+// capability, read without the environment or any device; -1 off CUDA.
+static int64_t cuda_mmq_few_route_table(ggml_backend_t backend, int mode, int cc, ggml_type type, int64_t k, int64_t m, int64_t n) {
+    ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    using table_t = int64_t (*)(int, int, int, int64_t, int64_t, int64_t);
+    auto fn = reg ? (table_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_mmq_few_route_table") : nullptr;
+    return fn ? fn(mode, cc, (int) type, k, m, n) : -1;
+}
+
+// 1 when the kernel supports the MUL_MAT node on the backend's device, 0 when it declines it, -1 off CUDA.
+static int64_t cuda_mmq_few_supported(ggml_backend_t backend, const ggml_tensor * mul_mat) {
+    ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    using supported_t = int64_t (*)(ggml_backend_t, const ggml_tensor *);
+    auto fn = reg ? (supported_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_mmq_few_supported") : nullptr;
+    return fn ? fn(backend, mul_mat) : -1;
+}
+
+// The route table, written out: which mat-muls each device class sends to the kernel by default and under
+// GGML_CUDA_MMQ_FEW=upstream. A table edit has to change this list too. Only DGX Spark (compute capability 1210) has
+// default routes; every other compute capability routes nothing, so its mat-muls keep MMVQ and MMQ. The case also checks
+// that a quantized MUL_MAT with an F16 src1 never reaches the kernel: the backend does not take the op and the kernel's
+// own check declines it.
+struct test_mul_mat_few_routes : public test_case {
+    std::string vars() override { return "mmq_few_routes"; }
+
+    const char * unsupported_reason(ggml_backend_t backend) override {
+        return cuda_mmq_few_route_table(backend, 1, 1210, GGML_TYPE_Q4_K, 5120, 5120, 4) < 0 ? "few-row MMQ: needs a CUDA build with the kernel" : nullptr;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, 4);
+        ggml_set_name(a, "a");
+        ggml_tensor * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, 2);
+        ggml_set_name(b, "b");
+        ggml_tensor * out = ggml_mul_mat(ctx, a, b);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    bool post_compute_check(ggml_backend_t backend, ggml_context * ctx, ggml_context * ctx_weights) override {
+        GGML_UNUSED(ctx);
+        GGML_UNUSED(ctx_weights);
+        enum { OFF = 0, ROUTES = 1, ALL = 2, UPSTREAM = 3 };
+        static const int gb10 = 1210;
+        static const ggml_type kernel_types[] = { GGML_TYPE_Q8_0, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K,
+                                                  GGML_TYPE_Q6_K, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS };
+        bool ok = true;
+        const auto expect = [&](int mode, int cc, ggml_type type, int64_t k, int64_t m, int64_t n, int64_t want) {
+            const int64_t got = cuda_mmq_few_route_table(backend, mode, cc, type, k, m, n);
+            if (got != want) {
+                printf("[few-row MMQ route mode=%d cc=%d %s k=%lld m=%lld n=%lld: %lld, expected %lld] ", mode, cc,
+                       ggml_type_name(type), (long long) k, (long long) m, (long long) n, (long long) got, (long long) want);
+                ok = false;
+            }
+        };
+
+        // DGX Spark, default
+        struct cell { ggml_type type; int64_t k, m, n, want; };
+        static const cell gb10_cells[] = {
+            { GGML_TYPE_Q6_K, 17408, 5120,  8, 0 }, { GGML_TYPE_Q6_K, 17408, 5120,  9, 1 },
+            { GGML_TYPE_Q6_K, 17408, 5120, 32, 1 }, { GGML_TYPE_Q6_K, 17408, 5120, 33, 0 },
+            { GGML_TYPE_Q6_K,  8192, 5120,  8, 0 }, { GGML_TYPE_Q6_K,  7936, 5120,  2, 1 },
+            { GGML_TYPE_Q6_K,  5120, 5120, 32, 1 }, { GGML_TYPE_Q6_K,  5120, 5120,  1, 0 },
+            { GGML_TYPE_Q8_0, 17408, 5120,  2, 1 }, { GGML_TYPE_Q8_0, 17408, 5120, 16, 1 },
+            { GGML_TYPE_Q8_0, 17408, 5120, 17, 0 }, { GGML_TYPE_Q8_0,  8192, 5120, 17, 0 },
+            { GGML_TYPE_Q8_0,  7936, 5120, 17, 1 }, { GGML_TYPE_Q8_0,  5120, 5120, 32, 1 },
+            { GGML_TYPE_Q8_0,  5120, 5120, 33, 0 }, { GGML_TYPE_Q8_0,  5120, 5120,  1, 0 },
+            { GGML_TYPE_Q4_K, 17408, 5120,  2, 1 }, { GGML_TYPE_Q4_K, 17408, 5120,  8, 1 },
+            { GGML_TYPE_Q4_K, 17408, 5120,  9, 1 }, { GGML_TYPE_Q4_K, 17408, 5120, 24, 1 },
+            { GGML_TYPE_Q4_K, 17408, 5120, 25, 0 }, { GGML_TYPE_Q4_K,  7936, 5120, 32, 1 },
+            { GGML_TYPE_Q4_K,  8192, 5120, 32, 0 }, { GGML_TYPE_Q4_K,  5120, 5120,  2, 1 },
+            { GGML_TYPE_Q4_K,  5120, 5120,  1, 0 }, { GGML_TYPE_Q4_K,  5120, 5120, 33, 0 },
+            { GGML_TYPE_Q4_K,  5120,  255,  4, 0 }, { GGML_TYPE_Q4_K,  5120,  256,  4, 1 },
+            { GGML_TYPE_Q8_0,  5120,  255,  4, 0 }, { GGML_TYPE_Q8_0,  5120,  256,  4, 1 },
+            { GGML_TYPE_Q6_K,  5120,  255,  4, 0 }, { GGML_TYPE_Q6_K,  5120,  256,  4, 1 },
+            { GGML_TYPE_Q4_K,  1792, 5120,  4, 0 }, { GGML_TYPE_Q4_K,  2048, 5120,  4, 1 },
+            { GGML_TYPE_Q8_0,  1792, 5120,  4, 0 }, { GGML_TYPE_Q8_0,  2048, 5120,  4, 1 },
+            { GGML_TYPE_Q6_K,  1792, 5120,  4, 0 }, { GGML_TYPE_Q6_K,  2048, 5120,  4, 1 },
+        };
+        for (const cell & c : gb10_cells) {
+            expect(ROUTES, gb10, c.type, c.k, c.m, c.n, c.want);
+        }
+        for (ggml_type type : { GGML_TYPE_Q3_K, GGML_TYPE_Q5_K, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS }) {
+            for (int64_t n = 1; n <= 33; ++n) {
+                expect(ROUTES, gb10, type, 5120, 5120, n, 0);
+            }
+        }
+
+        // every other compute capability, default: nothing is routed
+        for (int cc : { 610, 700, 750, 800, 860, 870, 890, 900, 1000, 1030, 1200, 1300 }) {
+            for (ggml_type type : kernel_types) {
+                for (int64_t k : { 2048, 5120, 17408 }) {
+                    for (int64_t m : { 256, 5120 }) {
+                        for (int64_t n = 1; n <= 33; ++n) {
+                            expect(ROUTES, cc, type, k, m, n, 0);
+                        }
+                    }
+                }
+            }
+        }
+
+        // upstream's ranges, the same on every compute capability
+        struct range { ggml_type type; int64_t n_min; };
+        static const range upstream_ranges[] = {
+            { GGML_TYPE_Q3_K, 3 }, { GGML_TYPE_Q5_K, 3 }, { GGML_TYPE_Q4_K, 4 }, { GGML_TYPE_IQ4_NL, 4 },
+            { GGML_TYPE_Q6_K, 4 }, { GGML_TYPE_Q8_0, 5 }, { GGML_TYPE_IQ3_S, 5 }, { GGML_TYPE_IQ4_XS, 6 },
+        };
+        for (int cc : { 800, 890, 1200, gb10 }) {
+            for (const range & r : upstream_ranges) {
+                for (int64_t n = 1; n <= 33; ++n) {
+                    const int64_t want = n >= r.n_min && n <= 24;
+                    expect(UPSTREAM, cc, r.type, 5120, 5120, n, want);
+                    expect(UPSTREAM, cc, r.type, 17408, 1, n, want);
+                    expect(UPSTREAM, cc, r.type, 1792, 5120, n, 0);
+                }
+            }
+            expect(UPSTREAM, cc, GGML_TYPE_Q4_0, 5120, 5120, 8, 0);
+        }
+
+        // off and all
+        for (int cc : { 890, 1200, gb10 }) {
+            for (ggml_type type : kernel_types) {
+                for (int64_t n : { 1, 2, 8, 24, 32 }) {
+                    expect(OFF, cc, type, 5120, 5120, n, 0);
+                    expect(ALL, cc, type, 5120, 5120, n, n >= 2);
+                }
+            }
+        }
+
+        // GGML_CUDA_MMQ_FEW values: exact tokens only, anything else is not a mode (the backend warns and keeps the default)
+        {
+            ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+            ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+            using parse_t = int (*)(const char *);
+            auto parse = reg ? (parse_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_mmq_few_parse_mode") : nullptr;
+            struct value { const char * text; int want; };
+            static const value values[] = {
+                { nullptr, ROUTES }, { "", ROUTES }, { "0", OFF }, { "off", OFF }, { "OFF", OFF }, { "false", OFF },
+                { "False", OFF }, { "all", ALL }, { "ALL", ALL }, { "upstream", UPSTREAM }, { "0 ", -1 }, { " 0", -1 },
+                { "no", -1 }, { "disable", -1 }, { "none", -1 }, { "1", -1 }, { "on", -1 }, { "all ", -1 }, { "00", -1 },
+            };
+            for (const value & v : values) {
+                const int got = parse ? parse(v.text) : -2;
+                if (got != v.want) {
+                    printf("[GGML_CUDA_MMQ_FEW='%s' parses as %d, expected %d] ", v.text ? v.text : "(unset)", got, v.want);
+                    ok = false;
+                }
+            }
+        }
+
+        // the backend's own device follows the table of its class: off DGX Spark nothing is routed by default
+        const int prev = cuda_mmq_few_set_mode(backend, ROUTES);
+        const bool is_gb10 = cuda_kq_route_counter(backend, "gb10") == 1;
+        for (ggml_type type : kernel_types) {
+            for (int64_t k : { 2048, 5120, 17408 }) {
+                for (int64_t n = 1; n <= 33; ++n) {
+                    const int64_t got = cuda_mmq_few_routed(backend, type, k, 5120, n);
+                    if (!is_gb10 && got != 0) {
+                        printf("[few-row MMQ routes %s k=%lld n=%lld by default off DGX Spark] ", ggml_type_name(type), (long long) k, (long long) n);
+                        ok = false;
+                    }
+                    if (is_gb10 && got == 1 && cuda_mmq_few_route_table(backend, ROUTES, gb10, type, k, 5120, n) != 1) {
+                        printf("[few-row MMQ routes %s k=%lld n=%lld outside the DGX Spark table] ", ggml_type_name(type), (long long) k, (long long) n);
+                        ok = false;
+                    }
+                }
+            }
+        }
+        cuda_mmq_few_set_mode(backend, prev);
+
+        // a quantized weight with an F16 src1: the backend does not take the op and the kernel declines it, while it
+        // supports the same mat-mul with an F32 src1 wherever the device has the kernel
+        ggml_init_params params = { ggml_tensor_overhead() * 8, nullptr, true };
+        ggml_context_ptr tmp(ggml_init(params));
+        ggml_tensor * w   = ggml_new_tensor_2d(tmp.get(), GGML_TYPE_Q4_K, 2048, 256);
+        ggml_tensor * x32 = ggml_new_tensor_2d(tmp.get(), GGML_TYPE_F32, 2048, 4);
+        ggml_tensor * x16 = ggml_new_tensor_2d(tmp.get(), GGML_TYPE_F16, 2048, 4);
+        ggml_tensor * y32 = ggml_mul_mat(tmp.get(), w, x32);
+        ggml_tensor * y16 = ggml_mul_mat(tmp.get(), w, x16);
+        ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(tmp.get(), backend));
+        if (!buf) {
+            printf("[few-row MMQ: no buffer for the src1 type check] ");
+            return false;
+        }
+        if (ggml_backend_supports_op(backend, y16)) {
+            printf("[the backend takes a quantized MUL_MAT with an F16 src1] ");
+            ok = false;
+        }
+        if (cuda_mmq_few_supported(backend, y16) != 0) {
+            printf("[few-row MMQ supports an F16 src1] ");
+            ok = false;
+        }
+        // with every supported mat-mul routed, the device query is 1 exactly when the device has the kernel
+        const int prev_all = cuda_mmq_few_set_mode(backend, ALL);
+        const int64_t device_has_kernel = cuda_mmq_few_routed(backend, GGML_TYPE_Q4_K, 2048, 256, 4);
+        cuda_mmq_few_set_mode(backend, prev_all);
+        if (cuda_mmq_few_supported(backend, y32) != device_has_kernel) {
+            printf("[few-row MMQ does not support the F32 twin of the F16 case] ");
+            ok = false;
+        }
+        return ok;
+    }
+
+    std::string op_desc(ggml_tensor * tensor) override { GGML_UNUSED(tensor); return ggml_op_name(GGML_OP_MUL_MAT); }
+};
+
+// A weight the kernel declines for its alignment: a view of a Q4_K weight that starts 8 bytes into its base (the kernel
+// loads rows in 16-byte pieces). The case is routed to the kernel on DGX Spark and with GGML_CUDA_MMQ_FEW=all or
+// upstream, and must keep MMVQ (4 columns) or MMQ (13) in every mode: no kernel launch, bitwise equal to the kernel-off
+// path.
+struct test_mul_mat_few_unaligned_view : public test_case {
+    const int64_t m;
+    const int64_t n;
+    const int64_t k;
+
+    std::string vars() override {
+        return "mmq_few_unaligned_view," + VARS_TO_STR3(m, n, k);
+    }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    uint64_t op_flops(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return 2 * m * n * k;
+    }
+
+    test_mul_mat_few_unaligned_view(int64_t m, int64_t n, int64_t k) : m(m), n(n), k(k) {}
+
+    bool use_weight_context() override { return true; }
+
+    const char * unsupported_reason(ggml_backend_t backend) override {
+        return cuda_mmq_few_route_table(backend, 1, 1210, GGML_TYPE_Q4_K, 5120, 5120, 4) < 0 ? "few-row MMQ: needs a CUDA build with the kernel" : nullptr;
+    }
+
+    std::pair<const char *, int64_t> cuda_fusion_runs() override { return { "mmq_few", 0 }; }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        if (ggml_tensor * b = ggml_get_tensor(ctx, "b")) {
+            init_tensor_uniform(b);
+        }
+        if (ggml_tensor * w_base = ggml_get_tensor(ctx, "w_base")) {
+            std::vector<float> wf((size_t) m * k);
+            std::uniform_real_distribution<float> distribution(-1.0f, 1.0f);
+            std::default_random_engine gen(2718);
+            for (float & v : wf) {
+                v = distribution(gen);
+            }
+            std::vector<uint8_t> wq(ggml_nbytes(w_base), 0);
+            ggml_quantize_chunk(GGML_TYPE_Q4_K, wf.data(), wq.data() + 8, 0, m, k, nullptr);
+            ggml_backend_tensor_set(w_base, wq.data(), 0, wq.size());
+        }
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        GGML_UNUSED(ctx);
+        GGML_ABORT("needs the weight context");
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        ggml_tensor * w_base = ggml_new_tensor_2d(ctx_weights, GGML_TYPE_Q4_K, k, m + 1);
+        ggml_set_name(w_base, "w_base");
+        ggml_tensor * a = ggml_view_2d(ctx, w_base, k, m, w_base->nb[1], 8);
+        ggml_set_name(a, "a");
+        ggml_tensor * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        ggml_set_name(b, "b");
+        ggml_tensor * out = ggml_mul_mat(ctx, a, b);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    bool post_compute_check(ggml_backend_t backend, ggml_context * ctx, ggml_context * ctx_weights) override {
+        GGML_UNUSED(ctx_weights);
+        ggml_tensor * out = ggml_get_tensor(ctx, "out");
+        if (cuda_mmq_few_supported(backend, out) != 0) {
+            printf("[few-row MMQ supports a weight view that is not 16-byte aligned] ");
+            return false;
+        }
+        std::vector<float> on(ggml_nelements(out));
+        ggml_backend_tensor_get(out, on.data(), 0, ggml_nbytes(out));
+        const int prev = cuda_mmq_few_set_mode(backend, 0);
+        const ggml_status status = ggml_backend_graph_compute(backend, gf);
+        cuda_mmq_few_set_mode(backend, prev);
+        if (status != GGML_STATUS_SUCCESS) {
+            printf("[few-row MMQ off: compute failed] ");
+            return false;
+        }
+        std::vector<float> off(on.size());
+        ggml_backend_tensor_get(out, off.data(), 0, ggml_nbytes(out));
+        if (memcmp(on.data(), off.data(), on.size() * sizeof(float)) != 0) {
+            printf("[a mat-mul few-row MMQ does not take differs from the kernel-off path] ");
+            return false;
+        }
+        return true;
+    }
+
+    std::string op_desc(ggml_tensor * tensor) override { GGML_UNUSED(tensor); return ggml_op_name(GGML_OP_MUL_MAT); }
+};
+
+// Two few-row mat-muls of one input: when the kernel takes both and their weight types share a src1 layout (with or
+// without block sums), the second reuses the first one's src1 image, and never otherwise (a Q4_K and a Q6_K reader
+// each quantize). The stale-image and replay hazards are covered by the shared_input cases at few-row batch sizes.
+struct test_mul_mat_few_shared : public test_case {
+    const ggml_type type_w1;
+    const ggml_type type_w2;
+    const int64_t n;
+    const int64_t k;
+    const int64_t t;
+    int64_t expected = 0;
+
+    std::string vars() override {
+        return "mmq_few_shared," + VARS_TO_STR5(type_w1, type_w2, n, k, t);
+    }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    uint64_t op_flops(ggml_tensor * tensor) override {
+        GGML_UNUSED(tensor);
+        return 2 * 2 * n * k * t;
+    }
+
+    test_mul_mat_few_shared(ggml_type type_w1, ggml_type type_w2, int64_t n, int64_t k, int64_t t)
+        : type_w1(type_w1), type_w2(type_w2), n(n), k(k), t(t) {}
+
+    const char * unsupported_reason(ggml_backend_t backend) override {
+        const auto takes = [&](ggml_type type) {
+            return cuda_mmq_few_routed(backend, type, k, n, t) == 1 && cuda_mmq_few_shape_supported(backend, type, n, t, k);
+        };
+        const auto sums = [](ggml_type type) { return type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K; };
+        expected = takes(type_w1) && takes(type_w2) && sums(type_w1) == sums(type_w2) ? 1 : 0;
+        return nullptr;
+    }
+
+    std::pair<const char *, int64_t> cuda_fusion_runs() override { return { "mmq_few_quant_hit", expected }; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, t);
+        ggml_set_name(x, "x");
+        ggml_tensor * w1 = ggml_new_tensor_2d(ctx, type_w1, k, n);
+        ggml_set_name(w1, "w1");
+        ggml_tensor * w2 = ggml_new_tensor_2d(ctx, type_w2, k, n);
+        ggml_set_name(w2, "w2");
+        ggml_tensor * out = ggml_add(ctx, ggml_mul_mat(ctx, w1, x), ggml_mul_mat(ctx, w2, x));
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string op_desc(ggml_tensor * tensor) override { GGML_UNUSED(tensor); return ggml_op_name(GGML_OP_MUL_MAT); }
+};
+
 // Q8_0 SoA weight layout (CUDA: default on sm_120 and GB10, off with GGML_CUDA_Q8_0_SOA=0; ggml-cuda/soa.cuh).
 //
 // The CUDA backend repacks a contiguous Q8_0 weight in a USAGE_WEIGHTS buffer into a per-row
@@ -6244,14 +6765,17 @@ static double soa_test_max_abs_diff(const float * a, const float * b, size_t n) 
 
 // SoA readers (MMVQ for t <= 8, MMQ otherwise) against the GGUF readers, bit for bit: the
 // same product through w_plain (repacked) and through a row view of a byte-identical
-// GGUF base (views are never repacked), subtracted.
+// GGUF base (views are never repacked), subtracted. With `few` the GGUF weight is a plain compute-buffer tensor (never
+// repacked either), which the few-row MMQ kernel takes where a view is left to MMVQ / MMQ: where the kernel is routed
+// the case compares its SoA reader with its GGUF reader, elsewhere the MMVQ / MMQ readers as before.
 struct test_mul_mat_q8_0_soa_bitwise : public test_case {
     const int64_t n; // output columns per weight
     const int64_t k; // reduction dim (must be a multiple of 256 for the repack)
     const int64_t t; // input rows (1..8 -> MMVQ, >=9 -> MMQ on sm_120)
+    const bool few;
 
     std::string vars() override {
-        return VARS_TO_STR3(n, k, t);
+        return (few ? "mmq_few_soa," : "") + VARS_TO_STR3(n, k, t);
     }
 
     double max_nmse_err() override {
@@ -6267,12 +6791,16 @@ struct test_mul_mat_q8_0_soa_bitwise : public test_case {
         return 2 * 2 * n * k * t;
     }
 
-    test_mul_mat_q8_0_soa_bitwise(int64_t n = 1024, int64_t k = 5120, int64_t t = 1)
-        : n(n), k(k), t(t) {}
+    test_mul_mat_q8_0_soa_bitwise(int64_t n = 1024, int64_t k = 5120, int64_t t = 1, bool few = false)
+        : n(n), k(k), t(t), few(few) {}
 
     bool use_weight_context() override { return true; }
 
-    std::vector<std::string> soa_paths(ggml_backend_t) override {
+    std::vector<std::string> soa_paths(ggml_backend_t backend) override {
+        if (few && cuda_mmq_few_routed(backend, GGML_TYPE_Q8_0, k, n, t) == 1 &&
+                cuda_mmq_few_shape_supported(backend, GGML_TYPE_Q8_0, n, t, k)) {
+            return { "repack", "mmq_few" };
+        }
         return { "repack", t <= 8 ? "mmvq" : "mmq" };
     }
 
@@ -6304,10 +6832,12 @@ struct test_mul_mat_q8_0_soa_bitwise : public test_case {
         ggml_tensor * w_plain = ggml_new_tensor_2d(ctx_weights, GGML_TYPE_Q8_0, k, n);
         ggml_set_name(w_plain, "w_plain");
 
-        ggml_tensor * w_base = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, k, n + 32);
+        ggml_tensor * w_base = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, k, few ? n : n + 32);
         ggml_set_name(w_base, "w_base");
-        ggml_tensor * w_view = ggml_view_2d(ctx, w_base, k, n, w_base->nb[1], 0);
-        ggml_set_name(w_view, "w_view");
+        ggml_tensor * w_view = few ? w_base : ggml_view_2d(ctx, w_base, k, n, w_base->nb[1], 0);
+        if (!few) {
+            ggml_set_name(w_view, "w_view");
+        }
 
         ggml_tensor * y1 = ggml_mul_mat(ctx, w_plain, a);
         ggml_set_name(y1, "y1");
@@ -6587,6 +7117,10 @@ struct test_mul_mat_q8_0_soa_ffn : public test_case {
     std::vector<std::string> soa_paths(ggml_backend_t backend) override {
         if (t == 1) {
             return { "repack", "mmvq_gate", "mmvq" };
+        }
+        if (t > 1 && cuda_mmq_few_routed(backend, GGML_TYPE_Q8_0, n_embd, n_ff, t) == 1 &&
+                cuda_mmq_few_shape_supported(backend, GGML_TYPE_Q8_0, n_ff, t, n_embd)) {
+            return { "repack", "mmq_few" };
         }
         if (t <= 8) {
             return { "repack", "mmvq" };
@@ -13182,12 +13716,77 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_mmvq_shared_replay(GGML_TYPE_Q4_K, 1024, 5120));
     test_cases.emplace_back(new test_mul_mat_mmvq_shared_replay(GGML_TYPE_Q8_0, 1024, 5120));
 
+    // CUDA few-row MMQ: 1 to 4 column groups, 32-row tiles (6170 rows), K = 18 units (uneven over the warps) and 9 units
+    // (one unit per ring stage, which the 2-unit stages decline)
+    for (ggml_type type_a : {GGML_TYPE_Q8_0, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K,
+                             GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS}) {
+        for (int64_t k : {4608, 2304}) {
+            test_cases.emplace_back(new test_mul_mat_few(type_a, 1000,  8, k));
+            test_cases.emplace_back(new test_mul_mat_few(type_a, 6170, 13, k));
+            test_cases.emplace_back(new test_mul_mat_few(type_a, 1000, 21, k));
+            test_cases.emplace_back(new test_mul_mat_few(type_a, 1000, 30, k));
+        }
+    }
+    // model-sized rows, weights in a weights buffer (Q8_0: the SoA reader where the layout is on) and src1 of +1 / -1,
+    // compared with the kernel-off path to fp32 rounding; every column count class and the partial groups
+    for (ggml_type type_a : {GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_Q5_K, GGML_TYPE_Q3_K, GGML_TYPE_IQ4_XS,
+                             GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_NL}) {
+        for (int64_t n : {2, 5, 8, 9, 13, 16, 17, 21, 24, 25, 29, 32}) {
+            test_cases.emplace_back(new test_mul_mat_few(type_a, 1000, n, 5120, true, true));
+        }
+        test_cases.emplace_back(new test_mul_mat_few(type_a, 6170, 12, 5120, true, true));
+        test_cases.emplace_back(new test_mul_mat_few(type_a, 520, 6, 17408, true, true));
+    }
+    // Q8_0 in the GGUF layout (a compute-buffer weight is never repacked), broadcast and batched src0 / src1
+    for (int64_t n : {5, 13, 21}) {
+        test_cases.emplace_back(new test_mul_mat_few(GGML_TYPE_Q8_0, 1000, n, 5120, false, true));
+    }
+    test_cases.emplace_back(new test_mul_mat_few(GGML_TYPE_Q4_K, 64, 13, 4608, false, true, {3, 2}, {2, 2}));
+    test_cases.emplace_back(new test_mul_mat_few(GGML_TYPE_Q6_K, 63,  5, 2304, false, true, {3, 2}, {2, 2}));
+    test_cases.emplace_back(new test_mul_mat_few(GGML_TYPE_Q8_0, 63,  5, 4608, false, true, {3, 2}, {2, 2}));
+    // the kernel's SoA Q8_0 reader against its GGUF reader, bit for bit, for 1, 2 and 3 column groups
+    for (int64_t t : {2, 8, 9, 16, 17, 24, 25, 32}) {
+        test_cases.emplace_back(new test_mul_mat_q8_0_soa_bitwise(1024, 5120, t, true));
+    }
+    // declined: a row length under 2048 (no route starts below it), a row that is not a whole number of ring stages,
+    // more than 32 columns, one column, and the cells GB10 leaves to MMVQ / MMQ (a weight of under 256 rows, Q6_K rows
+    // of 8192 values or more up to 8 columns, such Q8_0 rows from 17 columns and Q4_K rows from 25). These keep MMVQ /
+    // MMQ, bit for bit.
+    test_cases.emplace_back(new test_mul_mat_few(GGML_TYPE_Q4_K,  520, 29, 17408, true));
+    test_cases.emplace_back(new test_mul_mat_few(GGML_TYPE_Q4_K,   48,  4,  5120, true));
+    test_cases.emplace_back(new test_mul_mat_few(GGML_TYPE_Q6_K,  520,  4, 17408, true));
+    test_cases.emplace_back(new test_mul_mat_few(GGML_TYPE_Q8_0,  520, 21, 17408, true));
+    test_cases.emplace_back(new test_mul_mat_few(GGML_TYPE_Q6_K, 1000,  4, 1792, true));
+    test_cases.emplace_back(new test_mul_mat_few(GGML_TYPE_Q8_0, 1000,  4, 1792, true));
+    test_cases.emplace_back(new test_mul_mat_few(GGML_TYPE_Q4_K, 1000,  4, 2304, true));
+    test_cases.emplace_back(new test_mul_mat_few(GGML_TYPE_Q8_0, 1000, 12, 2304, true));
+    test_cases.emplace_back(new test_mul_mat_few(GGML_TYPE_Q4_K, 1000, 33, 5120, true));
+    test_cases.emplace_back(new test_mul_mat_few(GGML_TYPE_Q8_0, 1000, 48, 5120, true));
+    test_cases.emplace_back(new test_mul_mat_few(GGML_TYPE_Q4_K, 1000,  1, 5120, true));
+    // the route table against its written-out list, and the two shapes the kernel declines before any shape check: an
+    // F16 src1 (inside the routes case) and a weight view that is not 16-byte aligned
+    test_cases.emplace_back(new test_mul_mat_few_routes());
+    test_cases.emplace_back(new test_mul_mat_few_unaligned_view(1000,  4, 5120));
+    test_cases.emplace_back(new test_mul_mat_few_unaligned_view(1000, 13, 5120));
+    // the src1 image of a few-row batch is shared by the mat-muls of one input with the same layout, and is neither kept
+    // across an in-graph write into the input nor across graph evaluations
+    for (int64_t t : {4, 13, 21}) {
+        test_cases.emplace_back(new test_mul_mat_few_shared(GGML_TYPE_Q4_K, GGML_TYPE_Q4_K, 1000, 5120, t));
+        test_cases.emplace_back(new test_mul_mat_few_shared(GGML_TYPE_Q8_0, GGML_TYPE_Q6_K, 1000, 5120, t));
+        test_cases.emplace_back(new test_mul_mat_few_shared(GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, 1000, 5120, t));
+        for (ggml_type type_w : {GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K}) {
+            test_cases.emplace_back(new test_mul_mat_shared_input_inplace(type_w, 1024, 5120, t));
+            test_cases.emplace_back(new test_mul_mat_shared_input_replay(type_w, 1024, 5120, t));
+        }
+    }
+
     // Q8_0 SoA layout (CUDA sm_120 and GB10 by default; not supported elsewhere): bitwise
     // A/B of the SoA readers against the GGUF readers (t 1..8 MMVQ, 9/512 MMQ; K 256 is the
     // smallest eligible K, 5120 a production shape).
     for (int64_t t : {1, 2, 3, 4, 5, 6, 7, 8, 9, 512}) {
         test_cases.emplace_back(new test_mul_mat_q8_0_soa_bitwise(1024, 256, t));
-        test_cases.emplace_back(new test_mul_mat_q8_0_soa_bitwise(1024, 5120, t));
+        // 4864 = 19 units of 256: a row length few-row MMQ declines up to 16 rows, so MMVQ and MMQ keep these cases
+        test_cases.emplace_back(new test_mul_mat_q8_0_soa_bitwise(1024, t > 1 && t <= 9 ? 4864 : 5120, t));
     }
     // SoA GEMM at the Qwen3.8 Q8_0 shapes, the split-K shape n = 1024 and sliced batches
     // (3072 = 2048 + a 1024 tail); t = 2049 pads its 1-token tail on GB10 and reads through SoA MMQ on sm_120.

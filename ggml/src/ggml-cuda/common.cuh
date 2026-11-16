@@ -126,6 +126,14 @@ static __device__ __forceinline__ void ggml_cuda_syncwarp() {
 #endif // GGML_USE_HIP
 }
 
+static __device__ __forceinline__ void ggml_cuda_prefetch_l2(const void * p) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    asm volatile("prefetch.global.L2 [%0];" :: "l"(p));
+#else
+    GGML_UNUSED(p);
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+}
+
 static __device__ __forceinline__ void ggml_cuda_pdl_sync() {
 #if defined(GGML_CUDA_USE_PDL) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_HOPPER
     cudaGridDependencySynchronize();
@@ -1478,6 +1486,7 @@ enum ggml_cuda_soa_counter {
     GGML_CUDA_SOA_GET_ROWS,
     GGML_CUDA_SOA_REFUSE,
     GGML_CUDA_SOA_GEMM_FFN,
+    GGML_CUDA_SOA_MMQ_FEW,
     GGML_CUDA_SOA_COUNTER_COUNT,
 };
 
@@ -1685,6 +1694,11 @@ struct ggml_backend_cuda_context {
     mmq_shared_quant_cache mmvq_shared_quant;
     // bumped together with mmq_shared_quant_generation at every graph walk
     uint64_t mmvq_shared_quant_generation = 0;
+    // The same for few-row MMQ (mmq-few.cu): its src1 image depends on the input bytes and on whether the weight type
+    // needs the block sums (type_x holds a weight type of the entry's layout), so the mat-muls of one input that share
+    // a layout (FFN gate / up, the attention projections) quantize it once. Same buffer and invalidation rules.
+    mmq_shared_quant_cache mmq_few_shared_quant;
+    uint64_t mmq_few_shared_quant_generation = 0;
     // last ggml_cuda_mmq_get_J_max result per (type, fallback), keyed by ne11 (cc is fixed per device)
     int mmq_jmax_memo_ne11[2 * GGML_TYPE_COUNT] = {};
     int mmq_jmax_memo[2 * GGML_TYPE_COUNT] = {};
@@ -1822,6 +1836,10 @@ struct ggml_backend_cuda_context {
     bool cuda_graph_capture_active = false;
     // prefill activation-format fusions run (ggml_backend_cuda_fusion_counter, names in ggml-cuda.cu)
     int64_t pf_fusion_counters[GGML_CUDA_PF_COUNT] = {};
+    // few-row MMQ launches (ggml_backend_cuda_fusion_counter "mmq_few")
+    int64_t mmq_few_launches = 0;
+    // few-row MMQ launches that reused the src1 image of an earlier one ("mmq_few_quant_hit")
+    int64_t mmq_few_quant_hits = 0;
     // {producer, MUL_MAT src1} for inputs whose first MUL_MAT reader runs the fused Q4_K/Q6_K f16 GEMM: the
     // multi-reader inputs (producer == src1) and single-reader inputs read through a RESHAPE of a MUL (producer = the
     // MUL). A fused norm computing the producer (ADD + RMS_NORM + MUL, RMS_NORM * w * silu) also writes the src1 f16

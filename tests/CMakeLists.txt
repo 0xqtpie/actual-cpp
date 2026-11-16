@@ -550,6 +550,23 @@ if (GGML_CUDA)
     llama_test(test-backend-ops NAME test-backend-ops-cuda-pf-q4k-off
                ARGS test -b CUDA0 -o MUL_MAT -p "pf_|kqf16_ffn,|rms_silu_projection")
     set_tests_properties(test-backend-ops-cuda-pf-q4k-off PROPERTIES ENVIRONMENT GGML_CUDA_Q4K_SOA=0)
+    # the few-row MMQ cases (ggml-cuda/mmq-few.cu) at the default environment (the measured routes of the device, none
+    # off GB10; the plain test-backend-ops ctest is excluded on GB10), with every mat-mul the kernel supports routed to
+    # it, so each type and column-group count stays covered on devices whose routes skip it, with upstream's ranges
+    # (GGML_CUDA_MMQ_FEW=upstream), and the quantized MUL_MAT cases with the
+    # kernel off (the weight types it reads), where it must never launch and MMVQ / MMQ keep their coverage
+    llama_test(test-backend-ops NAME test-backend-ops-cuda-mmq-few
+               ARGS test -b CUDA0 -o MUL_MAT -p "mmq_few|^type_w=.*,t=(4|13|21)$")
+    set_tests_properties(test-backend-ops-cuda-mmq-few PROPERTIES ENVIRONMENT_MODIFICATION "GGML_CUDA_MMQ_FEW=unset:")
+    llama_test(test-backend-ops NAME test-backend-ops-cuda-mmq-few-all
+               ARGS test -b CUDA0 -o MUL_MAT -p "mmq_few|^type_w=.*,t=(4|13|21)$")
+    set_tests_properties(test-backend-ops-cuda-mmq-few-all PROPERTIES ENVIRONMENT GGML_CUDA_MMQ_FEW=all)
+    llama_test(test-backend-ops NAME test-backend-ops-cuda-mmq-few-upstream
+               ARGS test -b CUDA0 -o MUL_MAT -p "mmq_few|^type_w=.*,t=(4|13|21)$")
+    set_tests_properties(test-backend-ops-cuda-mmq-few-upstream PROPERTIES ENVIRONMENT GGML_CUDA_MMQ_FEW=upstream)
+    llama_test(test-backend-ops NAME test-backend-ops-cuda-mmq-few-off
+               ARGS test -b CUDA0 -o MUL_MAT -p "mmq_few|type_a=(q8_0|q3_K|q4_K|q5_K|q6_K|iq3_s|iq4_nl|iq4_xs),|^type_w=.*,t=(4|13|21)$")
+    set_tests_properties(test-backend-ops-cuda-mmq-few-off PROPERTIES ENVIRONMENT GGML_CUDA_MMQ_FEW=0)
     # the Q8_0 MUL_MAT cases with the Q8_0 SoA layout forced off, so the GGUF-layout MMQ/MMVQ readers stay covered
     # on sm_120 and GB10, where the layout is the default
     llama_test(test-backend-ops NAME test-backend-ops-cuda-q8soa-off
