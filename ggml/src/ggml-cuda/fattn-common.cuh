@@ -5,6 +5,7 @@
 #include "vecdotq.cuh"
 
 #include <cstdint>
+#include <numeric>
 
 #define FATTN_KQ_STRIDE       256
 #define HALF_MAX_HALF         __float2half(65504.0f/2) // Use neg. of this instead of -INFINITY to initialize KQ max vals to avoid NaN upon subtraction.
@@ -794,6 +795,41 @@ static bool ggml_cuda_fattn_skip_masked_enabled() {
     return env == nullptr || env[0] == '\0' || atoi(env) != 0;
 }
 
+// GGML_CUDA_FA_ALIGN_BLOCKS=0 keeps the Stream-K block count that cuts output tiles at many K/V offsets on DGX Spark.
+// Unset or empty means on. Read at every launch (not cached); a captured CUDA graph keeps the launch it captured.
+static bool ggml_cuda_fattn_align_blocks_enabled() {
+    const char * env = getenv("GGML_CUDA_FA_ALIGN_BLOCKS");
+    return env == nullptr || env[0] == '\0' || atoi(env) != 0;
+}
+
+// Stream-K gives block b the work [b*W/nblocks, (b+1)*W/nblocks) of W = ntiles_dst * (K/V tiles), so a block starts
+// inside an output tile at the fraction frac(b*ntiles_dst/nblocks) of the K/V walk. This is the number of distinct
+// fractions, i.e. of places in K/V that the blocks read at the same time.
+static int ggml_cuda_fattn_stream_k_offsets(const int nblocks, const int ntiles_dst) {
+    return nblocks / std::gcd(nblocks, ntiles_dst);
+}
+
+// Block count for a Stream-K launch on DGX Spark. The device reads K/V from system memory: blocks that walk K/V in
+// step share each cache line once, blocks at many different offsets each pull their own copy, and a launch with 24
+// offsets takes 3.3 to 4.4 times as long as one with up to 4 once K/V no longer fits the L2 cache (8 offsets: 1.5x,
+// 12: 2.2x). From 8 offsets on, select upstream's route: when output tiles fill at least 75 percent of the device,
+// run one block per output tile with no fixup pass; otherwise keep the original Stream-K count. Returns nblocks
+// unchanged for every other launch.
+static int ggml_cuda_fattn_stream_k_aligned_blocks(
+        const int cc, const bool async_kv_preload, const int nblocks, const int max_blocks, const int ntiles_dst, const int ntiles_KV) {
+    GGML_UNUSED(ntiles_KV);
+    constexpr int max_offsets = 8;
+    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc != GGML_CUDA_CC_DGX_SPARK || !async_kv_preload) {
+        return nblocks;
+    }
+    if (nblocks % ntiles_dst == 0 || ggml_cuda_fattn_stream_k_offsets(nblocks, ntiles_dst) < max_offsets) {
+        return nblocks;
+    }
+    const int tiles_nwaves = (ntiles_dst + max_blocks - 1) / max_blocks;
+    const int tiles_efficiency_percent = 100 * ntiles_dst / (max_blocks*tiles_nwaves);
+    return tiles_efficiency_percent >= 75 ? ntiles_dst : nblocks;
+}
+
 template<int D, int ncols1, int ncols2> // D == head size
 __launch_bounds__(D, 1)
 static __global__ void flash_attn_stream_k_fixup_uniform(
@@ -1288,6 +1324,12 @@ void launch_fattn(
                 : nblocks_stream_k_raw;
 
             blocks_num.x = nblocks_stream_k;
+            if (ggml_cuda_fattn_align_blocks_enabled()) {
+                blocks_num.x = ggml_cuda_fattn_stream_k_aligned_blocks(cc, async_kv_preload, nblocks_stream_k, max_blocks, ntiles_dst, ntiles_KV);
+                if ((int) blocks_num.x != nblocks_stream_k) {
+                    ctx.pf_fusion_counters[GGML_CUDA_PF_FATTN_ALIGN]++;
+                }
+            }
         }
 
         if (ntiles_dst % blocks_num.x != 0) { // Fixup is only needed if the SMs work on fractional tiles.

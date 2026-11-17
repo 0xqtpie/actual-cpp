@@ -362,6 +362,19 @@ more, which is where a cache shared by several sequences (`--kv-unified`) spends
 once per graph evaluation and shared by the attention layers that read the same mask. `0` keeps the full walk. The
 variable is read at every launch.
 
+#### GGML_CUDA_FA_ALIGN_BLOCKS
+
+DGX Spark (GB10) only, on by default. The tensor-core flash attention kernel splits a batch into output tiles and,
+when it runs Stream-K, splits the work evenly over the blocks the device runs at once (96 for the head-size-256
+kernel). A block that starts inside an output tile starts reading the KV cache at that point, and the number of
+distinct starting points is `blocks / gcd(blocks, output tiles)`. GB10 reads the cache from system memory, so blocks
+that walk it in step share each cache line while blocks at many different points each pull their own copy: with 24
+starting points a launch over a 64k-cell cache takes four times as long as with 3. When a launch would have 8 or more,
+it follows upstream's route: when output tiles fill at least 75 percent of the device, it switches to one block per
+output tile with no Stream-K fixup pass. Below that efficiency threshold it keeps upstream's Stream-K count. Changed
+launches are bit-identical to a 1024-row batch, which already uses the whole-tile launch. `0` keeps the old block count.
+The variable is read at every launch.
+
 #### LLAMA_KQ_MASK_THREADS
 
 Not CUDA specific. The attention mask of a batch is filled on up to 8 threads (half the hardware threads) once it has

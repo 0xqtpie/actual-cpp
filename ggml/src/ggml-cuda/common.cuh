@@ -1470,6 +1470,7 @@ enum ggml_cuda_pf_counter {
     GGML_CUDA_PF_Q4K_RING,            // an int8 Q4_K GEMM launch ran the mbarrier-ring main loop
     GGML_CUDA_PF_FATTN_ACT_SCAN,      // a FLASH_ATTN_EXT launch scanned its mask for the masked-chunk skip
     GGML_CUDA_PF_FATTN_ACT_HIT,       // a FLASH_ATTN_EXT launch reused the chunk map of an earlier node of the walk
+    GGML_CUDA_PF_FATTN_ALIGN,         // a Stream-K FLASH_ATTN_EXT launch gave every output tile the same number of blocks (DGX Spark)
     GGML_CUDA_PF_COUNT,
 };
 
