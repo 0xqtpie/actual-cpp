@@ -7,6 +7,13 @@
 
 #define LLAMA_MAX_SEQ 256
 
+// a ubatch keeps recurrent rollback snapshots only when it is no wider per sequence than a verify window
+// (draft + 1 <= n_rs_seq + 1 tokens): nothing rolls back into wider (prompt) ubatches, so they take the
+// snapshot-free path of a context without rollback
+inline bool llama_rs_keep(uint32_t n_rs_seq, uint32_t n_seq_tokens) {
+    return n_rs_seq > 0 && n_seq_tokens <= n_rs_seq + 1;
+}
+
 struct llama_cparams {
     uint32_t n_ctx;           // context size used during inference
     uint32_t n_ctx_seq;       // context for a single sequence

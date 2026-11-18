@@ -78,6 +78,9 @@ public:
     // per-seq rollback index
     std::vector<uint32_t> rs_idx;
 
+    // per-seq: the last ubatch of the seq wrote rollback snapshots (see llama_rs_keep)
+    std::vector<bool> rs_ok;
+
     void set_rs_idx(llama_seq_id seq_id, uint32_t idx);
 
     // computed before each graph build

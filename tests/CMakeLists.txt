@@ -360,6 +360,8 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
         ARGS --merged-layout-test -s 1068021971)
     llama_test(test-llama-archs NAME test-nextn-order
         ARGS --nextn-order-test -s 1068021971)
+    llama_test(test-llama-archs NAME test-rs-keep
+        ARGS --rs-keep-test -s 1068021971)
 
     if (GGML_METAL)
         llama_test(test-llama-archs NAME test-qwen4exp-mtp-metal
@@ -453,6 +455,10 @@ llama_test(test-server-task)
 add_executable(test-server-prefill-budget test-server-prefill-budget.cpp)
 target_include_directories(test-server-prefill-budget PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
 llama_test(test-server-prefill-budget)
+
+add_executable(test-server-spec-policy test-server-spec-policy.cpp)
+target_include_directories(test-server-spec-policy PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+llama_test(test-server-spec-policy)
 llama_build_and_test(
     test-peg-parser.cpp
     peg-parser/simple-tokenize.cpp

@@ -34,6 +34,7 @@ llama_memory_recurrent::llama_memory_recurrent(
 
     this->n_rs_seq = n_rs_seq;
     rs_idx.assign(n_seq_max, 0);
+    rs_ok.assign(n_seq_max, false);
 
     cells.clear();
     cells.resize(mem_size);
@@ -145,6 +146,7 @@ void llama_memory_recurrent::clear(bool data) {
     }
 
     std::fill(rs_idx.begin(), rs_idx.end(), 0);
+    std::fill(rs_ok.begin(), rs_ok.end(), false);
 }
 
 bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
@@ -164,6 +166,7 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
             set_rs_idx(seq_id, 0);
         } else {
             std::fill(rs_idx.begin(), rs_idx.end(), 0);
+            std::fill(rs_ok.begin(), rs_ok.end(), false);
         }
     }
 
@@ -181,7 +184,7 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
             // partial rollback via per-token snapshot index (bounded by n_rs_seq)
             if (0 < p0 && p0 <= cell.pos && p1 > cell.pos) {
                 const llama_pos rollback = cell.pos - (p0 - 1);
-                if (rollback >= 1 && rollback <= (llama_pos) n_rs_seq) {
+                if (rollback >= 1 && rollback <= (llama_pos) n_rs_seq && rs_ok[seq_id]) {
                     set_rs_idx(seq_id, (uint32_t) rollback);
                     cell.pos = p0 - 1;
                     return true;
@@ -265,6 +268,9 @@ void llama_memory_recurrent::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id
 
             cell_src.seq_id.insert(seq_id_dst);
             tail_dst.tail = tail_src.tail;
+        }
+        if ((size_t) seq_id_dst < rs_ok.size() && (size_t) seq_id_src < rs_ok.size()) {
+            rs_ok[seq_id_dst] = rs_ok[seq_id_src];
         }
     }
 }
@@ -394,6 +400,9 @@ void llama_memory_recurrent::set_rs_idx(llama_seq_id seq_id, uint32_t idx) {
         return;
     }
     rs_idx[seq_id] = (idx > n_rs_seq) ? n_rs_seq : idx;
+    if (idx == 0) {
+        rs_ok[seq_id] = false;
+    }
 }
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_memory_recurrent::memory_breakdown() const {
@@ -566,6 +575,18 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
         auto & cell = cells[next_empty_cell];
         if (cell.is_empty()) { break; }
         next_empty_cell += 1;
+    }
+
+    if (n_rs_seq != 0) {
+        const bool keep = llama_rs_keep(n_rs_seq, n_seq_tokens);
+        for (uint32_t s = 0; s < n_seqs; ++s) {
+            for (int32_t k = 0; k < ubatch.n_seq_id[s*n_seq_tokens]; ++k) {
+                const llama_seq_id seq_id = ubatch.seq_id[s*n_seq_tokens][k];
+                if (seq_id >= 0 && (size_t) seq_id < rs_ok.size()) {
+                    rs_ok[seq_id] = keep;
+                }
+            }
+        }
     }
 
     // find usable cell range
@@ -842,6 +863,7 @@ void llama_memory_recurrent::state_read(llama_io_read_i & io, llama_seq_id seq_i
     if (n_rs_seq != 0) {
         if (seq_id == -1) {
             std::fill(rs_idx.begin(), rs_idx.end(), 0);
+            std::fill(rs_ok.begin(), rs_ok.end(), false);
         } else {
             set_rs_idx(seq_id, 0);
         }

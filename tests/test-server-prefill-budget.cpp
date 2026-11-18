@@ -135,6 +135,27 @@ int main() {
         CHECK_EQ(server_batch_view_size(20, 512, 1920, 20), 512);
     }
 
+    // a draft verified near the prediction limit keeps only the tokens that may still be sent
+    {
+        CHECK_EQ(server_spec_accept_limit(5, 100), 5);
+        CHECK_EQ(server_spec_accept_limit(5, 5), 5);
+        CHECK_EQ(server_spec_accept_limit(5, 2), 2);
+        CHECK_EQ(server_spec_accept_limit(5, 0), 1);
+        CHECK_EQ(server_spec_accept_limit(1, 3), 1);
+    }
+
+    // a request with token probabilities keeps the draft that ends one token before the limit, so that its last
+    //   token is sampled outside a verify step and carries its probabilities
+    {
+        CHECK_EQ(server_spec_draft_limit(4, 100, false), 4);
+        CHECK_EQ(server_spec_draft_limit(4, 2, false), 4);
+        CHECK_EQ(server_spec_draft_limit(4, 1, false), 4);
+        CHECK_EQ(server_spec_draft_limit(4, -1, true), 4);
+        CHECK_EQ(server_spec_draft_limit(4, 100, true), 4);
+        CHECK_EQ(server_spec_draft_limit(4, 3, true), 2);
+        CHECK_EQ(server_spec_draft_limit(4, 1, true), 0);
+    }
+
     if (failures) {
         std::fprintf(stderr, "%d failure(s)\n", failures);
         return 1;

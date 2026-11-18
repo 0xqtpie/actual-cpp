@@ -322,6 +322,15 @@ services:
       LLAMA_ARG_PORT: 8080
 ```
 
+### MTP draft length under load
+
+With the MTP drafter (`--spec-type draft-mtp`, the default for models that carry an MTP head) the server picks one draft length per step for all the slots that draft, from the measured time of the verify decode and of the draft step and from the acceptance per draft position. `--spec-draft-n-max` stays the upper limit and the length a slot gets when it generates alone. A request that asks for token probabilities (`n_probs`) keeps a draft shortened to the tokens it may still predict. From 12 busy streams on (generating or still in their prompts) nothing is drafted and the MTP head's catch-up pauses, so the server then runs like `--spec-type none`: measured at 1 to 16 streams, drafting no longer returns more tokens per second than not drafting from there on. A stream whose prompt or tokens were processed while the head was paused drafts again from a later request whose reused prefix ends at or before the first position the head missed.
+
+| Environment variable | Meaning |
+| -------------------- | ------- |
+| `LLAMA_SPEC_DRAFT_ADAPT=0` | always draft the configured length (the behaviour before this policy) |
+| `LLAMA_SPEC_DRAFT_STREAMS_MAX=N` | draft nothing and pause the MTP head from `N` busy streams on (default 12, `0` = no limit) |
+
 ### Multimodal support
 
 Multimodal support was added in [#12898](https://github.com/ggml-org/llama.cpp/pull/12898) and is currently an experimental feature.

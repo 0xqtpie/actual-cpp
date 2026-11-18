@@ -523,7 +523,7 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state(
 
     const size_t row_size  = ggml_row_size(conv_states_all->type, row_count);
 
-    if (cparams.n_rs_seq == 0) {
+    if (!llama_rs_keep(cparams.n_rs_seq, (uint32_t) (conv_input->ne[0] - conv_states->ne[0]))) {
         const int64_t s_idx  = conv_input->ne[0] - conv_states->ne[0];
         const int64_t s_slot = 0;
 
@@ -548,11 +548,14 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state(
 
         const int64_t K = (int64_t) cparams.n_rs_seq + 1;
 
-        // a round rolls back at most n_tokens - 1 positions, so only the newest min(n_tokens, K) slots are ever read.
-        // Bounding the writes pays only for wide windows (ngram-simple widens K to its draft length, ~49 slots); for
-        // the drafters' own windows (K <= 9) writing every slot measured ~1% faster MTP decode on Metal.
+        // a round rolls back at most n_tokens - 1 positions, so only the newest min(n_tokens, K) slots are ever read
+        // (the delta-net state keeps no more snapshots than that either, see build_recurrent_attn).
+        // Bounding the writes pays for wide windows (ngram-simple widens K to its draft length, ~49 slots) and for a
+        // step of one token per sequence, which nothing can roll back: every stream that decodes without a draft
+        // would copy its old state K - 1 times per layer. For the drafters' own windows (K <= 9) and more than one
+        // token, writing every slot measured ~1% faster MTP decode on Metal.
         const int64_t n_tokens  = conv_input->ne[0] - conv_states->ne[0];
-        const int64_t n_written = K > 9 ? std::min<int64_t>(n_tokens, K) : K;
+        const int64_t n_written = K > 9 || n_tokens == 1 ? std::min<int64_t>(n_tokens, K) : K;
 
         for (int64_t t = K - n_written + 1; t <= K; ++t) {
             const int64_t s_idx  = std::max<int64_t>(0, conv_input->ne[0] - conv_states->ne[0] - K + t);
@@ -596,7 +599,7 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
     const int64_t n_seqs       = s->ne[3];
     const int64_t n_seq_tokens = q->ne[2];
 
-    const bool keep = cparams.n_rs_seq > 0;
+    const bool keep = llama_rs_keep(cparams.n_rs_seq, (uint32_t) n_seq_tokens);
 
     if (!keep) {
         auto attn_out = build_delta_net(q, k, v, g, b, s, il);

@@ -5,8 +5,10 @@
 // the check uses the real DFlash/MTP verification shape with a batching-
 // consistent reference (the test isolates ROLLBACK, not batch composition):
 //
-//   victim:     decode [0, n_all) in ONE batch (accepted prefix + drafted
-//               tokens together - what the target actually decodes), then
+//   victim:     decode the prompt [0, n_pre) in one batch, then the verify
+//               batch [n_pre, n_all) (the sampled token and its drafts, no
+//               wider than the rollback window - what the server decodes;
+//               wider ubatches keep no snapshots, see llama_rs_keep), then
 //               llama_memory_seq_rm(0, n_pre + n_accept, -1): the partial-
 //               accept rollback that restores the recurrent-state snapshot
 //               (n_draft - n_accept) positions back (bounded by n_rs_seq),
@@ -487,7 +489,8 @@ static bool control_batch(llama_model * model, const std::vector<llama_token> & 
 }
 
 // One rollback-exactness check, real DFlash/MTP verification shape:
-//  vic: decode [0, n_all) in ONE batch, llama_memory_seq_rm(0, p_cut, -1)
+//  vic: decode [0, n_pre), then the verify batch [n_pre, n_all),
+//       llama_memory_seq_rm(0, p_cut, -1)
 //       (the partial-accept rollback: restores the recurrent-state snapshot
 //       n_draft - n_accept positions back, bounded by n_rs_seq), then replay
 //       the removed tokens one at a time.
@@ -495,7 +498,7 @@ static bool control_batch(llama_model * model, const std::vector<llama_token> & 
 //       same replay singles, capturing the serialized state after each
 //       position. The trailing (1 + n_rs_seq) tokens of the victim's batch
 //       straddle the cut exactly as the snapshot machinery requires.
-// A matched no-rollback control (batch [0, n_all) vs batch [0, p_cut) +
+// A matched no-rollback control (the victim's batches vs batch [0, p_cut) +
 // singles) calibrates the per-arch tolerance when the arch's recurrent state
 // is batch-composition sensitive.
 static bool check_rollback_exact(llama_model * model, const std::vector<llama_token> & toks,
@@ -545,9 +548,10 @@ static bool check_rollback_exact(llama_model * model, const std::vector<llama_to
         ref_states[(llama_pos) p] = dump_state(ctx_ref.get(), 0);
     }
 
-    // victim: one verification batch spanning the cut, then the partial-accept
-    // rollback and the replay singles
-    decode_batch_at(ctx_vic.get(), toks, 0, n_all);
+    // victim: the prompt, one verification batch spanning the cut, then the
+    // partial-accept rollback and the replay singles
+    decode_batch_at(ctx_vic.get(), toks, 0, n_pre);
+    decode_batch_at(ctx_vic.get(), toks, n_pre, n_draft);
 
     // matched no-rollback control: victim's post-batch state vs the reference's
     // final state. Same stream, no rollback - any difference is pure
@@ -715,7 +719,7 @@ int main(int argc, char ** argv) {
             // 1..n_rs_seq, all with the cut inside the single verification batch
             for (uint32_t depth = 1; depth <= n_rs_seq; depth++) {
                 const uint32_t n_pre = 8;
-                const uint32_t n_draft = std::min(n_rs_seq + 2, 9u);
+                const uint32_t n_draft = n_rs_seq + 1; // verify window: the sampled token and n_rs_seq drafts
                 const uint32_t n_accept = n_draft - depth;
                 try {
                     if (!check_rollback_exact(model.get(), toks, n_pre, n_draft, n_accept, n_rs_seq,

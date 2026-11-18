@@ -69,3 +69,21 @@ inline int32_t server_batch_view_size(int32_t off, int32_t n_batch, int32_t batc
     }
     return n;
 }
+
+// Tokens to keep of `n_accepted` verified tokens (the sampled token and the accepted draft tokens) when
+// `n_left` more tokens may be predicted. At least one is kept: the slot stops when it processes it.
+inline size_t server_spec_accept_limit(size_t n_accepted, int32_t n_left) {
+    return std::min<size_t>(n_accepted, (size_t) std::max<int32_t>(1, n_left));
+}
+
+// Longest draft for a slot that may predict `n_remaining` more tokens (<= 0: no limit). The draft is not
+// shortened to the tokens left, so that the slots of a step verify the same number of rows and share a ubatch;
+// what is accepted beyond the limit is dropped (server_spec_accept_limit). A request that asked for token
+// probabilities keeps the shortened draft: probabilities are attached to tokens sampled outside a verify step
+// only, and with the shortened draft the last token of a request is sampled in such a step.
+inline int server_spec_draft_limit(int n_draft_max, int32_t n_remaining, bool with_probs) {
+    if (with_probs && n_remaining > 0) {
+        n_draft_max = std::min<int>(n_draft_max, n_remaining - 1);
+    }
+    return n_draft_max;
+}

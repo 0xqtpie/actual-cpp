@@ -72,7 +72,7 @@ static void set_tensor_data(struct ggml_tensor * tensor, void * userdata) {
 }
 
 static void usage(char ** argv) {
-    printf("Usage: %s [-a/--arch arch] [-s/--seed seed] [-v/--verbose] [--extract-test] [--backend-sampling-test] [--ssm-ab-test] [--nextn-src-test] [--multi-seq-mm-test] [--merged-layout-test]\n", argv[0]);
+    printf("Usage: %s [-a/--arch arch] [-s/--seed seed] [-v/--verbose] [--extract-test] [--backend-sampling-test] [--ssm-ab-test] [--nextn-src-test] [--rs-keep-test] [--multi-seq-mm-test] [--merged-layout-test]\n", argv[0]);
 }
 
 static std::vector<llama_token> get_tokens(const uint32_t n_tokens, const uint32_t n_vocab, const size_t seed){
@@ -1512,10 +1512,377 @@ static int test_nextn_src(const size_t seed, const ggml_log_level log_level) {
     return n_fail == 0 ? 0 : 1;
 }
 
+// Speculative verification is exact only if the logits of a row do not depend on how many rows of its
+// sequence share the batch: a draft of n tokens is verified as 1 + n rows, the same tokens without a draft
+// are decoded one row at a time, and both must sample the same token. Checks, bitwise, on a context with
+// rollback snapshots (n_rs_seq = 4): a continuation decoded in batches of 2..5 rows, and verify batches
+// whose rejected rows are rolled back, against the same continuation decoded one row at a time.
+static int test_verify_rows(const size_t seed, const ggml_log_level log_level, const std::string & model_path) {
+    struct user_data_t {
+        struct {
+            ggml_log_callback callback;
+            void * user_data;
+        } original_logger;
+        ggml_log_level min_level;
+    };
+    user_data_t ud;
+    llama_log_get(&ud.original_logger.callback, &ud.original_logger.user_data);
+    ud.min_level = log_level;
+
+    llama_log_set([](ggml_log_level level, const char * text, void * user_data) {
+        const user_data_t * ud = (const user_data_t *) user_data;
+        const ggml_log_level level_eff = level >= ud->min_level ? level : GGML_LOG_LEVEL_DEBUG;
+        ud->original_logger.callback(level_eff, text, ud->original_logger.user_data);
+    }, &ud);
+
+    const bool real = !model_path.empty();
+
+    std::vector<std::pair<std::string, std::vector<ggml_backend_dev_t>>> configs;
+    if (!real) {
+        configs.push_back({ "CPU", {} });
+    }
+    for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
+        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        const auto type = ggml_backend_dev_type(dev);
+        if (type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+            configs.push_back({ ggml_backend_dev_name(dev), { dev } });
+        }
+    }
+    if (configs.empty()) {
+        configs.push_back({ "CPU", {} });
+    }
+
+    const int32_t n_prompt = real ? 300 : 40;
+    const int32_t n_cont   = 40;
+    const int32_t n_rs     = 4;
+
+    int n_fail = 0;
+
+    std::vector<llm_arch> archs = { LLM_ARCH_QWEN35, LLM_ARCH_QWEN35MOE };
+    if (real) {
+        archs = { LLM_ARCH_UNKNOWN };
+    }
+
+    for (const llm_arch arch : archs) {
+        gguf_context_ptr gguf_ctx;
+        if (!real) {
+            gguf_ctx = get_gguf_ctx(arch, arch == LLM_ARCH_QWEN35MOE);
+        }
+        for (const auto & [label, devs] : configs) {
+            llama_model_params mparams = llama_model_default_params();
+            mparams.progress_callback = silent_model_load_progress;
+            std::vector<ggml_backend_dev_t> devs_copy = devs;
+            devs_copy.push_back(nullptr);
+            mparams.devices = devs_copy.data();
+            if (real) {
+                mparams.n_gpu_layers = 999;
+            }
+
+            size_t tmp = seed;
+            llama_model_ptr model(real ?
+                llama_model_load_from_file(model_path.c_str(), mparams) :
+                llama_model_init_from_user(gguf_ctx.get(), set_tensor_data, &tmp, mparams));
+            if (!model) {
+                throw std::runtime_error("failed to create llama model");
+            }
+
+            const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+
+            std::vector<llama_token> tokens;
+            {
+                std::mt19937 gen(seed);
+                std::uniform_int_distribution<llama_token> dis(real ? 1000 : 0, std::min<uint32_t>(n_vocab, real ? 60000 : n_vocab) - 1);
+                for (int32_t i = 0; i < n_prompt + n_cont + n_rs + 1; ++i) {
+                    tokens.push_back(dis(gen));
+                }
+            }
+
+            for (const bool kv_unified : { false, true }) {
+                const auto new_ctx = [&](ggml_backend_sched_eval_callback cb_eval = nullptr, void * cb_eval_user_data = nullptr) {
+                    llama_context_params cparams = llama_context_default_params();
+                    cparams.cb_eval           = cb_eval;
+                    cparams.cb_eval_user_data = cb_eval_user_data;
+                    cparams.n_ctx           = real ? 2048 : 256;
+                    cparams.n_batch         = real ? 2048 : 64;
+                    cparams.n_ubatch        = real ? 2048 : 64;
+                    cparams.n_seq_max       = kv_unified ? 4 : 1;
+                    cparams.n_rs_seq        = n_rs;
+                    cparams.kv_unified      = kv_unified;
+                    cparams.n_threads       = 4;
+                    cparams.n_threads_batch = 4;
+                    if (real) {
+                        cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+                    }
+
+                    llama_context_ptr lctx(llama_init_from_model(model.get(), cparams));
+                    if (!lctx) {
+                        throw std::runtime_error("failed to create llama context");
+                    }
+
+                    llama_batch batch = llama_batch_init(n_prompt, 0, 1);
+                    for (int32_t i = 0; i < n_prompt; ++i) {
+                        common_batch_add(batch, tokens[i], i, { 0 }, i == n_prompt - 1);
+                    }
+                    const int32_t rc = llama_decode(lctx.get(), batch);
+                    llama_batch_free(batch);
+                    if (rc != 0) {
+                        throw std::runtime_error("failed to decode the prompt");
+                    }
+                    return lctx;
+                };
+
+                // rows [pos, pos + toks.size()) with logits; returns the logits of the first n_keep rows
+                const auto decode_rows = [&](llama_context * lctx, int32_t pos, const std::vector<llama_token> & toks, int32_t n_keep) {
+                    llama_batch batch = llama_batch_init((int32_t) toks.size(), 0, 1);
+                    for (int32_t i = 0; i < (int32_t) toks.size(); ++i) {
+                        common_batch_add(batch, toks[i], pos + i, { 0 }, true);
+                    }
+                    const int32_t rc = llama_decode(lctx, batch);
+                    llama_batch_free(batch);
+                    if (rc != 0) {
+                        throw std::runtime_error("failed to decode rows");
+                    }
+                    std::vector<float> res;
+                    for (int32_t i = 0; i < n_keep; ++i) {
+                        const float * l = llama_get_logits_ith(lctx, i);
+                        res.insert(res.end(), l, l + n_vocab);
+                    }
+                    return res;
+                };
+
+                if (getenv("VERIFY_ROWS_TRACE") != nullptr) {
+                    // diagnostic: first column of every named node, 1 row against 1 + n_rs rows
+                    struct cap_t {
+                        int64_t n_cols;
+                        std::vector<std::pair<std::string, std::vector<uint8_t>>> nodes;
+                        std::vector<std::string> ops;
+                    };
+                    const auto cb = [](struct ggml_tensor * t, bool ask, void * user_data) -> bool {
+                        cap_t * cap = (cap_t *) user_data;
+                        const bool want = t->name[0] != 0 && t->type == GGML_TYPE_F32 && ggml_n_dims(t) <= 2 &&
+                            t->ne[1] == cap->n_cols && t->ne[2] == 1 && t->ne[3] == 1;
+                        if (ask) {
+                            return want;
+                        }
+                        if (want) {
+                            std::vector<uint8_t> col(t->ne[0]*sizeof(float));
+                            ggml_backend_tensor_get(t, col.data(), 0, col.size());
+                            cap->nodes.emplace_back(t->name, std::move(col));
+                            cap->ops.push_back(ggml_op_desc(t));
+                        }
+                        return true;
+                    };
+                    cap_t cap1 = { 1, {}, {} };
+                    cap_t capn = { 1 + n_rs, {}, {} };
+                    for (cap_t * cap : { &cap1, &capn }) {
+                        cap->n_cols = -1; // the prompt is not captured
+                        llama_context_ptr lctx = new_ctx(cb, cap);
+                        cap->n_cols = cap == &cap1 ? 1 : 1 + n_rs;
+                        const std::vector<llama_token> toks(tokens.begin() + n_prompt, tokens.begin() + n_prompt + cap->n_cols);
+                        decode_rows(lctx.get(), n_prompt, toks, 1);
+                    }
+                    printf("trace %s kv_unified=%d: %zu nodes with 1 row, %zu with %d rows\n", label.c_str(), (int) kv_unified,
+                            cap1.nodes.size(), capn.nodes.size(), 1 + n_rs);
+                    int n_shown = 0;
+                    size_t j = 0;
+                    for (size_t i = 0; i < cap1.nodes.size() && n_shown < 40; ++i) {
+                        size_t k = j;
+                        while (k < capn.nodes.size() && capn.nodes[k].first != cap1.nodes[i].first) {
+                            ++k;
+                        }
+                        if (k == capn.nodes.size()) {
+                            continue;
+                        }
+                        j = k + 1;
+                        if (cap1.nodes[i].second != capn.nodes[k].second) {
+                            printf("  differs: %-28s 1 row: %-16s %d rows: %s\n", cap1.nodes[i].first.c_str(), cap1.ops[i].c_str(),
+                                    1 + n_rs, capn.ops[k].c_str());
+                            n_shown++;
+                        }
+                    }
+                    continue;
+                }
+
+                // one row at a time
+                std::vector<float> ref;
+                {
+                    llama_context_ptr lctx = new_ctx();
+                    for (int32_t r = 0; r < n_cont; ++r) {
+                        const auto l = decode_rows(lctx.get(), n_prompt + r, { tokens[n_prompt + r] }, 1);
+                        ref.insert(ref.end(), l.begin(), l.end());
+                    }
+                }
+
+                const auto compare = [&](const char * what, int32_t r0, const std::vector<float> & got) {
+                    const int32_t n_rows = (int32_t) (got.size() / n_vocab);
+                    int32_t n_diff = 0;
+                    float   d_max  = 0.0f;
+                    for (int32_t i = 0; i < n_rows; ++i) {
+                        const float * a = ref.data() + (size_t) (r0 + i) * n_vocab;
+                        const float * b = got.data() + (size_t) i * n_vocab;
+                        if (std::memcmp(a, b, n_vocab * sizeof(float)) != 0) {
+                            n_diff++;
+                            for (uint32_t j = 0; j < n_vocab; ++j) {
+                                d_max = std::max(d_max, std::fabs(a[j] - b[j]));
+                            }
+                        }
+                    }
+                    if (n_diff > 0) {
+                        printf("    %s, rows from %d: %d of %d rows differ from one row at a time, max |d| %.3g\n", what, r0, n_diff, n_rows, d_max);
+                    }
+                    return n_diff;
+                };
+
+                int n_diff_total = 0;
+
+                // batches of 2..5 rows
+                for (int32_t n_rows = 2; n_rows <= 1 + n_rs; ++n_rows) {
+                    llama_context_ptr lctx = new_ctx();
+                    int n_diff = 0;
+                    for (int32_t r = 0; r + n_rows <= n_cont; r += n_rows) {
+                        const std::vector<llama_token> toks(tokens.begin() + n_prompt + r, tokens.begin() + n_prompt + r + n_rows);
+                        n_diff += compare("batch", r, decode_rows(lctx.get(), n_prompt + r, toks, n_rows));
+                    }
+                    printf("  %s %s kv_unified=%d: batches of %d rows: %s\n", real ? "model" : llm_arch_name(arch), label.c_str(),
+                            (int) kv_unified, n_rows, n_diff == 0 ? "bitwise equal" : "DIFFERENT");
+                    n_diff_total += n_diff;
+                }
+
+                // verify batches of 1 + n_rs rows of which the first 1 + n_acc hold, the others are rolled back
+                {
+                    llama_context_ptr lctx = new_ctx();
+                    int n_diff = 0;
+                    int32_t r = 0;
+                    for (int32_t step = 0; r + 1 + n_rs <= n_cont; ++step) {
+                        const int32_t n_acc = step % (n_rs + 1);
+                        std::vector<llama_token> toks(tokens.begin() + n_prompt + r, tokens.begin() + n_prompt + r + 1 + n_rs);
+                        for (int32_t i = 1 + n_acc; i < 1 + n_rs; ++i) {
+                            toks[i] = (toks[i] + 1) % n_vocab; // a draft token the target does not confirm
+                        }
+                        n_diff += compare("verify", r, decode_rows(lctx.get(), n_prompt + r, toks, 1 + n_acc));
+                        if (n_acc < n_rs && !llama_memory_seq_rm(llama_get_memory(lctx.get()), 0, n_prompt + r + 1 + n_acc, -1)) {
+                            throw std::runtime_error("failed to roll back the rejected rows");
+                        }
+                        r += 1 + n_acc;
+                    }
+                    printf("  %s %s kv_unified=%d: verify batches with rollback: %s\n", real ? "model" : llm_arch_name(arch), label.c_str(),
+                            (int) kv_unified, n_diff == 0 ? "bitwise equal" : "DIFFERENT");
+                    n_diff_total += n_diff;
+                }
+
+                n_fail += n_diff_total > 0;
+            }
+        }
+    }
+
+    llama_log_set(ud.original_logger.callback, ud.original_logger.user_data);
+
+    printf("%s: %s\n", __func__, n_fail == 0 ? "OK" : "FAILED");
+    return n_fail == 0 ? 0 : 1;
+}
+
 // The unmasked nextn rows of a decode are read by batch index (the MTP catch-up pairs row k with batch token k),
 // whatever the order in which the ubatches took the tokens. Decodes batches whose sequences are listed in an
 // order the splitter does not keep and checks that every row is the row of its own token: closer to that token's
 // row from a decode of its sequence alone than to the row of any other token.
+// A target whose MTP head is paused must cost no more than a target without a drafter on prompt ubatches: with
+// the nextn extraction off, a prompt-wide ubatch of a context with a rollback window builds the graph of a context
+// without one (no rollback snapshots, last layer narrowed to the output rows) and computes the same logits, and the
+// recurrent memory refuses a rollback into such a ubatch. Verify-wide ubatches keep their snapshots.
+static int test_rs_keep(const size_t seed) {
+    int n_fail = 0;
+    for (const llm_arch arch : { LLM_ARCH_QWEN35, LLM_ARCH_QWEN35MOE }) {
+        gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, arch == LLM_ARCH_QWEN35MOE, /*mtp=*/ true);
+        llama_model_params mparams = llama_model_default_params();
+        mparams.progress_callback = silent_model_load_progress;
+        std::vector<ggml_backend_dev_t> devs = { nullptr }; // CPU
+        mparams.devices  = devs.data();
+        mparams.load_mtp = true;
+
+        size_t tmp = seed;
+        llama_model_ptr model(llama_model_init_from_user(gguf_ctx.get(), set_tensor_data, &tmp, mparams));
+        if (!model) {
+            throw std::runtime_error("failed to create llama model");
+        }
+        const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+
+        const auto new_ctx = [&](uint32_t n_rs_seq) {
+            llama_context_params cparams = llama_context_default_params();
+            cparams.n_ctx           = 256;
+            cparams.n_batch         = 64;
+            cparams.n_ubatch        = 64;
+            cparams.n_rs_seq        = n_rs_seq;
+            cparams.n_threads       = 4;
+            cparams.n_threads_batch = 4;
+            llama_context_ptr ctx(llama_init_from_model(model.get(), cparams));
+            if (!ctx) {
+                throw std::runtime_error("failed to create llama context");
+            }
+            return ctx;
+        };
+        llama_context_ptr ctx_none = new_ctx(0);
+        llama_context_ptr ctx_mtp  = new_ctx(4);
+
+        const auto n_nodes = [](llama_context * ctx, uint32_t n_tokens, uint32_t n_outputs) {
+            ggml_cgraph * gf = llama_graph_reserve(ctx, n_tokens, 1, n_outputs);
+            if (!gf) {
+                throw std::runtime_error("graph reserve failed");
+            }
+            // node count and elements computed (views excluded: the state views span every rollback slot of
+            // the memory); narrowing keeps the node count but shrinks the last layer
+            int64_t n_elem = 0;
+            for (int k = 0; k < ggml_graph_n_nodes(gf); ++k) {
+                const ggml_tensor * t = ggml_graph_node(gf, k);
+                if (t->op != GGML_OP_VIEW && t->op != GGML_OP_RESHAPE && t->op != GGML_OP_PERMUTE && t->op != GGML_OP_TRANSPOSE && t->op != GGML_OP_NONE) {
+                    n_elem += ggml_nelements(t);
+                }
+            }
+            return std::make_pair(ggml_graph_n_nodes(gf), n_elem);
+        };
+
+        const char * name = llm_arch_name(arch);
+        const auto check = [&](bool ok, const char * what) {
+            printf("rs keep test: %-10s %-58s %s\n", name, what, ok ? "OK" : "FAIL");
+            n_fail += !ok;
+        };
+
+        llama_set_embeddings_nextn(ctx_mtp.get(), true, /*masked*/ false);
+        const auto n_none   = n_nodes(ctx_none.get(), 40, 1);
+        const auto n_active = n_nodes(ctx_mtp.get(), 40, 1);
+        llama_set_embeddings_nextn(ctx_mtp.get(), false, /*masked*/ false);
+        const auto n_paused = n_nodes(ctx_mtp.get(), 40, 1);
+        printf("rs keep test: %-10s nodes/elements none %d/%lld paused %d/%lld extracting %d/%lld\n", name,
+                n_none.first, (long long) n_none.second, n_paused.first, (long long) n_paused.second,
+                n_active.first, (long long) n_active.second);
+        check(n_paused == n_none, "paused prompt ubatch: same graph as no drafter");
+        check(n_active.second > n_paused.second, "extracting prompt ubatch: wider graph than paused");
+        check(n_nodes(ctx_mtp.get(), 5, 5).first > n_nodes(ctx_none.get(), 5, 5).first, "verify-wide ubatch keeps its snapshots");
+
+        // the same prompt gives the same logits, and the rollback window covers verify ubatches only
+        const std::vector<llama_token> tokens = get_tokens(45, n_vocab, seed);
+        std::vector<llama_token> prompt(tokens.begin(), tokens.begin() + 40);
+        std::vector<llama_token> verify(tokens.begin() + 40, tokens.end());
+        std::vector<float> logits[2];
+        int i = 0;
+        for (llama_context * ctx : { ctx_none.get(), ctx_mtp.get() }) {
+            if (llama_decode(ctx, llama_batch_get_one(prompt.data(), (int32_t) prompt.size())) != 0) {
+                throw std::runtime_error("prompt decode failed");
+            }
+            const float * l = llama_get_logits_ith(ctx, -1);
+            logits[i++].assign(l, l + n_vocab);
+        }
+        check(logits[0] == logits[1], "paused prompt logits bitwise equal to no drafter");
+
+        llama_memory_t mem = llama_get_memory(ctx_mtp.get());
+        check(!llama_memory_seq_rm(mem, 0, 38, -1), "no rollback into a prompt-wide ubatch");
+        if (llama_decode(ctx_mtp.get(), llama_batch_get_one(verify.data(), (int32_t) verify.size())) != 0) {
+            throw std::runtime_error("verify decode failed");
+        }
+        check(llama_memory_seq_rm(mem, 0, 42, -1), "rollback inside a verify-wide ubatch");
+    }
+    return n_fail == 0 ? 0 : 1;
+}
+
 static int test_nextn_order(const size_t seed) {
     std::vector<std::pair<std::string, std::vector<ggml_backend_dev_t>>> configs = { { "CPU", {} } };
     for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
@@ -1920,7 +2287,10 @@ int main(int argc, char ** argv) {
     bool nextn_src_test = false;
     bool multi_seq_mm_test = false;
     bool merged_layout_test = false;
+    bool verify_rows_test = false;
     bool nextn_order_test = false;
+    bool rs_keep_test = false;
+    std::string model_path;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-a") == 0 || strcmp(argv[i], "--arch") == 0) {
@@ -1972,9 +2342,25 @@ int main(int argc, char ** argv) {
             merged_layout_test = true;
             continue;
         }
+        if (strcmp(argv[i], "--rs-keep-test") == 0) {
+            rs_keep_test = true;
+            continue;
+        }
         if (strcmp(argv[i], "--nextn-order-test") == 0) {
             nextn_order_test = true;
             continue;
+        }
+        if (strcmp(argv[i], "--verify-rows-test") == 0) {
+            verify_rows_test = true;
+            continue;
+        }
+        if (strcmp(argv[i], "-m") == 0 || strcmp(argv[i], "--model") == 0) {
+            if (i + 1 < argc) {
+                model_path = argv[++i];
+            } else {
+                usage(argv);
+                return 1;
+            }
         }
         if (strcmp(argv[i], "-o") == 0 || strcmp(argv[i], "--out") == 0) {
             if (i + 1 < argc) {
@@ -2009,8 +2395,14 @@ int main(int argc, char ** argv) {
         if (merged_layout_test) {
             return test_merged_layout(seed);
         }
+        if (rs_keep_test) {
+            return test_rs_keep(seed);
+        }
         if (nextn_order_test) {
             return test_nextn_order(seed);
+        }
+        if (verify_rows_test) {
+            return test_verify_rows(seed, log_level, model_path);
         }
         return test_backends(arch, seed, log_level);
     } catch (const std::exception & err) {

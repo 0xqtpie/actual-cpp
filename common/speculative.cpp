@@ -165,6 +165,9 @@ struct common_speculative_impl {
 
     virtual bool process(const llama_batch & batch) = 0;
 
+    // (optional) skip the work process() does for later drafts while nothing may draft
+    virtual void set_paused(bool /*paused*/) {}
+
     virtual void draft(common_speculative_draft_params_vec & dparams) = 0;
 
     virtual void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) = 0;
@@ -1431,6 +1434,13 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     std::vector<int32_t> h_src_ids;
     std::vector<float>   h_src_host;
 
+    // while paused the head's catch-up decode is skipped and the head's memory of the sequence is cut at the first
+    // skipped position, so the memory stays a prefix of the sequence: a sequence drafts only where it reaches the
+    // draft position, and saved states carry that without extra bookkeeping
+    bool paused = false;
+    std::vector<bool> skip_seq;
+    std::vector<bool> cut_seq; // the head skipped rows of the sequence and has not covered them again
+
     common_speculative_impl_draft_mtp(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_MTP, n_seq)
         , params(params.draft)
@@ -1508,6 +1518,18 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         verify_h.assign(n_seq, {});
         verify_h_rows.assign(n_seq, 0);
+
+        skip_seq.assign(n_seq, false);
+        cut_seq.assign(n_seq, false);
+    }
+
+    void set_paused(bool p) override {
+        // a paused head reads no target rows (every sequence it sees is cut), so the target skips the nextn
+        // extraction and narrows its last layer to the output rows like a context without a drafter
+        if (p != paused && !is_mem_shared) {
+            llama_set_embeddings_nextn(this->params.ctx_tgt, !p, /*masked*/ false);
+        }
+        paused = p;
     }
 
     ~common_speculative_impl_draft_mtp() override {
@@ -1539,7 +1561,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         auto * ctx_dft = this->params.ctx_dft;
         const llama_pos pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id);
 
-        if (pos_max < N - 1 && !is_mem_shared) {
+        if (pos_max < N - 1 && !is_mem_shared && !cut_seq[seq_id]) {
             SPC_WRN("ctx_dft pos_max=%d < N-1=%d - "
                     "process() hook may not have run on every prefill ubatch "
                     "(need_embd / logits=1 on every prompt position?). "
@@ -1584,11 +1606,35 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         llama_batch batch_dft = {};
 
-        // if kv is shared with target (e.g Gemma4), then we can skip this catch-up decode
+        // while paused every sequence skips the catch-up and has its head memory cut at its first row; a cut
+        // sequence keeps skipping until a batch starts where its head memory ends
+        int32_t n_head_rows = n_tokens;
         if (!is_mem_shared) {
+            auto * mem_dft = llama_get_memory(ctx_dft);
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                skip_seq[seq_id] = false;
+                if (i_batch_beg[seq_id] < 0) {
+                    continue;
+                }
+                const llama_pos p0      = batch_in.pos[i_batch_beg[seq_id]];
+                const bool      covered = llama_memory_seq_pos_max(mem_dft, seq_id) + 1 >= p0;
+                skip_seq[seq_id] = paused || (cut_seq[seq_id] && !covered);
+                cut_seq[seq_id]  = skip_seq[seq_id];
+                if (skip_seq[seq_id]) {
+                    llama_memory_seq_rm(mem_dft, seq_id, p0, -1);
+                    n_head_rows -= i_batch_end[seq_id] - i_batch_beg[seq_id] + 1;
+                }
+            }
+        }
+
+        // if kv is shared with target (e.g Gemma4), then we can skip this catch-up decode
+        if (!is_mem_shared && n_head_rows > 0) {
             common_batch_clear(batch);
 
             for (int k = 0; k < n_tokens; ++k) {
+                if (skip_seq[batch_in.seq_id[k][0]]) {
+                    continue;
+                }
                 common_batch_add(batch, batch_in.token[k], batch_in.pos[k], { batch_in.seq_id[k][0] }, 0);
             }
 
@@ -1597,19 +1643,21 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             // i.e. we cannot have seq_id like this: [0, 0, 0, 1, 1, 0, 1, 1]
             //                                                       ^--- this is a problem
             // TODO:this is generally true, but would be nice to assert it
-            h_src_ids.resize(n_tokens);
+            h_src_ids.clear();
             h_src_host.clear();
             for (int k = 0; k < n_tokens; ++k) {
-                h_src_ids[k] = k - 1;
-            }
-            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
-                if (i_batch_beg[seq_id] < 0) {
+                const llama_seq_id seq_id = batch_in.seq_id[k][0];
+                if (skip_seq[seq_id]) {
                     continue;
                 }
-
-                h_src_ids[i_batch_beg[seq_id]] = -1 - (int32_t) (h_src_host.size() / n_embd);
-                h_src_host.insert(h_src_host.end(), pending_h[seq_id].begin(), pending_h[seq_id].end());
+                if (k == i_batch_beg[seq_id]) {
+                    h_src_ids.push_back(-1 - (int32_t) (h_src_host.size() / n_embd));
+                    h_src_host.insert(h_src_host.end(), pending_h[seq_id].begin(), pending_h[seq_id].end());
+                } else {
+                    h_src_ids.push_back(k - 1);
+                }
             }
+            GGML_ASSERT((int32_t) h_src_ids.size() == n_head_rows);
 
             // the target copies the rows with logits to the host anyway, the other rows (prompt) are read on the device
             bool all_logits = batch_in.logits != nullptr;
@@ -1618,11 +1666,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
 
             batch_dft = batch;
-            if (!all_logits && llama_set_embeddings_nextn_src(ctx_dft, ctx_tgt, h_src_ids.data(), n_tokens, h_src_host.data(), (int32_t) (h_src_host.size() / n_embd))) {
+            if (!all_logits && llama_set_embeddings_nextn_src(ctx_dft, ctx_tgt, h_src_ids.data(), n_head_rows, h_src_host.data(), (int32_t) (h_src_host.size() / n_embd))) {
                 batch_dft.embd = nullptr;
             } else {
                 const float * h_tgt = llama_get_embeddings_nextn(ctx_tgt);
-                for (int k = 0; k < n_tokens; ++k) {
+                for (int k = 0; k < n_head_rows; ++k) {
                     const int32_t id = h_src_ids[k];
                     const float * h_row = id >= 0 ? h_tgt + (size_t) id * n_embd : h_src_host.data() + (size_t) (-1 - id) * n_embd;
                     std::memcpy(batch.embd + (size_t) k * n_embd, h_row, row_bytes);
@@ -1632,7 +1680,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         // read the rows needed on the host before the catch-up is queued, so the read does not wait for it
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
-            if (i_batch_end[seq_id] < 0) {
+            if (i_batch_end[seq_id] < 0 || skip_seq[seq_id]) {
                 continue;
             }
 
@@ -1657,7 +1705,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     verify_h[seq_id].data() + (size_t) (n_rows - 1) * n_embd, row_bytes);
         }
 
-        if (!is_mem_shared) {
+        if (!is_mem_shared && n_head_rows > 0) {
             auto * mem_dft = llama_get_memory(ctx_dft);
 
             bool ok = true;
@@ -1665,7 +1713,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 if (chain_heads) {
                     // ref: https://github.com/ggml-org/llama.cpp/pull/24340/changes#r3413498544
                     for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
-                        if (i_batch_beg[seq_id] < 0) {
+                        if (i_batch_beg[seq_id] < 0 || skip_seq[seq_id]) {
                             continue;
                         }
                         llama_memory_seq_rm(mem_dft, seq_id, batch_in.pos[i_batch_beg[seq_id]], -1);
@@ -1710,6 +1758,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             auto & dp = dparams[seq_id];
 
             if (!dp.drafting) {
+                continue;
+            }
+
+            // the head skipped rows of this sequence while paused: no draft until a prompt covers them again
+            if (cut_seq[seq_id] && llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id) + 1 < dp.n_past) {
                 continue;
             }
 
@@ -1793,7 +1846,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
                 result.push_back(id);
 
-                if (params.n_max <= (int) result.size()) {
+                if ((params.n_max <= (int) result.size()) ||
+                    (dp.n_max > 0 && dp.n_max <= (int) result.size())) {
                     drafting[seq_id] = false;
                     n_drafting--;
                     continue;
@@ -2764,6 +2818,16 @@ bool common_speculative_process(common_speculative * spec, const llama_batch & b
     }
 
     return result;
+}
+
+void common_speculative_set_paused(common_speculative * spec, bool paused) {
+    if (spec == nullptr) {
+        return;
+    }
+
+    for (auto & impl : spec->impls) {
+        impl->set_paused(paused);
+    }
 }
 
 bool common_speculative_need_embd(common_speculative * spec) {

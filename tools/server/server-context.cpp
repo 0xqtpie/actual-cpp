@@ -1,5 +1,6 @@
 #include "server-context.h"
 #include "server-prefill-budget.h"
+#include "server-spec-policy.h"
 #include "server-chat.h"
 #include "server-common.h"
 #include "server-http.h"
@@ -778,9 +779,7 @@ struct server_slot {
         //       also, need to leave space for 1 extra token to allow context shifts
         int n_draft_max = n_ctx - prompt.n_tokens() - 2;
 
-        if (n_remaining > 0) {
-            n_draft_max = std::min(n_draft_max, n_remaining - 1);
-        }
+        n_draft_max = server_spec_draft_limit(n_draft_max, n_remaining, task->params.sampling.n_probs > 0);
 
         SLT_DBG(*this, "max possible draft: %d\n", n_draft_max);
 
@@ -1271,6 +1270,19 @@ private:
     // batch index of the first prompt that does not end soon, -1 if no prompt ending soon is batched before it
     //   (see server_batch_view_size)
     int32_t n_batch_head = -1;
+
+    // draft length by load for the MTP head (LLAMA_SPEC_DRAFT_ADAPT=0 always drafts the configured length)
+    server_spec_policy spec_policy;
+    bool               spec_policy_on = false;
+
+    // this step's verify shape for spec_policy: slots and draft length (-1 if the slots differ), time spent drafting
+    int32_t spec_step_n_slots = -1;
+    int32_t spec_step_n_draft = -1;
+    int64_t spec_step_t_draft = 0;
+
+    // steps by the draft length they started, without and with a prompt pending; logged when the server goes idle
+    std::array<std::array<uint32_t, server_spec_policy::N_DRAFT_MAX + 1>, 2> spec_len_steps = {};
+    bool spec_len_dirty = false;
 
     std::unique_ptr<server_prompt_cache> prompt_cache;
     std::atomic<uint64_t> kv_capacity_bytes { 0 };
@@ -1998,6 +2010,20 @@ private:
 
         if (spec) {
             SRV_TRC("%s", "speculative decoding context initialized\n");
+
+            const char * adapt = getenv("LLAMA_SPEC_DRAFT_ADAPT");
+            const auto & types = params_base.speculative.types;
+            spec_policy_on = std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != types.end() &&
+                !(adapt != nullptr && std::string(adapt) == "0");
+
+            const char * streams_max = getenv("LLAMA_SPEC_DRAFT_STREAMS_MAX");
+            if (streams_max != nullptr && streams_max[0] != '\0') {
+                spec_policy.n_streams_no_draft = std::max(0, std::atoi(streams_max));
+            }
+            if (spec_policy_on) {
+                SRV_INF("MTP draft length follows load, no drafting and no head catch-up from %d busy streams on (0 = no limit)\n",
+                        spec_policy.n_streams_no_draft);
+            }
         } else {
             spec_init.reset();
             ctx_dft   = nullptr;
@@ -3493,6 +3519,19 @@ private:
             }
 
             if (all_idle) {
+                if (spec_len_dirty) {
+                    spec_len_dirty = false;
+                    std::string hist[2];
+                    for (int i = 0; i < 2; ++i) {
+                        for (size_t n = 0; n < spec_len_steps[i].size(); ++n) {
+                            if (spec_len_steps[i][n] > 0) {
+                                hist[i] += string_format(" %zu:%u", n, spec_len_steps[i][n]);
+                            }
+                        }
+                    }
+                    SRV_INF("draft length by step since start (length:steps): decode only%s | prompt pending%s\n",
+                            hist[0].empty() ? " -" : hist[0].c_str(), hist[1].empty() ? " -" : hist[1].c_str());
+                }
                 SRV_TRC("%s", "all slots are idle\n");
                 return; // skip further processing
 
@@ -3541,6 +3580,7 @@ private:
         for (int32_t off = 0; off < batch.size(); off = off_next) {
             // the rows that are ready are sampled and answered before the long prompts are decoded
             const int32_t n_tokens = server_batch_view_size(off, n_batch, batch.size(), n_batch_head);
+            const int64_t t_view_start = ggml_time_us();
             try {
                 scoped_timer t(t_decode, n_decode);
                 // TODO @ngxson : maybe handle n_batch == 1 here instead of inside decode()
@@ -3574,6 +3614,11 @@ private:
                 SRV_ERR("post_decode() failed: %s\n", e.what());
                 abort_all_slots("post_decode() failed: " + std::string(e.what()));
                 break; // stop any further processing
+            }
+
+            if (off == 0 && n_tokens == batch.size() && spec_step_n_slots > 0 && n_tokens == spec_step_n_slots*(1 + spec_step_n_draft)) {
+                spec_policy.on_step(spec_step_n_slots, spec_step_n_draft,
+                        (ggml_time_us() - t_view_start) / 1e3f, spec_step_t_draft / 1e3f);
             }
         }
     }
@@ -3653,6 +3698,37 @@ private:
         std::vector<server_slot *> generating;
         std::vector<server_slot *> drafting;
 
+        // one draft length for all the slots that draft in this step
+        int n_draft_policy = -1;
+        if (spec && spec_policy_on) {
+            int n_slots = 0;
+            int n_busy  = 0;
+            for (auto & slot : slots) {
+                n_slots += slot.state == SLOT_STATE_GENERATING && slot.can_speculate() && slot.spec_draft.empty();
+                n_busy  += slot.state != SLOT_STATE_IDLE;
+            }
+
+            // under load the head's catch-up stops as well, not only the drafts
+            common_speculative_set_paused(spec.get(), spec_policy.streams_full(n_busy));
+
+            int n_cap = common_speculative_n_max(&params_base.speculative);
+            if (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS) {
+                n_cap = std::min(n_cap, (int) llama_n_rs_seq(ctx_tgt));
+            }
+
+            n_draft_policy = spec_policy.n_draft(n_busy, n_slots, n_cap);
+
+            bool prompt_pending = false;
+            for (const auto & slot : slots) {
+                prompt_pending = prompt_pending || slot.state == SLOT_STATE_STARTED || slot.state == SLOT_STATE_PROCESSING_PROMPT;
+            }
+
+            if (n_slots > 0) {
+                spec_len_steps[prompt_pending][std::min(n_draft_policy, (int) server_spec_policy::N_DRAFT_MAX)]++;
+                spec_len_dirty = true;
+            }
+        }
+
         // determine which slots are generating and drafting
         iterate(slots, [&](server_slot & slot) {
             if (slot.state != SLOT_STATE_GENERATING) {
@@ -3678,6 +3754,10 @@ private:
                 if (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS) {
                     // a draft longer than the rollback window falls back to a per-step checkpoint save and a replay on rejection
                     n_draft_max = std::min(n_draft_max, (int) llama_n_rs_seq(ctx_tgt));
+                }
+
+                if (n_draft_policy >= 0 && slot.spec_draft.empty()) {
+                    n_draft_max = std::min(n_draft_max, n_draft_policy);
                 }
 
                 if (n_draft_max > 0) {
@@ -3719,7 +3799,9 @@ private:
 
         // generate the actual drafts (if any)
         {
+            const int64_t t_draft_start = ggml_time_us();
             common_speculative_draft(spec.get());
+            spec_step_t_draft = ggml_time_us() - t_draft_start;
         }
 
         // make checkpoints if needed
@@ -3774,6 +3856,20 @@ private:
         iterate(generating, [&](server_slot & slot) {
             slot.handle_last_sampled_token(batch);
         });
+
+        // a step that only verifies drafts of the chosen length prices that length for the policy
+        spec_step_n_slots = -1;
+        spec_step_n_draft = -1;
+        if (n_draft_policy >= 0 && !generating.empty()) {
+            bool same = true;
+            for (const server_slot * slot : generating) {
+                same = same && slot->can_speculate() && (int) slot->spec_draft.size() == n_draft_policy;
+            }
+            if (same) {
+                spec_step_n_slots = (int32_t) generating.size();
+                spec_step_n_draft = n_draft_policy;
+            }
+        }
 
         // process in chunks of params.n_batch
         int32_t n_batch  = llama_n_batch(ctx_tgt);
@@ -4656,6 +4752,16 @@ private:
             const size_t n_draft = slot.spec_draft.size();
 
             GGML_ASSERT(n_draft > 0);
+
+            spec_policy.on_verify((int) n_draft, (int) accepted.size() - 1);
+
+            // tokens accepted beyond the prediction limit are rolled back like rejected ones
+            {
+                const int32_t n_predict = slot.task->params.n_predict != -1 ? slot.task->params.n_predict : params_base.n_predict;
+                if (n_predict != -1) {
+                    accepted.resize(server_spec_accept_limit(accepted.size(), n_predict - slot.n_decoded));
+                }
+            }
 
             // verify and try to accept the draft
             {
