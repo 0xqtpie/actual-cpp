@@ -420,8 +420,8 @@ private:
     ggml_tensor *           embd_nextn_dev         = nullptr; // F32 [n_embd_out, n_batch + n_seq_max], the last rows are set by readers
     ggml_backend_t          embd_nextn_dev_backend = nullptr;
     int64_t                 embd_nextn_dev_rows    = 0;       // rows written by the last decode
-    bool                    embd_nextn_dev_ok      = false;   // other contexts can read the rows (no output swaps)
-    std::vector<uint8_t>    embd_nextn_on_host;               // [embd_nextn_dev_rows] the host buffer holds the row
+    bool                    embd_nextn_dev_ok      = false;   // other contexts can read the rows
+    std::vector<uint8_t>    embd_nextn_on_host;               // [batch tokens] the host buffer holds the row
     bool                    embd_nextn_dev_wanted  = false;   // a reader asked for the rows on the device
     bool                    embd_nextn_dev_failed  = false;   // the buffer could not be allocated, do not retry
     uint32_t                embd_nextn_dev_gen     = 0;       // incremented when the buffer is reallocated

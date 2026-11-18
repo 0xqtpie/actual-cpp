@@ -1512,6 +1512,169 @@ static int test_nextn_src(const size_t seed, const ggml_log_level log_level) {
     return n_fail == 0 ? 0 : 1;
 }
 
+// The unmasked nextn rows of a decode are read by batch index (the MTP catch-up pairs row k with batch token k),
+// whatever the order in which the ubatches took the tokens. Decodes batches whose sequences are listed in an
+// order the splitter does not keep and checks that every row is the row of its own token: closer to that token's
+// row from a decode of its sequence alone than to the row of any other token.
+static int test_nextn_order(const size_t seed) {
+    std::vector<std::pair<std::string, std::vector<ggml_backend_dev_t>>> configs = { { "CPU", {} } };
+    for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
+        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        const auto type = ggml_backend_dev_type(dev);
+        if (type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+            configs.push_back({ ggml_backend_dev_name(dev), { dev } });
+        }
+    }
+
+    // sequence id and length, in batch order
+    using layout_t = std::vector<std::pair<llama_seq_id, int32_t>>;
+    const std::vector<layout_t> layouts = {
+        { { 1, 10 }, { 0, 6 } },
+        { { 0, 10 }, { 1, 6 } },
+        { { 2, 5 }, { 0, 5 }, { 1, 7 } },
+        { { 3, 4 }, { 2, 9 }, { 1, 4 }, { 0, 9 } },
+    };
+
+    int n_fail = 0;
+    for (const llm_arch arch : { LLM_ARCH_QWEN35, LLM_ARCH_QWEN35MOE }) {
+        gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, arch == LLM_ARCH_QWEN35MOE, /*mtp=*/ true);
+        for (const auto & [label, devs] : configs) {
+            llama_model_params mparams = llama_model_default_params();
+            mparams.progress_callback = silent_model_load_progress;
+            std::vector<ggml_backend_dev_t> devs_copy = devs;
+            devs_copy.push_back(nullptr);
+            mparams.devices  = devs_copy.data();
+            mparams.load_mtp = true;
+
+            size_t tmp = seed;
+            llama_model_ptr model(llama_model_init_from_user(gguf_ctx.get(), set_tensor_data, &tmp, mparams));
+            if (!model) {
+                throw std::runtime_error("failed to create llama model");
+            }
+
+            const int32_t  n_embd  = llama_model_n_embd_out(model.get());
+            const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+
+            for (const bool kv_unified : { false, true }) {
+                for (const bool all_logits : { false, true }) {
+                    for (size_t l = 0; l < layouts.size(); ++l) {
+                        const layout_t & layout = layouts[l];
+
+                        // contexts: the batch, and one per sequence decoded alone
+                        const auto new_ctx = [&]() {
+                            llama_context_params cparams = llama_context_default_params();
+                            cparams.n_ctx           = 256;
+                            cparams.n_batch         = 64;
+                            cparams.n_ubatch        = 64;
+                            cparams.n_seq_max       = 4;
+                            cparams.kv_unified      = kv_unified;
+                            cparams.n_threads       = 4;
+                            cparams.n_threads_batch = 4;
+                            llama_context_ptr ctx(llama_init_from_model(model.get(), cparams));
+                            if (!ctx) {
+                                throw std::runtime_error("failed to create llama context");
+                            }
+                            llama_set_embeddings_nextn(ctx.get(), true, /*masked*/ false);
+                            return ctx;
+                        };
+
+                        std::vector<std::vector<llama_token>> toks;
+                        for (size_t q = 0; q < layout.size(); ++q) {
+                            toks.push_back(get_tokens(layout[q].second, n_vocab, seed + 17*q + 1));
+                        }
+
+                        // rows of each sequence decoded alone
+                        std::vector<std::vector<float>> ref;
+                        for (size_t q = 0; q < layout.size(); ++q) {
+                            llama_context_ptr ctx = new_ctx();
+                            llama_batch batch = llama_batch_init(layout[q].second, 0, 1);
+                            for (int32_t k = 0; k < layout[q].second; ++k) {
+                                common_batch_add(batch, toks[q][k], k, { layout[q].first }, all_logits || k == layout[q].second - 1);
+                            }
+                            const int32_t rc = llama_decode(ctx.get(), batch);
+                            llama_batch_free(batch);
+                            if (rc != 0) {
+                                throw std::runtime_error("failed to decode a sequence alone");
+                            }
+                            for (int32_t k = 0; k < layout[q].second; ++k) {
+                                const float * h = llama_get_embeddings_nextn_ith(ctx.get(), k);
+                                ref.emplace_back(h, h + n_embd);
+                            }
+                        }
+
+                        // the batch; a second context reads the rows from the device buffer
+                        for (const bool dev_rows : { false, true }) {
+                            llama_context_ptr ctx = new_ctx();
+                            llama_context_ptr ctx_reader;
+                            if (dev_rows) {
+                                llama_context_params cparams = llama_context_default_params();
+                                cparams.n_ctx     = 256;
+                                cparams.n_batch   = 64;
+                                cparams.n_ubatch  = 64;
+                                cparams.n_seq_max = 4;
+                                cparams.ctx_type  = LLAMA_CONTEXT_TYPE_MTP;
+                                cparams.ctx_other = ctx.get();
+                                ctx_reader.reset(llama_init_from_model(model.get(), cparams));
+                                if (!ctx_reader) {
+                                    throw std::runtime_error("failed to create the reader context");
+                                }
+                                // names the target, which then keeps its rows on the device
+                                llama_set_embeddings_nextn_src(ctx_reader.get(), ctx.get(), nullptr, 0, nullptr, 0);
+                            }
+
+                            int32_t n_tokens = 0;
+                            for (const auto & sq : layout) {
+                                n_tokens += sq.second;
+                            }
+
+                            llama_batch batch = llama_batch_init(n_tokens, 0, 1);
+                            for (size_t q = 0; q < layout.size(); ++q) {
+                                for (int32_t k = 0; k < layout[q].second; ++k) {
+                                    common_batch_add(batch, toks[q][k], k, { layout[q].first }, all_logits || k == layout[q].second - 1);
+                                }
+                            }
+                            const int32_t rc = llama_decode(ctx.get(), batch);
+                            llama_batch_free(batch);
+                            if (rc != 0) {
+                                throw std::runtime_error("failed to decode the batch");
+                            }
+
+                            int n_wrong = 0;
+                            for (int32_t i = 0; i < n_tokens; ++i) {
+                                const float * h = llama_get_embeddings_nextn_ith(ctx.get(), i);
+                                int32_t j_best = -1;
+                                double  d_best = 0.0;
+                                for (int32_t j = 0; j < n_tokens; ++j) {
+                                    double d = 0.0;
+                                    for (int32_t e = 0; e < n_embd; ++e) {
+                                        const double x = (double) h[e] - ref[j][e];
+                                        d += x*x;
+                                    }
+                                    if (j_best < 0 || d < d_best) {
+                                        j_best = j;
+                                        d_best = d;
+                                    }
+                                }
+                                n_wrong += j_best != i;
+                            }
+
+                            if (n_wrong > 0) {
+                                printf("  %s %s kv_unified=%d all_logits=%d layout %zu %s rows: %d of %d rows belong to another token\n",
+                                        llm_arch_name(arch), label.c_str(), (int) kv_unified, (int) all_logits, l,
+                                        dev_rows ? "device" : "host", n_wrong, n_tokens);
+                                n_fail++;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    printf("%s: %s\n", __func__, n_fail == 0 ? "OK" : "FAILED");
+    return n_fail == 0 ? 0 : 1;
+}
+
 static int test_backends(const llm_arch target_arch, const size_t seed, const ggml_log_level log_level) {
     struct user_data_t {
         struct {
@@ -1757,6 +1920,7 @@ int main(int argc, char ** argv) {
     bool nextn_src_test = false;
     bool multi_seq_mm_test = false;
     bool merged_layout_test = false;
+    bool nextn_order_test = false;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-a") == 0 || strcmp(argv[i], "--arch") == 0) {
@@ -1808,6 +1972,10 @@ int main(int argc, char ** argv) {
             merged_layout_test = true;
             continue;
         }
+        if (strcmp(argv[i], "--nextn-order-test") == 0) {
+            nextn_order_test = true;
+            continue;
+        }
         if (strcmp(argv[i], "-o") == 0 || strcmp(argv[i], "--out") == 0) {
             if (i + 1 < argc) {
                 out = argv[++i];
@@ -1840,6 +2008,9 @@ int main(int argc, char ** argv) {
         }
         if (merged_layout_test) {
             return test_merged_layout(seed);
+        }
+        if (nextn_order_test) {
+            return test_nextn_order(seed);
         }
         return test_backends(arch, seed, log_level);
     } catch (const std::exception & err) {

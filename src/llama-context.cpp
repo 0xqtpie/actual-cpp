@@ -2280,10 +2280,32 @@ int llama_context::decode(const llama_batch & batch_inp) {
                 ggml_backend_t backend_h = ggml_backend_sched_get_tensor_backend(sched.get(), t_h_nextn);
                 GGML_ASSERT(backend_h != nullptr);
 
-                const uint32_t n_embd  = hparams.n_embd_out();
-                float * embd_nextn_out = embd_nextn.data + offset*n_embd;
+                const uint32_t n_embd   = hparams.n_embd_out();
+                const size_t   row_size = n_embd*sizeof(float);
 
-                GGML_ASSERT((offset + n_rows)*n_embd <= (int64_t) embd_nextn.size);
+                // masked rows are stored in output order. unmasked rows are stored by the index of their token in
+                //   the batch, whatever the order in which the ubatches took the tokens: [i, i + n) are the rows
+                //   of this ubatch that go to [dst, dst + n)
+                struct run_t { int64_t i, n, dst; };
+                std::vector<run_t> runs;
+                if (masked) {
+                    runs.push_back({ 0, n_rows, offset });
+                } else {
+                    const auto & idx = ubatch.data->idx;
+                    GGML_ASSERT((int64_t) idx.size() == n_rows);
+                    for (int64_t i = 0; i < n_rows; ) {
+                        int64_t n = 1;
+                        while (i + n < n_rows && idx[i + n] == idx[i] + n) {
+                            n++;
+                        }
+                        runs.push_back({ i, n, idx[i] });
+                        i += n;
+                    }
+                }
+
+                for (const auto & run : runs) {
+                    GGML_ASSERT(run.dst >= 0 && (run.dst + run.n)*n_embd <= (int64_t) embd_nextn.size);
+                }
 
                 bool use_dev = !masked && embd_nextn_dev_wanted && !embd_nextn_dev_failed && embd_nextn_dev_rows == n_tokens_prev;
                 if (use_dev && embd_nextn_dev_backend != backend_h) {
@@ -2297,44 +2319,54 @@ int llama_context::decode(const llama_batch & batch_inp) {
                         embd_nextn_dev_ev_wait = false;
                     }
 
+                    if (n_tokens_prev == 0) {
+                        // rows that no ubatch has written yet have nothing to fetch
+                        embd_nextn_on_host.assign(n_tokens_all, 1);
+                    }
+
                     ggml_init_params params = {
-                        /*.mem_size   =*/ 2*ggml_tensor_overhead(),
+                        /*.mem_size   =*/ 2*runs.size()*ggml_tensor_overhead(),
                         /*.mem_buffer =*/ nullptr,
                         /*.no_alloc   =*/ true,
                     };
                     ggml_context_ptr ctx_view(ggml_init(params));
 
-                    ggml_tensor * src = ggml_view_2d(ctx_view.get(), t_h_nextn, n_embd, n_rows, t_h_nextn->nb[1], 0);
-                    ggml_tensor * dst = ggml_view_2d(ctx_view.get(), embd_nextn_dev, n_embd, n_rows, embd_nextn_dev->nb[1], offset*embd_nextn_dev->nb[1]);
-                    ggml_backend_view_init(src);
-                    ggml_backend_view_init(dst);
+                    for (const auto & run : runs) {
+                        ggml_tensor * src = ggml_view_2d(ctx_view.get(), t_h_nextn, n_embd, run.n, t_h_nextn->nb[1], run.i*t_h_nextn->nb[1]);
+                        ggml_tensor * dst = ggml_view_2d(ctx_view.get(), embd_nextn_dev, n_embd, run.n, embd_nextn_dev->nb[1], run.dst*embd_nextn_dev->nb[1]);
+                        ggml_backend_view_init(src);
+                        ggml_backend_view_init(dst);
 
-                    ggml_backend_tensor_copy_async(backend_h, backend_h, src, dst);
+                        ggml_backend_tensor_copy_async(backend_h, backend_h, src, dst);
 
-                    embd_nextn_dev_rows = offset + n_rows;
-                    embd_nextn_on_host.resize(embd_nextn_dev_rows, 0);
+                        std::fill(embd_nextn_on_host.begin() + run.dst, embd_nextn_on_host.begin() + run.dst + run.n, 0);
 
-                    // rows with logits are read by the host right after the decode
-                    for (int64_t i = 0; i < n_rows; ++i) {
-                        if (!ubatch.output[i]) {
-                            continue;
+                        // rows with logits are read by the host right after the decode
+                        for (int64_t k = 0; k < run.n; ++k) {
+                            if (!ubatch.output[run.i + k]) {
+                                continue;
+                            }
+                            int64_t n = 1;
+                            while (k + n < run.n && ubatch.output[run.i + k + n]) {
+                                n++;
+                            }
+                            ggml_backend_tensor_get_async(backend_h, t_h_nextn, embd_nextn.data + (run.dst + k)*n_embd, (run.i + k)*row_size, n*row_size);
+                            std::fill(embd_nextn_on_host.begin() + run.dst + k, embd_nextn_on_host.begin() + run.dst + k + n, 1);
+                            k += n - 1;
                         }
-                        int64_t n = 1;
-                        while (i + n < n_rows && ubatch.output[i + n]) {
-                            n++;
-                        }
-                        ggml_backend_tensor_get_async(backend_h, t_h_nextn, embd_nextn_out + i*n_embd, i*n_embd*sizeof(float), n*n_embd*sizeof(float));
-                        std::fill(embd_nextn_on_host.begin() + offset + i, embd_nextn_on_host.begin() + offset + i + n, 1);
-                        i += n - 1;
                     }
+
+                    embd_nextn_dev_rows = n_tokens_prev + n_rows;
                 } else {
                     // the rest of this decode goes through the host
                     if (embd_nextn_dev_rows > 0) {
-                        embd_nextn_dev_fetch(0, embd_nextn_dev_rows);
+                        embd_nextn_dev_fetch(0, (int64_t) embd_nextn_on_host.size());
                         embd_nextn_dev_rows = 0;
                         embd_nextn_on_host.clear();
                     }
-                    ggml_backend_tensor_get_async(backend_h, t_h_nextn, embd_nextn_out, 0, n_rows*n_embd*sizeof(float));
+                    for (const auto & run : runs) {
+                        ggml_backend_tensor_get_async(backend_h, t_h_nextn, embd_nextn.data + run.dst*n_embd, run.i*row_size, run.n*row_size);
+                    }
                 }
             }
         }
@@ -2406,8 +2438,8 @@ int llama_context::decode(const llama_batch & batch_inp) {
         }
     }
 
-    // other contexts read the device rows in batch order, so not after output swaps
-    embd_nextn_dev_ok = embd_nextn_dev_rows > 0 && output_swaps.empty();
+    // other contexts read the device rows by batch index
+    embd_nextn_dev_ok = embd_nextn_dev_rows > 0;
 
     // wait for the computation to finish (automatically done when obtaining the model output)
     //synchronize();
@@ -2614,10 +2646,6 @@ void llama_context::output_reorder() {
     const uint64_t n_embd      = model.hparams.n_embd;
     const uint64_t n_embd_out  = model.hparams.n_embd_out();
 
-    if (!output_swaps.empty()) {
-        embd_nextn_dev_fetch(0, embd_nextn_dev_rows);
-    }
-
     for (size_t s = 0; s < output_swaps.size(); ++s) {
         const uint64_t i0 = output_swaps[s].i0;
         const uint64_t i1 = output_swaps[s].i1;
@@ -2634,7 +2662,8 @@ void llama_context::output_reorder() {
             }
         }
 
-        if (embd_nextn.size > 0) {
+        // unmasked nextn rows are stored by batch index, not in output order
+        if (embd_nextn.size > 0 && cparams.embeddings_nextn_masked) {
             for (uint64_t k = 0; k < n_embd_out; k++) {
                 std::swap(embd_nextn.data[i0*n_embd_out + k], embd_nextn.data[i1*n_embd_out + k]);
             }

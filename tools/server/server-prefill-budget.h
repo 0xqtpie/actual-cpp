@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 
 // Per-step prompt token budget for the server's continuous batching.
@@ -51,3 +52,20 @@ struct server_prefill_budget {
         return can_split && remaining > 0 && grant(remaining) == 0;
     }
 };
+
+// A prompt with at most this many tokens left ends in this step: it is batched right after the sampled
+// tokens and before the other prompts.
+inline int32_t server_prompt_tail_max(int32_t n_ubatch) {
+    return std::min<int32_t>(std::max<int32_t>(n_ubatch / 8, 4), 64);
+}
+
+// Tokens of the batch view that starts at `off`. The batch holds the sampled tokens and the prompts that
+// end soon in [0, n_head) and the other prompts after them; the first view stops at n_head, so that first
+// tokens and sampled tokens are answered without waiting for the long prompts. n_head < 0: no such boundary.
+inline int32_t server_batch_view_size(int32_t off, int32_t n_batch, int32_t batch_size, int32_t n_head) {
+    int32_t n = std::min(n_batch, batch_size - off);
+    if (off < n_head && n_head < batch_size) {
+        n = std::min(n, n_head - off);
+    }
+    return n;
+}

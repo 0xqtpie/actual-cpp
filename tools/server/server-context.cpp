@@ -1268,6 +1268,10 @@ private:
     int slots_debug = 0;
     int n_empty_consecutive = 0;
 
+    // batch index of the first prompt that does not end soon, -1 if no prompt ending soon is batched before it
+    //   (see server_batch_view_size)
+    int32_t n_batch_head = -1;
+
     std::unique_ptr<server_prompt_cache> prompt_cache;
     std::atomic<uint64_t> kv_capacity_bytes { 0 };
     server_kv_occupancy_stats_store      kv_occupancy;
@@ -3535,7 +3539,8 @@ private:
         int32_t off_next = 0;
         int32_t n_batch = llama_n_batch(ctx_tgt);
         for (int32_t off = 0; off < batch.size(); off = off_next) {
-            const int32_t n_tokens = std::min(n_batch, batch.size() - off);
+            // the rows that are ready are sampled and answered before the long prompts are decoded
+            const int32_t n_tokens = server_batch_view_size(off, n_batch, batch.size(), n_batch_head);
             try {
                 scoped_timer t(t_decode, n_decode);
                 // TODO @ngxson : maybe handle n_batch == 1 here instead of inside decode()
@@ -3640,6 +3645,7 @@ private:
 
         // start populating the batch for this iteration
         batch.clear();
+        n_batch_head = -1;
 
         // track if given slot can be batched with slots already in the batch
         auto & slot_batched = batch.slot_batched;
@@ -3796,7 +3802,25 @@ private:
                 return ia < ib;
             });
 
+            // prompts about to end go first, so that they are decoded with the sampled tokens and answered
+            // before the long prompts of this step (see n_batch_head)
+            const auto ends_soon = [&](const server_slot * slot) {
+                return slot->state == SLOT_STATE_PROCESSING_PROMPT &&
+                    slot->task->n_tokens() - slot->prompt.n_tokens() <= server_prompt_tail_max(n_ubatch);
+            };
+            std::stable_partition(order.begin(), order.end(), ends_soon);
+
+            const int32_t n_batch_sampled = batch.size();
+            bool          head_reached    = false;
+
             iterate(order, [&](server_slot & slot) {
+                if (!head_reached && !ends_soon(&slot)) {
+                    // a separate view costs the overlap of the next ubatch's host work with the GPU, so the batch
+                    //   is only cut here when that answers a first token earlier
+                    head_reached = true;
+                    n_batch_head = batch.size() > n_batch_sampled ? batch.size() : -1;
+                }
+
                 if (!add_ok || batch.size() >= n_batch) {
                     return; // batch is full, skip remaining slots
                 }

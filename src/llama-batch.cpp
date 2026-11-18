@@ -514,178 +514,174 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
         return {};
     }
 
-    std::vector<seq_set_t> cur_seq_set;
-
-    llama_seq_id last_seq_id = -1;
-
-    // determine the non-overlapping sequence sets participating in this ubatch
-    for (int32_t i = 0; i < batch.n_tokens; ++i) {
-        if (used[i]) {
-            continue;
-        }
-
-        bool add = true;
-
-        for (uint32_t s = 0; s < cur_seq_set.size(); ++s) {
-            // no overlap with existing sequence sets:
-            if (!(cur_seq_set[s] & seq_set[i]).none()) {
-                add = false;
-                break;
-            }
-        }
-
-        // accept only increasing sequence ids
-        if (sequential) {
-            add = add && (cur_seq_set.empty() || batch.seq_id[i][0] == last_seq_id + 1);
-        }
-
-        if (add) {
-            cur_seq_set.push_back(seq_set[i]);
-
-            last_seq_id = batch.seq_id[i][0];
-
-            if (cur_seq_set.size() > n_ubatch) {
-                break;
-            }
-        }
-    }
-
-    uint32_t n_seqs = cur_seq_set.size();
-
-    // we are done
-    if (n_seqs == 0) {
+    // [TAG_RS_STATE_ROLLBACK_SUPPORT]
+    // the trailing (1 + n_rs_seq) tokens of each seq must stay in the same ubatch for the
+    //   rollback snapshots to remain valid - a window that does not fit cannot be split,
+    //   so fail this batch instead of aborting. load-time refusal for the common flags
+    //   lives in common.cpp (common_init_result); direct llama API users control
+    //   n_rs_seq / n_ubatch via llama_context_params.
+    if (n_keep_tail > 0 && n_ubatch <= n_keep_tail) {
+        LLAMA_LOG_ERROR("%s: n_ubatch (%u) must be larger than the recurrent rollback keep-tail (%u) - "
+                        "the trailing 1 + n_rs_seq tokens of a sequence must fit in a single ubatch; "
+                        "increase the ubatch size or reduce the rollback window "
+                        "(e.g. --ubatch / --spec-draft-n-max)\n", __func__, n_ubatch, n_keep_tail);
         return {};
     }
 
-    // the current batch index of each sequence set
-    std::vector<int32_t> cur_idx(n_seqs, 0);
+    // the sequence sets that may share this ubatch, with their unused batch indices
+    struct cand_t {
+        const idx_vec_t * idxs;
+        uint32_t          i_beg; // first unused entry of idxs
+        uint32_t          n_rem; // unused tokens
+    };
 
-    for (uint32_t s = 0; s < n_seqs; ++s) {
-        while (used[seq_set_map[cur_seq_set[s]][cur_idx[s]]]) {
-            ++cur_idx[s];
+    std::vector<cand_t> cands;
+
+    const auto add_cand = [&](const seq_set_t & set) {
+        const auto & idxs = seq_set_map[set];
+
+        uint32_t i_beg = 0;
+        while (i_beg < idxs.size() && used[idxs[i_beg]]) {
+            ++i_beg;
         }
-    }
 
-    // the list of batch indices for each sequence set
-    // at the end we will concat these to get the final ubatch
-    std::vector<idx_vec_t> idxs_per_seq(n_seqs);
+        cands.push_back({ &idxs, i_beg, (uint32_t) idxs.size() - i_beg });
+    };
 
-    while (true) {
-        // we can only add new n_seq_tokens tokens if all the sequence sets have at least 1 more unused tokens and
-        //   if we haven't reached n_ubatch
-        bool can_expand = true;
+    if (sequential) {
+        // a ubatch holds consecutive increasing sequence ids, whatever the order of the sequences in the batch:
+        //   take the run that starts at the lowest sequence id with unused tokens
+        std::vector<uint32_t> n_rem(LLAMA_MAX_SEQ, 0);
 
-        for (uint32_t s = 0; s < n_seqs; ++s) {
-            if (cur_idx[s] >= (int32_t) seq_set_map[cur_seq_set[s]].size()) {
-                can_expand = false;
-                break;
+        for (int32_t i = 0; i < batch.n_tokens; ++i) {
+            if (!used[i]) {
+                n_rem[batch.seq_id[i][0]]++;
             }
         }
 
-        if (!can_expand) {
-            break;
+        llama_seq_id s = 0;
+        while (s < LLAMA_MAX_SEQ && n_rem[s] == 0) {
+            ++s;
         }
 
-        for (uint32_t s = 0; s < n_seqs; ++s) {
-            const int32_t idx = seq_set_map[cur_seq_set[s]][cur_idx[s]];
+        for (; s < LLAMA_MAX_SEQ && n_rem[s] > 0; ++s) {
+            seq_set_t set;
+            set.set(s);
+            add_cand(set);
+        }
+    } else {
+        // the non-overlapping sequence sets, in batch order
+        std::vector<seq_set_t> cur_seq_set;
 
-            idxs_per_seq[s].push_back(idx);
+        for (int32_t i = 0; i < batch.n_tokens; ++i) {
+            if (used[i]) {
+                continue;
+            }
+
+            bool add = true;
+
+            for (uint32_t s = 0; s < cur_seq_set.size(); ++s) {
+                if (!(cur_seq_set[s] & seq_set[i]).none()) {
+                    add = false;
+                    break;
+                }
+            }
+
+            if (add) {
+                cur_seq_set.push_back(seq_set[i]);
+                add_cand(seq_set[i]);
+            }
+        }
+    }
+
+    // we are done
+    if (cands.empty()) {
+        return {};
+    }
+
+    // every ubatch costs a pass over the weights, so the split aims at few ubatches rather than full ones:
+    //   the first sequence set is completed together with the sets that complete at the same length.
+    //   only sets that cannot complete in one ubatch are advanced partially, and never so far that fewer
+    //   than n_keep_tail tokens remain, so that the trailing n_keep_tail tokens share a ubatch.
+    const uint32_t len0 = cands[0].n_rem;
+
+    // the sets taking part and the tokens each of them gives
+    std::vector<const cand_t *> members;
+    uint32_t n_seq_tokens = 0;
+
+    // the leading sets of the same length (sequential), or all of them
+    uint32_t n_same = 0;
+    for (const auto & c : cands) {
+        if (c.n_rem == len0) {
+            ++n_same;
+        } else if (sequential) {
+            break;
+        }
+    }
+
+    const uint32_t n_part = n_ubatch / std::min(n_same, n_ubatch);
+
+    if ((uint64_t) n_same*len0 > n_ubatch && len0 >= n_part + n_keep_tail) {
+        // they do not fit whole: advance all of them together
+        n_seq_tokens = n_part;
+
+        for (const auto & c : cands) {
+            if (members.size() == std::min(n_same, n_ubatch)) {
+                break;
+            }
+            if (c.n_rem == len0) {
+                members.push_back(&c);
+            }
+        }
+    } else if (len0 > n_ubatch) {
+        // a single set whose tail would be split: stop n_keep_tail tokens before its end
+        n_seq_tokens = len0 - n_keep_tail;
+
+        members.push_back(&cands[0]);
+    } else {
+        n_seq_tokens = len0;
+
+        const uint32_t n_max = n_ubatch / len0;
+
+        // a sequential ubatch cannot skip a sequence id: a longer set between two completing sets joins them,
+        //   if it keeps its tail
+        std::vector<const cand_t *> between;
+
+        for (const auto & c : cands) {
+            if (members.size() + between.size() == n_max) {
+                break;
+            }
+
+            if (c.n_rem == len0) {
+                members.insert(members.end(), between.begin(), between.end());
+                members.push_back(&c);
+                between.clear();
+            } else if (!sequential) {
+                continue;
+            } else if (c.n_rem > len0 && c.n_rem - len0 >= n_keep_tail) {
+                between.push_back(&c);
+            } else {
+                break;
+            }
+        }
+    }
+
+    GGML_ASSERT(!members.empty() && n_seq_tokens > 0);
+
+    std::vector<int32_t> idxs;
+
+    for (const auto * c : members) {
+        for (uint32_t i = 0; i < n_seq_tokens; ++i) {
+            const int32_t idx = (*c->idxs)[c->i_beg + i];
+
+            idxs.push_back(idx);
 
             used[idx] = true;
             ++n_used;
-
-            ++cur_idx[s];
-        }
-
-        if  ((idxs_per_seq[0].size() + 1)*n_seqs > n_ubatch) {
-            break;
         }
     }
 
-    // if n_keep_tail > 0, keep only the seqs that either finish in this ubatch or have at least
-    //   n_keep_tail tokens remaining for a future ubatch, so that the trailing n_keep_tail tokens
-    //   of each seq are never split across ubatches
-    if (n_keep_tail > 0) {
-        // [TAG_RS_STATE_ROLLBACK_SUPPORT]
-        // the trailing (1 + n_rs_seq) tokens of each seq must stay in the same ubatch for the
-        //   rollback snapshots to remain valid - a window that does not fit cannot be split,
-        //   so fail this batch instead of aborting. load-time refusal for the common flags
-        //   lives in common.cpp (common_init_result); direct llama API users control
-        //   n_rs_seq / n_ubatch via llama_context_params.
-        if (n_ubatch <= n_keep_tail) {
-            LLAMA_LOG_ERROR("%s: n_ubatch (%u) must be larger than the recurrent rollback keep-tail (%u) - "
-                            "the trailing 1 + n_rs_seq tokens of a sequence must fit in a single ubatch; "
-                            "increase the ubatch size or reduce the rollback window "
-                            "(e.g. --ubatch / --spec-draft-n-max)\n", __func__, n_ubatch, n_keep_tail);
-            return {};
-        }
-
-        auto n_remaining = [&](uint32_t s) {
-            return (uint32_t) (seq_set_map[cur_seq_set[s]].size() - cur_idx[s]);
-        };
-
-        // keep the longest prefix of seqs that satisfy the constraint, to preserve sequential seq ids
-        uint32_t n_keep = 0;
-        while (n_keep < n_seqs) {
-            const uint32_t remaining = n_remaining(n_keep);
-
-            if (remaining != 0 && remaining < n_keep_tail) {
-                break;
-            }
-
-            n_keep++;
-        }
-
-        // all seqs violate the constraint - resolve the first one directly and emit it alone
-        if (n_keep == 0) {
-            auto & idxs = idxs_per_seq[0];
-
-            const auto & seq_idxs = seq_set_map[cur_seq_set[0]];
-
-            if (idxs.size() + n_remaining(0) <= n_ubatch) {
-                // extend the seq to completion
-                while (n_remaining(0) > 0) {
-                    const int32_t idx = seq_idxs[cur_idx[0]];
-
-                    idxs.push_back(idx);
-
-                    used[idx] = true;
-                    ++n_used;
-
-                    ++cur_idx[0];
-                }
-            } else {
-                // truncate the seq so that at least n_keep_tail tokens remain
-                while (n_remaining(0) < n_keep_tail) {
-                    used[idxs.back()] = false;
-                    --n_used;
-
-                    idxs.pop_back();
-
-                    --cur_idx[0];
-                }
-            }
-
-            n_keep = 1;
-        }
-
-        // return the tokens of the deferred seqs back to the pool
-        for (uint32_t s = n_keep; s < n_seqs; ++s) {
-            for (const int32_t idx : idxs_per_seq[s]) {
-                used[idx] = false;
-                --n_used;
-            }
-        }
-
-        n_seqs = n_keep;
-    }
-
-    // concat the per-sequence-set lists
-    std::vector<int32_t> idxs;
-
-    for (uint32_t s = 0; s < n_seqs; ++s) {
-        idxs.insert(idxs.end(), idxs_per_seq[s].begin(), idxs_per_seq[s].end());
-    }
+    const uint32_t n_seqs = members.size();
 
     return ubatch_add(idxs, n_seqs, true);
 }

@@ -115,6 +115,26 @@ int main() {
         CHECK_EQ(done_step[1] <= done_step[2], 1);
     }
 
+    // batch views: rows that are ready first, then the long prompts in chunks of n_batch
+    {
+        CHECK_EQ(server_prompt_tail_max(2048), 64);
+        CHECK_EQ(server_prompt_tail_max(512), 64);
+        CHECK_EQ(server_prompt_tail_max(16), 4);
+
+        // 20 ready rows, 1900 prompt rows
+        CHECK_EQ(server_batch_view_size(0, 2048, 1920, 20), 20);
+        CHECK_EQ(server_batch_view_size(20, 2048, 1920, 20), 1900);
+        // nothing ready before the long prompts, or nothing after the ready rows: one view
+        CHECK_EQ(server_batch_view_size(0, 2048, 1920, -1), 1920);
+        CHECK_EQ(server_batch_view_size(0, 2048, 80, 80), 80);
+        CHECK_EQ(server_batch_view_size(0, 2048, 80, -1), 80);
+        // a retry with a smaller n_batch still stops at the boundary
+        CHECK_EQ(server_batch_view_size(0, 16, 100, 40), 16);
+        CHECK_EQ(server_batch_view_size(32, 16, 100, 40), 8);
+        CHECK_EQ(server_batch_view_size(40, 16, 100, 40), 16);
+        CHECK_EQ(server_batch_view_size(20, 512, 1920, 20), 512);
+    }
+
     if (failures) {
         std::fprintf(stderr, "%d failure(s)\n", failures);
         return 1;

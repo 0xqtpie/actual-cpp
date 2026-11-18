@@ -365,25 +365,21 @@ static void test_split(testing & t) {
 
         llama_ubatch ub = ba.split_equal(8, false, 0);
         t.assert_true(ub.equal_seqs());
-        t.assert_equal("both seqs advance by the shorter length", 4u, ub.n_tokens);
-        t.assert_equal(2u, ub.n_seq_tokens);
-        t.assert_equal(2u, ub.n_seqs);
-        t.assert_equal(2u, ub.n_seqs_unq);
-        // tokens are grouped per sequence set: [s0 s0 s1 s1]
-        t.assert_equal(0, ub.seq_id[0][0]);
-        t.assert_equal(0, ub.seq_id[1][0]);
-        t.assert_equal(1, ub.seq_id[2][0]);
-        t.assert_equal(1, ub.seq_id[3][0]);
-        t.assert_equal(0, ub.pos[0]);
-        t.assert_equal(1, ub.pos[1]);
-        t.assert_equal(0, ub.pos[2]);
-        t.assert_equal(1, ub.pos[3]);
+        t.assert_equal("the first seq completes on its own", 4u, ub.n_tokens);
+        t.assert_equal(4u, ub.n_seq_tokens);
+        t.assert_equal(1u, ub.n_seqs);
+        t.assert_equal(1u, ub.n_seqs_unq);
+        for (int i = 0; i < 4; ++i) {
+            t.assert_equal(0, ub.seq_id[i][0]);
+            t.assert_equal(i, ub.pos[i]);
+        }
 
         ub = ba.split_equal(8, false, 0);
-        t.assert_equal("only seq 0 remains", 2u, ub.n_tokens);
+        t.assert_equal("only seq 1 remains", 2u, ub.n_tokens);
         t.assert_equal(1u, ub.n_seqs);
-        t.assert_equal(2, ub.pos[0]);
-        t.assert_equal(3, ub.pos[1]);
+        t.assert_equal(1, ub.seq_id[0][0]);
+        t.assert_equal(0, ub.pos[0]);
+        t.assert_equal(1, ub.pos[1]);
 
         ub = ba.split_equal(8, false, 0);
         t.assert_equal(0u, ub.n_tokens);
@@ -586,6 +582,205 @@ static void test_keep_tail(testing & t) {
         t.assert_equal(4u, ub.n_tokens);
         t.assert_equal(1, ub.seq_id[0][0]);
         t.assert_equal(7u, ba.get_n_used());
+    });
+
+    // splits a batch to the end and checks what every split must hold
+    struct split_result {
+        std::vector<std::pair<uint32_t, uint32_t>> shape; // n_seq_tokens, n_seqs
+        bool ok = true;
+    };
+
+    const auto split_all = [&](llama_batch_allocr & ba, uint32_t n_ubatch, bool sequential, uint32_t n_keep_tail,
+                               const std::vector<int> & lens) {
+        split_result res;
+
+        std::vector<int> n_done(lens.size(), 0);
+
+        while (true) {
+            llama_ubatch ub = ba.split_equal(n_ubatch, sequential, n_keep_tail);
+            if (ub.n_tokens == 0) {
+                break;
+            }
+
+            res.shape.emplace_back(ub.n_seq_tokens, ub.n_seqs);
+            res.ok = res.ok && ub.n_tokens <= n_ubatch && ub.n_tokens == ub.n_seq_tokens*ub.n_seqs;
+
+            for (uint32_t s = 0; s < ub.n_seqs; ++s) {
+                const llama_seq_id seq_id = ub.seq_id[s*ub.n_seq_tokens][0];
+
+                if (sequential && s > 0) {
+                    res.ok = res.ok && seq_id == ub.seq_id[(s - 1)*ub.n_seq_tokens][0] + 1;
+                }
+
+                for (uint32_t i = 0; i < ub.n_seq_tokens; ++i) {
+                    const uint32_t k = s*ub.n_seq_tokens + i;
+                    res.ok = res.ok && ub.seq_id[k][0] == seq_id && ub.pos[k] == n_done[seq_id]++;
+                }
+
+                const int n_left = lens[seq_id] - n_done[seq_id];
+                res.ok = res.ok && (n_left == 0 || n_left >= (int) n_keep_tail);
+            }
+        }
+
+        for (size_t s = 0; s < lens.size(); ++s) {
+            res.ok = res.ok && n_done[s] == lens[s];
+        }
+
+        return res;
+    };
+
+    using shape_t = std::vector<std::pair<uint32_t, uint32_t>>;
+
+    t.test("verify_rows_group_next_to_a_shorter_seq", [&](testing & t) {
+        // 5 slots verify a 4-token draft (5 rows, all inside the rollback window) while one slot finishes a
+        // 4-token prompt tail: equal neighbours share a ubatch instead of every seq being emitted alone
+        const std::vector<int> lens = {5, 5, 5, 4, 5, 5};
+
+        batch_builder bb;
+
+        llama_batch_allocr ba(1);
+        t.assert_true(ba.init(make_batch(bb, {5, 5, 5, 4, 5, 5}), vocab, nullptr, bb.n_embd, 8, false));
+
+        const auto res = split_all(ba, 2048, true, 5, lens);
+        t.assert_true(res.ok);
+        t.assert_true("3 ubatches", res.shape == shape_t{{5, 3}, {4, 1}, {5, 2}});
+    });
+
+    t.test("unified_groups_by_length", [&](testing & t) {
+        const std::vector<int> lens = {5, 4, 5, 5, 4};
+
+        batch_builder bb;
+
+        llama_batch_allocr ba(1);
+        t.assert_true(ba.init(make_batch(bb, {5, 4, 5, 5, 4}), vocab, nullptr, bb.n_embd, 8, false));
+
+        const auto res = split_all(ba, 2048, false, 5, lens);
+        t.assert_true(res.ok);
+        t.assert_true("2 ubatches", res.shape == shape_t{{5, 3}, {4, 2}});
+    });
+
+    t.test("sequential_ignores_batch_order", [&](testing & t) {
+        // the server lists prompts oldest request first, which is not sequence id order
+        const std::vector<int> lens = {4, 4, 4, 4};
+
+        batch_builder bb;
+        for (llama_seq_id s = 3; s >= 0; --s) {
+            for (int i = 0; i < 4; ++i) {
+                bb.add(i, {s}, i == 3);
+            }
+        }
+
+        for (const uint32_t n_keep_tail : {0u, 5u}) {
+            llama_batch_allocr ba(1);
+            t.assert_true(ba.init(bb.make(), vocab, nullptr, bb.n_embd, 8, false));
+
+            const auto res = split_all(ba, 2048, true, n_keep_tail, lens);
+            t.assert_true(res.ok);
+            t.assert_true("1 ubatch", res.shape == shape_t{{4, 4}});
+        }
+    });
+
+    t.test("prompt_wave_shapes", [&](testing & t) {
+        // 2 slots verifying drafts, 2 prompt tails and 2 prompt heads between them
+        const std::vector<int> lens = {5, 5, 4, 480, 500, 4};
+
+        batch_builder bb;
+
+        llama_batch_allocr ba(1);
+        t.assert_true(ba.init(make_batch(bb, {5, 5, 4, 480, 500, 4}), vocab, nullptr, bb.n_embd, 8, false));
+
+        const auto res = split_all(ba, 2048, true, 5, lens);
+        t.assert_true(res.ok);
+        t.assert_true(res.shape == shape_t{{5, 2}, {4, 4}, {476, 1}, {496, 1}});
+    });
+
+    t.test("equal_seqs_advance_together", [&](testing & t) {
+        // 4 seqs of 10 tokens do not fit a ubatch of 16: all advance by 4 tokens, as upstream does
+        const std::vector<int> lens = {10, 10, 10, 10};
+
+        for (const bool sequential : {false, true}) {
+            batch_builder bb;
+
+            llama_batch_allocr ba(1);
+            t.assert_true(ba.init(make_batch(bb, {10, 10, 10, 10}), vocab, nullptr, bb.n_embd, 8, false));
+
+            const auto res = split_all(ba, 16, sequential, 0, lens);
+            t.assert_true(res.ok);
+            t.assert_true(res.shape == shape_t{{4, 4}, {4, 4}, {2, 4}});
+        }
+    });
+
+    t.test("verify_rows_beyond_the_ubatch", [&](testing & t) {
+        // rows inside the rollback window are never advanced partially
+        const std::vector<int> lens(16, 5);
+
+        batch_builder bb;
+        for (llama_seq_id s = 0; s < 16; ++s) {
+            for (int i = 0; i < 5; ++i) {
+                bb.add(i, {s}, true);
+            }
+        }
+
+        llama_batch_allocr ba(1);
+        t.assert_true(ba.init(bb.make(), vocab, nullptr, bb.n_embd, 16, false));
+
+        const auto res = split_all(ba, 64, true, 5, lens);
+        t.assert_true(res.ok);
+        t.assert_true(res.shape == shape_t{{5, 12}, {5, 4}});
+    });
+
+    t.test("unequal_prompts_stay_apart", [&](testing & t) {
+        const std::vector<int> lens = {480, 500};
+
+        batch_builder bb;
+
+        llama_batch_allocr ba(1);
+        t.assert_true(ba.init(make_batch(bb, {480, 500}), vocab, nullptr, bb.n_embd, 8, false));
+
+        const auto res = split_all(ba, 2048, true, 0, lens);
+        t.assert_true(res.ok);
+        t.assert_true(res.shape == shape_t{{480, 1}, {500, 1}});
+    });
+
+    t.test("random_batches_hold_the_invariants", [&](testing & t) {
+        uint32_t rng = 1109;
+        const auto next = [&](uint32_t n) {
+            rng = rng*1664525u + 1013904223u;
+            return (rng >> 8) % n;
+        };
+
+        bool ok = true;
+
+        for (int iter = 0; iter < 400 && ok; ++iter) {
+            const uint32_t n_seq       = 1 + next(8);
+            const uint32_t n_keep_tail = next(3) == 0 ? 0 : 1 + next(5);
+            const uint32_t n_ubatch    = n_keep_tail + 1 + next(40);
+            const bool     sequential  = next(2) == 0;
+
+            // seq ids with gaps, in a shuffled batch order
+            std::vector<int> lens(16, 0);
+            std::vector<llama_seq_id> order;
+            for (uint32_t s = 0; s < n_seq; ++s) {
+                const llama_seq_id seq_id = (llama_seq_id) next(16);
+                if (lens[seq_id] == 0) {
+                    lens[seq_id] = 1 + (int) next(next(2) == 0 ? 6 : 60);
+                    order.push_back(seq_id);
+                }
+            }
+
+            batch_builder bb;
+            for (const llama_seq_id seq_id : order) {
+                for (int i = 0; i < lens[seq_id]; ++i) {
+                    bb.add(i, {seq_id}, i == lens[seq_id] - 1);
+                }
+            }
+
+            llama_batch_allocr ba(1);
+            ok = ok && ba.init(bb.make(), vocab, nullptr, bb.n_embd, 16, false);
+            ok = ok && split_all(ba, n_ubatch, sequential, n_keep_tail, lens).ok;
+        }
+
+        t.assert_true(ok);
     });
 }
 

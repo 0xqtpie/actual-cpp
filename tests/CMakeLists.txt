@@ -358,6 +358,8 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
         ARGS --multi-seq-mm-test -s 1068021971)
     llama_test(test-llama-archs NAME test-qwen35-merged-layout
         ARGS --merged-layout-test -s 1068021971)
+    llama_test(test-llama-archs NAME test-nextn-order
+        ARGS --nextn-order-test -s 1068021971)
 
     if (GGML_METAL)
         llama_test(test-llama-archs NAME test-qwen4exp-mtp-metal
