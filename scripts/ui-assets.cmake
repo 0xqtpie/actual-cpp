@@ -4,7 +4,8 @@
 #   1. Pre-built assets in SRC_DIST_DIR (manually built by user)
 #   2. If BUILD_UI=ON: npm build
 #   3. If above did not produce assets and HF_ENABLED=ON: HF Bucket download
-#      of dist.tar.gz (verified against dist.tar.gz.sha256)
+#      of dist.tar.gz (verified against HF_SHA256 when pinned, else against
+#      dist.tar.gz.sha256; "latest" is only tried when no version is set)
 
 cmake_minimum_required(VERSION 3.18)
 
@@ -13,6 +14,7 @@ set(UI_BINARY_DIR     "" CACHE STRING "UI binary directory (to store generated f
 set(LLAMA_SOURCE_DIR  "" CACHE STRING "Project source root (to resolve version from git)")
 set(HF_BUCKET         "" CACHE STRING "Hugging Face bucket name")
 set(HF_VERSION        "" CACHE STRING "Version to download (empty = resolve from git)")
+set(HF_SHA256         "" CACHE STRING "Expected sha256 of dist.tar.gz (empty = trust bucket .sha256)")
 set(HF_ENABLED        "" CACHE STRING "Whether to allow HF Bucket download (ON/OFF)")
 set(BUILD_UI          "" CACHE STRING "Build UI via npm (ON/OFF)")
 set(LLAMA_UI_EMBED    "" CACHE STRING "Path to llama-ui-embed helper")
@@ -192,11 +194,12 @@ function(hf_download version out_var out_resolved)
         list(APPEND auth_headers "HTTPHEADER" "Authorization: Bearer $ENV{HF_TOKEN}")
     endif()
 
-    set(candidates "")
+    # A pinned version never falls back to the mutable "latest" pointer
     if(NOT "${version}" STREQUAL "")
-        list(APPEND candidates "${version}")
+        set(candidates "${version}")
+    else()
+        set(candidates "latest")
     endif()
-    list(APPEND candidates "latest")
 
     foreach(resolved ${candidates})
         set(base "https://huggingface.co/buckets/${HF_BUCKET}/resolve/${resolved}")
@@ -213,20 +216,25 @@ function(hf_download version out_var out_resolved)
             continue()
         endif()
 
-        file(DOWNLOAD "${base}/dist.tar.gz.sha256?download=true" "${archive}.sha256"
-            STATUS status TIMEOUT 30 ${auth_headers}
-        )
-        list(GET status 0 rc)
-        if(NOT rc EQUAL 0)
-            list(GET status 1 errmsg)
-            message(STATUS "UI: download dist.tar.gz.sha256 from ${resolved} failed: ${errmsg}")
-            continue()
+        if(NOT "${HF_SHA256}" STREQUAL "")
+            string(TOLOWER "${HF_SHA256}" expected)
+        else()
+            file(DOWNLOAD "${base}/dist.tar.gz.sha256?download=true" "${archive}.sha256"
+                STATUS status TIMEOUT 30 ${auth_headers}
+            )
+            list(GET status 0 rc)
+            if(NOT rc EQUAL 0)
+                list(GET status 1 errmsg)
+                message(STATUS "UI: download dist.tar.gz.sha256 from ${resolved} failed: ${errmsg}")
+                continue()
+            endif()
+
+            file(READ "${archive}.sha256" expected)
+            string(REGEX MATCH "^[0-9a-fA-F]+" expected "${expected}")
+            string(TOLOWER "${expected}" expected)
         endif()
 
         # Validate sha256 checkums
-        file(READ "${archive}.sha256" expected)
-        string(REGEX MATCH "^[0-9a-fA-F]+" expected "${expected}")
-        string(TOLOWER "${expected}" expected)
         file(SHA256 "${archive}" actual)
         if("${expected}" STREQUAL "" OR NOT "${actual}" STREQUAL "${expected}")
             message(STATUS "UI: checksum mismatch for dist.tar.gz from ${resolved}")

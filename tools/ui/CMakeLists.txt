@@ -2,6 +2,11 @@ set(TARGET llama-ui)
 
 set(LLAMA_UI_HF_BUCKET "ggml-org/llama-ui" CACHE STRING "Hugging Face bucket name for prebuilt UI assets")
 set(LLAMA_UI_GZIP      ON                  CACHE BOOL   "Apply gzip compress to assets to save bandwidth")
+# Prebuilt UI pin: the upstream bucket build whose tools/ui sources match this tree.
+# Bump both values together when syncing tools/ui from upstream. Plain variables
+# (not cache) so existing build dirs pick up a bump; override with HF_UI_VERSION.
+set(LLAMA_UI_HF_VERSION "b10270")
+set(LLAMA_UI_HF_SHA256  "c63b205dc7b5574a3d8f2d7793d1d1bbad886a81a14a04c591d536b05ac4d8ba")
 
 # Backward compat: forward old var to new one
 if(DEFINED LLAMA_BUILD_WEBUI)
@@ -23,10 +28,15 @@ if(DEFINED ENV{HF_WEBUI_VERSION})
     message(DEPRECATION "HF_WEBUI_VERSION env var is deprecated, use HF_UI_VERSION instead")
 elseif(DEFINED ENV{HF_UI_VERSION})
     set(HF_UI_VERSION "$ENV{HF_UI_VERSION}")
-elseif(DEFINED LLAMA_BUILD_NUMBER)
-    set(HF_UI_VERSION "b${LLAMA_BUILD_NUMBER}")
 else()
-    set(HF_UI_VERSION "")
+    set(HF_UI_VERSION "${LLAMA_UI_HF_VERSION}")
+endif()
+
+# The pinned hash only applies to the pinned version
+if("${HF_UI_VERSION}" STREQUAL "${LLAMA_UI_HF_VERSION}")
+    set(HF_UI_SHA256 "${LLAMA_UI_HF_SHA256}")
+else()
+    set(HF_UI_SHA256 "")
 endif()
 
 if(NOT "${HF_UI_VERSION}" STREQUAL "" AND NOT HF_UI_VERSION MATCHES "^[A-Za-z0-9._-]+$")
@@ -99,6 +109,7 @@ add_custom_target(llama-ui-assets ALL
         "-DLLAMA_BUILD_NUMBER=${LLAMA_BUILD_NUMBER}"
         "-DHF_BUCKET=${LLAMA_UI_HF_BUCKET}"
         "-DHF_VERSION=${HF_UI_VERSION}"
+        "-DHF_SHA256=${HF_UI_SHA256}"
         "-DHF_ENABLED=${LLAMA_USE_PREBUILT_UI}"
         "-DBUILD_UI=${LLAMA_BUILD_UI}"
         "-DLLAMA_UI_EMBED=${LLAMA_UI_EMBED_EXE}"
