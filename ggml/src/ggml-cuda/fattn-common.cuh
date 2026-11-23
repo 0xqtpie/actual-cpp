@@ -41,7 +41,7 @@ typedef void (* fattn_kernel_t)(
                             const int32_t nb11, const int32_t nb12, const int64_t nb13,
                             const int32_t nb21, const int32_t nb22, const int64_t nb23,
                             const int32_t ne31, const int32_t ne32, const int32_t ne33,
-                            const int32_t nb31, const int32_t nb32, const int64_t nb33);
+                            const int32_t nb31, const int64_t nb32, const int64_t nb33);
 
 typedef float (*vec_dot_KQ_t)(
     const char * __restrict__ K_c, const void * __restrict__ Q_v, const int * __restrict__ Q_q8 , const void * __restrict__ Q_ds);
@@ -1205,11 +1205,11 @@ void launch_fattn(
     // Optional optimization where the mask is scanned to determine whether part of the calculation can be skipped.
     // Only worth the overhead if there is at lease one FATTN_KQ_STRIDE x FATTN_KQ_STRIDE square to be skipped or
     //     multiple sequences of possibly different lengths.
-    const bool scan_mask = mask && K->ne[1] % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1);
+    const bool scan_mask = mask && mask->ne[2] == 1 && K->ne[1] % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1);
     // The chunk skip is read by the mma kernel only (the one launch_fattn caller that sets async_kv_preload or
     // ncols2 > 1 on the mma path passes skip_masked). It is worth its scan once the cache spans several chunks.
     uint32_t * KV_act_ptr = nullptr;
-    const bool scan_act = skip_masked && ggml_cuda_fattn_skip_masked_enabled() && mask &&
+    const bool scan_act = skip_masked && ggml_cuda_fattn_skip_masked_enabled() && mask && mask->ne[2] == 1 &&
         K->ne[1] % FATTN_KQ_STRIDE == 0 && K->ne[1] >= 4*FATTN_KQ_STRIDE;
     if (scan_act) {
         // The kernel walks only the chunks marked in KV_act, which also trims the masked tail, so KV_max is not needed.

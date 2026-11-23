@@ -15,6 +15,8 @@
 bool llama_model_saver_supports_arch(llm_arch arch) {
     switch (arch) {
         case LLM_ARCH_PLAMO3:
+        case LLM_ARCH_INKLING2:      // the SWA layer pattern is not saved
+        case LLM_ARCH_INKLING2_LOOP: // and the cache slots are expanded at load
         case LLM_ARCH_GEMMA3:
         case LLM_ARCH_GEMMA3N:
         case LLM_ARCH_COHERE2:
@@ -210,7 +212,10 @@ void llama_model_saver::add_kv_from_model() {
     // add_kv(LLM_KV_GENERAL_SOURCE_URL,                ???);
     // add_kv(LLM_KV_GENERAL_SOURCE_HF_REPO,            ???);
 
-    add_kv(LLM_KV_VOCAB_SIZE,                        vocab.n_tokens());
+    add_kv(LLM_KV_VOCAB_SIZE,                        hparams.n_vocab_padded ? hparams.n_vocab_padded : vocab.n_tokens());
+    if (hparams.n_vocab_unpadded > 0) {
+        add_kv(LLM_KV_VOCAB_SIZE_UNPADDED,           hparams.n_vocab_unpadded);
+    }
     add_kv(LLM_KV_CONTEXT_LENGTH,                    hparams.n_ctx_train);
     add_kv(LLM_KV_EMBEDDING_LENGTH,                  hparams.n_embd);
     if (hparams.n_embd_out_impl > 0) {
@@ -416,6 +421,18 @@ void llama_model_saver::add_kv_from_model() {
 
     add_kv(LLM_KV_SHORTCONV_L_CACHE,                 hparams.n_shortconv_l_cache);
 
+    if (hparams.n_relative > 0) {
+        add_kv(LLM_KV_ATTENTION_RELATIVE_LENGTH,     hparams.n_relative);
+        add_kv(LLM_KV_ATTENTION_RELATIVE_EXTENT,     hparams.n_relative_extent);
+        add_kv(LLM_KV_ATTENTION_QK_CLIP,             hparams.f_qk_clip);
+        add_kv(LLM_KV_ATTENTION_RELATIVE_CLIP,       hparams.f_relative_clip);
+        add_kv(LLM_KV_ATTENTION_LOG_SCALE_FLOOR,     hparams.n_log_scale_floor);
+        add_kv(LLM_KV_ATTENTION_LOG_SCALE_ALPHA,     hparams.f_log_scale_alpha);
+        add_kv(LLM_KV_ATTN_RES_BLOCK_SIZE,           hparams.attn_res_block_size);
+        add_kv(LLM_KV_ACTIVATION_SITU_BETA,          hparams.situ_beta);
+        add_kv(LLM_KV_ACTIVATION_SITU_LINEAR_BETA,   hparams.situ_linear_beta);
+    }
+
     add_kv(LLM_KV_XIELU_ALPHA_N,                     hparams.xielu_alpha_n);
     add_kv(LLM_KV_XIELU_ALPHA_P,                     hparams.xielu_alpha_p);
     add_kv(LLM_KV_XIELU_BETA,                        hparams.xielu_beta);
@@ -444,6 +461,7 @@ void llama_model_saver::add_tensors_from_model() {
     add_tensor(model->output_norm);
     add_tensor(model->output_norm_b);
     add_tensor(model->output);
+    add_tensor(model->output_res_query);
     add_tensor(model->output_b);
     add_tensor(model->output_norm_enc);
     add_tensor(model->output_s);
