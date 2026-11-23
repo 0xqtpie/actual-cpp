@@ -6554,6 +6554,61 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
     }
 }
 
+// Inkling: each media marker moves out of the text block into its own message block
+static void test_inkling_media_blocks() {
+    LOG_DBG("%s\n", __func__);
+
+    // aci joins text and media parts into one string before the template runs
+    const char * tmpl_src = "{#- <|content_image|> -#}{%- for m in messages -%}<|message_user|><|content_text|>{{ m.content }}<|end_message|>{%- endfor -%}";
+    const std::string M = "<__media_test__>";
+    const std::string U = "<|message_user|>";
+    const std::string T = "<|content_text|>";
+    const std::string E = "<|end_message|>";
+
+    common_chat_templates_ptr tmpls(common_chat_templates_init(nullptr, tmpl_src));
+    auto render = [&](const std::vector<std::string> & parts) {
+        common_chat_msg msg;
+        msg.role = "user";
+        for (const auto & text : parts) {
+            msg.content_parts.push_back({ /* .type = */ text == M ? "media_marker" : "text", /* .text = */ text });
+        }
+        common_chat_templates_inputs inputs;
+        inputs.messages = { msg };
+        inputs.add_generation_prompt = false;
+        return common_chat_templates_apply(tmpls.get(), inputs).prompt;
+    };
+
+    assert_equals(U + M + E + U + T + "a" + E,                 render({ M, "a" }));
+    assert_equals(U + T + "a" + E + U + M + E,                 render({ "a", M }));
+    assert_equals(U + M + E,                                   render({ M }));
+    assert_equals(U + M + E + U + M + E + U + T + "a" + E,     render({ M, M, "a" }));
+    assert_equals(U + T + "a" + E + U + M + E + U + T + "b" + E, render({ "a", M, "b" }));
+    assert_equals(U + T + "a" + E,                             render({ "a" }));
+
+    // several messages, and media in a later user turn after an assistant reply
+    const char * tmpl_multi = "{#- <|message_user|> <|content_image|> -#}{%- for m in messages -%}<|message_{{ m.role }}|><|content_text|>{{ m.content }}<|end_message|>{%- endfor -%}";
+    common_chat_templates_ptr tmpls_multi(common_chat_templates_init(nullptr, tmpl_multi));
+    auto make = [&](const std::string & role, const std::vector<std::string> & parts) {
+        common_chat_msg msg;
+        msg.role = role;
+        for (const auto & text : parts) {
+            msg.content_parts.push_back({ /* .type = */ text == M ? "media_marker" : "text", /* .text = */ text });
+        }
+        return msg;
+    };
+    auto render_multi = [&](const std::vector<common_chat_msg> & msgs) {
+        common_chat_templates_inputs inputs;
+        inputs.messages = msgs;
+        inputs.add_generation_prompt = false;
+        return common_chat_templates_apply(tmpls_multi.get(), inputs).prompt;
+    };
+    const std::string A = "<|message_assistant|>";
+    assert_equals(U + M + E + U + T + "a" + E + U + T + "b" + E + U + M + E,
+                  render_multi({ make("user", { M, "a" }), make("user", { "b", M }) }));
+    assert_equals(U + T + "a" + E + A + T + "ok" + E + U + T + "b" + E + U + M + E,
+                  render_multi({ make("user", { "a" }), make("assistant", { "ok" }), make("user", { "b", M }) }));
+}
+
 static void test_template_generation_prompt() {
     common_chat_msg system_msg;
     system_msg.role = "system";
@@ -7259,6 +7314,7 @@ int main(int argc, char ** argv) {
         test_developer_role_to_system_workaround();
         test_deepseek_v4_thinking_retention();
         test_deepseek_v4_tool_result_ordering();
+        test_inkling_media_blocks();
         test_template_generation_prompt();
         test_reasoning_budget_tokens_per_request();
         test_reasoning_budget_message_per_request();

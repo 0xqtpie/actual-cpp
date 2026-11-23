@@ -1417,11 +1417,56 @@ static bool is_inkling_template(const std::string & src) {
            src.find("<|content_image|>") != std::string::npos;
 }
 
+// the template makes one message block per content part, but a media marker comes inside the text of a message
+// <header><|content_text|>a{media}b<|end_message|> -->
+// <header><|content_text|>a<|end_message|><header>{media}<|end_message|><header><|content_text|>b<|end_message|>
+static std::string common_chat_inkling_split_media(const std::string & prompt) {
+    const std::string HEADER    = "<|message_";
+    const std::string TEXT      = "<|content_text|>";
+    const std::string END       = "<|end_message|>";
+    const std::string MEDIA_BEG = "<__media_";
+    const std::string MEDIA_END = "__>";
+
+    std::string out;
+    size_t pos = 0;
+    while (true) {
+        const size_t media = prompt.find(MEDIA_BEG, pos);
+        if (media == std::string::npos) {
+            break;
+        }
+        const size_t hdr  = prompt.rfind(HEADER, media);
+        const size_t text = hdr == std::string::npos || hdr < pos ? std::string::npos : prompt.find(TEXT, hdr);
+        const size_t end  = prompt.find(END, media);
+        if (text == std::string::npos || text > media || end == std::string::npos ||
+                prompt.find(END, hdr) < media) {
+            out.append(prompt, pos, media + MEDIA_BEG.size() - pos);
+            pos = media + MEDIA_BEG.size();
+            continue;
+        }
+        const std::string header = prompt.substr(hdr, text - hdr);
+        out.append(prompt, pos, hdr - pos);
+
+        const size_t content_beg = text + TEXT.size();
+        std::string rest = prompt.substr(content_beg, end - content_beg);
+        while (!rest.empty()) {
+            const size_t beg      = rest.find(MEDIA_BEG);
+            const size_t mend     = beg == std::string::npos ? beg : rest.find(MEDIA_END, beg);
+            const bool   is_media = beg == 0 && mend != std::string::npos;
+            const size_t len      = is_media ? mend + MEDIA_END.size() : (mend == std::string::npos ? rest.size() : beg);
+            out += header + (is_media ? "" : TEXT) + rest.substr(0, len) + END;
+            rest.erase(0, len);
+        }
+        pos = end + END.size();
+    }
+    out.append(prompt, pos, std::string::npos);
+    return out;
+}
+
 static common_chat_params common_chat_params_init_inkling(const common_chat_template &          tmpl,
                                                           const autoparser::generation_params & inputs) {
     common_chat_params data;
 
-    data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
+    data.prompt            = common_chat_inkling_split_media(common_chat_template_direct_apply_impl(tmpl, inputs));
     data.generation_prompt = common_chat_template_generation_prompt_impl(tmpl, inputs);
     data.format            = COMMON_CHAT_FORMAT_PEG_NATIVE;
     data.supports_thinking = true;
