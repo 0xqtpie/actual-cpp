@@ -225,6 +225,28 @@ llama_context::llama_context(
             }
             cparams.ctx_other = params.ctx_other;
         }
+
+        // refuse a draft whose shared target embeddings or lm head do not fit it: the graph would abort on the shape
+        if (model.arch == LLM_ARCH_DFLASH && cparams.ctx_other != nullptr) {
+            const llama_model & other   = *llama_get_model(cparams.ctx_other);
+            const int64_t       n_embd  = model.hparams.n_embd;
+            const int64_t       n_vocab = model.vocab.n_tokens();
+            const auto check = [&](const ggml_tensor * t, const char * what) {
+                if (t == nullptr || t->ne[0] != n_embd || t->ne[1] < n_vocab) {
+                    throw std::runtime_error(format(
+                            "%s draft shares the target %s, but the target's is [%lld, %lld] while the draft needs [%lld, >= %lld]: "
+                            "this draft was trained for a different target model",
+                            model.arch_name().c_str(), what,
+                            t ? (long long) t->ne[0] : -1LL, t ? (long long) t->ne[1] : -1LL, (long long) n_embd, (long long) n_vocab));
+                }
+            };
+            if (model.tok_embd == nullptr) {
+                check(other.tok_embd, "token embeddings");
+            }
+            if (model.output == nullptr && model.d2t == nullptr) {
+                check(other.output, "lm head");
+            }
+        }
     }
 
     // Initialize backend samplers here so they are part of the sampling graph
@@ -1966,9 +1988,11 @@ int llama_context::decode(const llama_batch & batch_inp) {
 
     const int64_t n_vocab = vocab.n_tokens();
     const bool    mtp_embd = cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && batch_inp.embd;
-    // DFlash embd batches carry the fused target features at the encoder input width
-    const bool    dflash_embd = model.arch == LLM_ARCH_DFLASH && batch_inp.embd;
-    const int64_t n_embd  = mtp_embd ? hparams.n_embd_out() : dflash_embd ? hparams.n_embd_inp_enc() : hparams.n_embd_inp();
+    // DFlash embd batches carry the fused target features at the encoder input width;
+    // DSpark blocks with tokens carry an n_embd-wide per-token state instead
+    const bool    dflash_embd  = model.arch == LLM_ARCH_DFLASH && batch_inp.embd && !batch_inp.token;
+    const bool    dflash_state = model.arch == LLM_ARCH_DFLASH && batch_inp.embd &&  batch_inp.token;
+    const int64_t n_embd  = mtp_embd ? hparams.n_embd_out() : dflash_embd ? hparams.n_embd_inp_enc() : dflash_state ? hparams.n_embd : hparams.n_embd_inp();
 
     // when computing embeddings, all tokens are output
     const bool output_all   = cparams.embeddings;

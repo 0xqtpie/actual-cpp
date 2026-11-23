@@ -4,6 +4,10 @@
 //   * DFlash1 (draft-dflash)
 //   * DSpark, dflash.sample_from_anchor = true  (native anchor-first layout)
 //   * DSpark, dflash.sample_from_anchor = false (speculators-format bonus anchor)
+//   * DSpark with a markov context (Inkling2 layout): no fc, per-layer context K/V
+//     from ctx_mix, mask_embd block input, an rnn markov head that reads f_rnn,
+//     the context state of the last committed token, and SWA layers with a
+//     block-uniform mask
 // and for --spec-draft-backend-sampling both on and off
 // (common_params_speculative_draft::backend_sampling; commit 3345a030e made the
 // block drafters always run CPU samplers, so both settings must behave the same).
@@ -77,6 +81,7 @@ enum class draft_mode {
     DFLASH1,
     DSPARK_ANCHOR,
     DSPARK_BONUS,
+    DSPARK_MARKOV_CTX,
 };
 
 static const char * draft_mode_name(draft_mode mode) {
@@ -84,6 +89,7 @@ static const char * draft_mode_name(draft_mode mode) {
         case draft_mode::DFLASH1:      return "dflash1";
         case draft_mode::DSPARK_ANCHOR: return "dspark sample_from_anchor=true";
         case draft_mode::DSPARK_BONUS:  return "dspark sample_from_anchor=false";
+        case draft_mode::DSPARK_MARKOV_CTX: return "dspark markov context (inkling2)";
     }
     return "?";
 }
@@ -131,32 +137,32 @@ static void set_tokenizer_kv(gguf_context * g) {
     gguf_set_val_u32(g, "tokenizer.ggml.mask_token_id", (uint32_t) MASK_ID);
 }
 
-static gguf_context * build_target_gguf() {
+static gguf_context * build_target_gguf(uint32_t n_embd = N_EMBD) {
     gguf_context * g = gguf_init_empty();
     gguf_set_val_str(g, "general.architecture", "llama");
     set_tokenizer_kv(g);
     gguf_set_val_u32(g, "llama.context_length", N_CTX);
-    gguf_set_val_u32(g, "llama.embedding_length", N_EMBD);
+    gguf_set_val_u32(g, "llama.embedding_length", n_embd);
     gguf_set_val_u32(g, "llama.block_count", N_LAYER);
     gguf_set_val_u32(g, "llama.feed_forward_length", N_FF);
     gguf_set_val_u32(g, "llama.attention.head_count", N_HEAD);
     gguf_set_val_u32(g, "llama.attention.head_count_kv", N_HEAD);
     gguf_set_val_f32(g, "llama.attention.layer_norm_rms_epsilon", 1e-5f);
 
-    add_tensor(g, "token_embd.weight", { N_EMBD, N_VOCAB });
-    add_tensor(g, "output_norm.weight", { N_EMBD });
-    add_tensor(g, "output.weight", { N_EMBD, N_VOCAB });
+    add_tensor(g, "token_embd.weight", { n_embd, N_VOCAB });
+    add_tensor(g, "output_norm.weight", { n_embd });
+    add_tensor(g, "output.weight", { n_embd, N_VOCAB });
     for (uint32_t i = 0; i < N_LAYER; ++i) {
         const std::string b = "blk." + std::to_string(i) + ".";
-        add_tensor(g, (b + "attn_norm.weight").c_str(), { N_EMBD });
-        add_tensor(g, (b + "attn_q.weight").c_str(), { N_EMBD, N_EMBD });
-        add_tensor(g, (b + "attn_k.weight").c_str(), { N_EMBD, N_EMBD });
-        add_tensor(g, (b + "attn_v.weight").c_str(), { N_EMBD, N_EMBD });
-        add_tensor(g, (b + "attn_output.weight").c_str(), { N_EMBD, N_EMBD });
-        add_tensor(g, (b + "ffn_norm.weight").c_str(), { N_EMBD });
-        add_tensor(g, (b + "ffn_gate.weight").c_str(), { N_EMBD, N_FF });
-        add_tensor(g, (b + "ffn_down.weight").c_str(), { N_FF, N_EMBD });
-        add_tensor(g, (b + "ffn_up.weight").c_str(), { N_EMBD, N_FF });
+        add_tensor(g, (b + "attn_norm.weight").c_str(), { n_embd });
+        add_tensor(g, (b + "attn_q.weight").c_str(), { n_embd, n_embd });
+        add_tensor(g, (b + "attn_k.weight").c_str(), { n_embd, n_embd });
+        add_tensor(g, (b + "attn_v.weight").c_str(), { n_embd, n_embd });
+        add_tensor(g, (b + "attn_output.weight").c_str(), { n_embd, n_embd });
+        add_tensor(g, (b + "ffn_norm.weight").c_str(), { n_embd });
+        add_tensor(g, (b + "ffn_gate.weight").c_str(), { n_embd, N_FF });
+        add_tensor(g, (b + "ffn_down.weight").c_str(), { N_FF, n_embd });
+        add_tensor(g, (b + "ffn_up.weight").c_str(), { n_embd, N_FF });
     }
     return g;
 }
@@ -217,6 +223,20 @@ static std::string tensor_data_for(const std::string & name, int64_t ne) {
         for (int64_t r = 0; r < N_VOCAB; ++r) {
             v[((r + 1) % N_VOCAB) * N_VOCAB + r] = 100.0f;
         }
+    } else if (name == "joint_proj.weight") {
+        // rnn head input [state; w1_prev; hidden; f_rnn] (R = N_VOCAB), output [gate | cand | out]:
+        // out = 10 * w1_prev, so tanh(out) ~= one-hot(prev) and the w2 shift table chains prev -> prev + 1
+        const int64_t n_joint = 2 * N_VOCAB + 2 * N_EMBD;
+        for (int64_t k = 0; k < N_VOCAB; ++k) {
+            v[(2 * N_VOCAB + k) * n_joint + (N_VOCAB + k)] = 10.0f;
+        }
+    } else if (name == "joint_proj.bias" || name == "markov_w2.bias") {
+        // zero
+    } else if (name.find("ctx_mix") != std::string::npos || name.find("ctx_norm") != std::string::npos ||
+               name == "token_embd_norm.weight") {
+        for (int64_t i = 0; i < ne; ++i) {
+            v[i] = 1.0f;
+        }
     } else if (name == "conf_proj.weight" || name == "conf_proj.bias") {
         // sigmoid(large positive) ~= 1: never below p_min, but the head runs
         for (int64_t i = 0; i < ne; ++i) {
@@ -253,7 +273,8 @@ struct temp_file {
 };
 
 static llama_model * load_draft_model(draft_mode mode, temp_file & file) {
-    const bool is_dspark = mode != draft_mode::DFLASH1;
+    const bool is_dspark  = mode != draft_mode::DFLASH1;
+    const bool markov_ctx = mode == draft_mode::DSPARK_MARKOV_CTX;
 
     // build through a ggml context holding real tensors (mirrors
     // test-server-task.cpp's temporary_gguf_file, plus data)
@@ -270,7 +291,14 @@ static llama_model * load_draft_model(draft_mode mode, temp_file & file) {
     const int32_t target_layers[1] = { 0 };
     gguf_set_arr_data(gguf, "dflash.target_layers", GGUF_TYPE_INT32, target_layers, 1);
     gguf_set_val_u32(gguf, "dflash.block_size", BLOCK_SIZE);
-    if (is_dspark) {
+    if (markov_ctx) {
+        gguf_set_val_bool(gguf, "dflash.sample_from_anchor", false);
+        gguf_set_val_bool(gguf, "dflash.has_confidence_head", false);
+        gguf_set_val_bool(gguf, "dflash.has_markov_context", true);
+        gguf_set_val_u32(gguf, "dflash.attention.sliding_window", 4);
+        const bool swa_pattern[N_LAYER] = { true, false };
+        gguf_set_arr_data(gguf, "dflash.attention.sliding_window_pattern", GGUF_TYPE_BOOL, swa_pattern, N_LAYER);
+    } else if (is_dspark) {
         gguf_set_val_str(gguf, "dflash.sample_from_anchor",
                 mode == draft_mode::DSPARK_ANCHOR ? "true" : "false");
     }
@@ -281,10 +309,12 @@ static llama_model * load_draft_model(draft_mode mode, temp_file & file) {
         int64_t ne[4];
     };
     std::vector<tensor_def> defs = {
-        { "fc.weight",                     { N_VOCAB, N_EMBD, 1, 1 } },
-        { "enc.output_norm.weight",        { N_EMBD, 1, 1, 1 } },
         { "output_norm.weight",            { N_EMBD, 1, 1, 1 } },
     };
+    if (!markov_ctx) {
+        defs.push_back({ "fc.weight",              { N_VOCAB, N_EMBD, 1, 1 } });
+        defs.push_back({ "enc.output_norm.weight", { N_EMBD, 1, 1, 1 } });
+    }
     for (uint32_t i = 0; i < N_LAYER; ++i) {
         const std::string b = "blk." + std::to_string(i) + ".";
         defs.push_back({ b + "attn_norm.weight",   { N_EMBD, 1, 1, 1 } });
@@ -298,8 +328,25 @@ static llama_model * load_draft_model(draft_mode mode, temp_file & file) {
         defs.push_back({ b + "ffn_gate.weight",    { N_EMBD, N_FF, 1, 1 } });
         defs.push_back({ b + "ffn_down.weight",    { N_FF, N_EMBD, 1, 1 } });
         defs.push_back({ b + "ffn_up.weight",      { N_EMBD, N_FF, 1, 1 } });
+        if (markov_ctx) {
+            defs.push_back({ b + "ctx_mix.weight",         { 1, 1, 1, 1 } });
+            defs.push_back({ b + "ctx_norm.weight",        { N_EMBD, 1, 1, 1 } });
+            defs.push_back({ b + "attn_k_ctx.weight",      { N_EMBD, N_EMBD, 1, 1 } });
+            defs.push_back({ b + "attn_v_ctx.weight",      { N_EMBD, N_EMBD, 1, 1 } });
+            defs.push_back({ b + "attn_k_ctx_norm.weight", { N_EMBD / N_HEAD, 1, 1, 1 } });
+        }
     }
-    if (is_dspark) {
+    if (markov_ctx) {
+        defs.push_back({ "markov_w1.weight",       { N_VOCAB, N_VOCAB, 1, 1 } });
+        defs.push_back({ "markov_w2.weight",       { N_VOCAB, N_VOCAB, 1, 1 } });
+        defs.push_back({ "markov_w2.bias",         { N_VOCAB, 1, 1, 1 } });
+        defs.push_back({ "joint_proj.weight",      { 2 * N_VOCAB + 2 * N_EMBD, 3 * N_VOCAB, 1, 1 } });
+        defs.push_back({ "joint_proj.bias",        { 3 * N_VOCAB, 1, 1, 1 } });
+        defs.push_back({ "markov_ctx_mix.weight",  { 1, 1, 1, 1 } });
+        defs.push_back({ "markov_ctx_norm.weight", { N_EMBD, 1, 1, 1 } });
+        defs.push_back({ "mask_embd.weight",       { N_EMBD, BLOCK_SIZE - 1, 1, 1 } });
+        defs.push_back({ "token_embd_norm.weight", { N_EMBD, 1, 1, 1 } });
+    } else if (is_dspark) {
         defs.push_back({ "markov_w1.weight",  { N_VOCAB, N_VOCAB, 1, 1 } });
         defs.push_back({ "markov_w2.weight",  { N_VOCAB, N_VOCAB, 1, 1 } });
         defs.push_back({ "conf_proj.weight",  { N_EMBD + N_VOCAB, 1, 1, 1 } });
@@ -598,6 +645,13 @@ int main() {
         return 1;
     }
 
+    gguf_context * gguf_tgt_wide  = build_target_gguf(2 * N_EMBD);
+    llama_model  * model_tgt_wide = load_model(gguf_tgt_wide, fill_target_tensor);
+    if (model_tgt_wide == nullptr) {
+        fprintf(stderr, "failed to load synthetic wide target\n");
+        return 1;
+    }
+
     const std::vector<llama_token> plain = plain_greedy(model_tgt);
     if (plain.size() != N_GEN) {
         fprintf(stderr, "plain greedy decoding failed (%zu tokens)\n", plain.size());
@@ -614,6 +668,7 @@ int main() {
         { draft_mode::DFLASH1,      COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH, 0.0f },
         { draft_mode::DSPARK_ANCHOR, COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK, 0.5f },
         { draft_mode::DSPARK_BONUS,  COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK, 0.5f },
+        { draft_mode::DSPARK_MARKOV_CTX, COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK, 0.0f },
     };
 
     for (const auto & cfg : configs) {
@@ -622,6 +677,27 @@ int main() {
         if (model_dft == nullptr) {
             fprintf(stderr, "failed to load synthetic %s draft\n", draft_mode_name(cfg.mode));
             return 1;
+        }
+
+        // the draft shares the target's embeddings: a matching target is accepted, a wider one is refused
+        {
+            llama_context * ctx_tgt = make_target_ctx(model_tgt);
+            llama_context * ctx_dft = ctx_tgt ? make_draft_ctx(model_dft, ctx_tgt) : nullptr;
+            const bool ok_match = ctx_dft != nullptr;
+            llama_free(ctx_dft);
+            llama_free(ctx_tgt);
+
+            ctx_tgt = make_target_ctx(model_tgt_wide);
+            ctx_dft = ctx_tgt ? make_draft_ctx(model_dft, ctx_tgt) : nullptr;
+            const bool ok_refuse = ctx_tgt != nullptr && ctx_dft == nullptr;
+            llama_free(ctx_dft);
+            llama_free(ctx_tgt);
+
+            printf("%-34s | shared embeddings: matching target %s, n_embd=%u target %s | %s\n",
+                    draft_mode_name(cfg.mode), ok_match ? "accepted" : "REFUSED", 2 * N_EMBD,
+                    ok_refuse ? "refused" : "NOT refused",
+                    ok_match && ok_refuse ? "\033[1;32mOK\033[0m" : "\033[1;31mFAIL\033[0m");
+            all_ok = all_ok && ok_match && ok_refuse;
         }
 
         for (bool backend_sampling : { false, true }) {
@@ -636,7 +712,9 @@ int main() {
 
             bool identical = r.tokens == plain;
             bool drafted = r.n_drafted > 0;
-            bool accepted = r.n_accepted > 0;
+            // the markov context chain reproduces the shift exactly: nearly every drafted token is accepted
+            bool accepted = cfg.mode == draft_mode::DSPARK_MARKOV_CTX ? r.n_accepted * 10 >= r.n_drafted * 9 && drafted
+                                                                       : r.n_accepted > 0;
             if (!identical) {
                 printf("%-34s | backend_sampling=%d | \033[1;31mFAIL\033[0m greedy output differs:\n",
                         draft_mode_name(cfg.mode), (int) backend_sampling);
@@ -694,6 +772,8 @@ int main() {
 
     llama_model_free(model_tgt);
     gguf_free(gguf_tgt);
+    llama_model_free(model_tgt_wide);
+    gguf_free(gguf_tgt_wide);
 
     llama_log_set(orig_pair.first, orig_pair.second);
 

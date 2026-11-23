@@ -81,8 +81,10 @@ inline size_t server_spec_accept_limit(size_t n_accepted, int32_t n_left) {
 // what is accepted beyond the limit is dropped (server_spec_accept_limit). A request that asked for token
 // probabilities keeps the shortened draft: probabilities are attached to tokens sampled outside a verify step
 // only, and with the shortened draft the last token of a request is sampled in such a step.
-inline int server_spec_draft_limit(int n_draft_max, int32_t n_remaining, bool with_probs) {
-    if (with_probs && n_remaining > 0) {
+// A checkpointed target (`ckpt_target`, seq_rm type FULL) replays a partly rejected draft; a draft that reaches
+// past the limit would have its last token cut on every replay and never be accepted, so it is shortened too.
+inline int server_spec_draft_limit(int n_draft_max, int32_t n_remaining, bool with_probs, bool ckpt_target) {
+    if ((with_probs || ckpt_target) && n_remaining > 0) {
         n_draft_max = std::min<int>(n_draft_max, n_remaining - 1);
     }
     return n_draft_max;

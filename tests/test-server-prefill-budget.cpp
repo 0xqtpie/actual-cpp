@@ -147,13 +147,31 @@ int main() {
     // a request with token probabilities keeps the draft that ends one token before the limit, so that its last
     //   token is sampled outside a verify step and carries its probabilities
     {
-        CHECK_EQ(server_spec_draft_limit(4, 100, false), 4);
-        CHECK_EQ(server_spec_draft_limit(4, 2, false), 4);
-        CHECK_EQ(server_spec_draft_limit(4, 1, false), 4);
-        CHECK_EQ(server_spec_draft_limit(4, -1, true), 4);
-        CHECK_EQ(server_spec_draft_limit(4, 100, true), 4);
-        CHECK_EQ(server_spec_draft_limit(4, 3, true), 2);
-        CHECK_EQ(server_spec_draft_limit(4, 1, true), 0);
+        CHECK_EQ(server_spec_draft_limit(4, 100, false, false), 4);
+        CHECK_EQ(server_spec_draft_limit(4, 2, false, false), 4);
+        CHECK_EQ(server_spec_draft_limit(4, 1, false, false), 4);
+        CHECK_EQ(server_spec_draft_limit(4, -1, true, false), 4);
+        CHECK_EQ(server_spec_draft_limit(4, 100, true, false), 4);
+        CHECK_EQ(server_spec_draft_limit(4, 3, true, false), 2);
+        CHECK_EQ(server_spec_draft_limit(4, 1, true, false), 0);
+    }
+
+    // a checkpointed target keeps every draft inside the limit, so a replayed partial draft is always accepted
+    //   whole and the slot never livelocks at the n_predict boundary
+    {
+        CHECK_EQ(server_spec_draft_limit(4, 3, false, true), 2);
+        CHECK_EQ(server_spec_draft_limit(4, -1, false, true), 4);
+        CHECK_EQ(server_spec_draft_limit(4, 0, false, true), 4);
+        CHECK_EQ(server_spec_draft_limit(4, 1, false, true), 0);
+        CHECK_EQ(server_spec_draft_limit(4, 100, false, true), 4);
+        for (int32_t n_rem = 1; n_rem <= 8; ++n_rem) {
+            const int limit = server_spec_draft_limit(4, n_rem, false, true);
+            for (int d = 0; d <= limit; ++d) {
+                for (int a = 0; a <= d; ++a) {
+                    CHECK_EQ(server_spec_accept_limit((size_t) a + 1, n_rem), (size_t) a + 1);
+                }
+            }
+        }
     }
 
     if (failures) {

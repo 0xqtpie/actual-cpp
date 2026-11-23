@@ -767,7 +767,7 @@ struct server_slot {
         generated_token_probs.push_back(token);
     }
 
-    int get_n_draft_max() const {
+    int get_n_draft_max(bool ckpt_target) const {
         GGML_ASSERT(task);
 
         if (!can_speculate()) {
@@ -779,7 +779,7 @@ struct server_slot {
         //       also, need to leave space for 1 extra token to allow context shifts
         int n_draft_max = n_ctx - prompt.n_tokens() - 2;
 
-        n_draft_max = server_spec_draft_limit(n_draft_max, n_remaining, task->params.sampling.n_probs > 0);
+        n_draft_max = server_spec_draft_limit(n_draft_max, n_remaining, task->params.sampling.n_probs > 0, ckpt_target);
 
         SLT_DBG(*this, "max possible draft: %d\n", n_draft_max);
 
@@ -3750,7 +3750,7 @@ private:
                 const bool use_ckpt_tgt = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
                 const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
 
-                int n_draft_max = slot.get_n_draft_max();
+                int n_draft_max = slot.get_n_draft_max(use_ckpt_tgt);
                 if (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS) {
                     // a draft longer than the rollback window falls back to a per-step checkpoint save and a replay on rejection
                     n_draft_max = std::min(n_draft_max, (int) llama_n_rs_seq(ctx_tgt));

@@ -106,6 +106,38 @@ acceptance (from the draft's confidence head, if present) falls below `P` (defau
 Currently only drafts with a Qwen3 backbone are supported; support for other backbones
 (e.g. Gemma4) is planned.
 
+#### Inkling 2 DSpark
+
+Inkling 2 ships its DSpark drafter as `mtp.safetensors` in the model directory. Export it with
+`--dspark`; the converter also reads the target's lm head (`unembed`) and embedding norm from
+`model-*.safetensors`, both stored in BF16, so the NVFP4 experts are never dequantized:
+
+```bash
+python convert_hf_to_gguf.py /path/to/Inkling-2-Mini --dspark --outtype bf16 \
+    --outfile Inkling-2-Mini-DSpark.gguf
+
+aci-server -m Inkling-2-Mini-Q8_0.gguf -md Inkling-2-Mini-DSpark.gguf \
+    --spec-type draft-dspark --spec-draft-n-max 3 -c 8192 -fa on --jinja
+```
+
+The drafter always decodes its full trained block (8 positions) and reads `--spec-draft-n-max`
+tokens of it. Drafts are greedy only (an argmax chain through the rnn Markov head): at
+temperature > 0 the target verifies against greedy drafts, so output stays lossless but acceptance
+is lower than upstream's sampled drafting.
+
+TODO: port the in-graph sampled draws from ggml-org/llama.cpp#32218 (eacd398fca, and e4b1cb5318
+for the per-request reseed in `begin()` and the uniform draw clamped below 1).
+
+The server keeps drafts on a checkpointed target (KV-cache targets, and Qwen 3.5/3.6 hybrids run
+without `n_rs_seq`) one token inside the request's `n_predict`, so a replayed partial draft is never
+cut at the limit. Drafts shorten only in the last few tokens before `n_predict`.
+
+It is not enabled by default (`--dspark-draft` qualifies only Qwen3 targets): on Inkling-2-Mini
+Q8_0 it pays off only where acceptance is high. With `--spec-draft-n-max 3` at `-np 1`, code
+prompts (acceptance about 0.7) decode 18% (GB10) to 33% (M5 Max) faster, while prose and
+step-by-step reasoning (acceptance about 0.4) decode up to 23% slower; at `-np 4` it is slower
+overall, and `--spec-draft-n-max 7` is slower overall.
+
 See:
 
 - #25173

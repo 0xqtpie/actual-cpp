@@ -222,6 +222,7 @@ struct llama_hparams {
     uint32_t dflash_conv_group_size  = 0;
     uint32_t dflash_selector_rank    = 0;
     uint32_t dflash_selector_top_k   = 0;
+    bool     dspark_f_rnn            = false; // rnn markov head reads f_rnn (Inkling2 DSpark)
 
     // llama4 smallthinker
     uint32_t n_moe_layer_step        = 0;
