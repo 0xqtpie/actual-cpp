@@ -1,6 +1,7 @@
 #include "server-context.h"
 #include "server-prefill-budget.h"
 #include "server-spec-policy.h"
+#include "server-mem-guard.h"
 #include "server-chat.h"
 #include "server-common.h"
 #include "server-http.h"
@@ -1284,6 +1285,10 @@ private:
     std::array<std::array<uint32_t, server_spec_policy::N_DRAFT_MAX + 1>, 2> spec_len_steps = {};
     bool spec_len_dirty = false;
 
+    // size of the last context checkpoint stored; checkpoints skipped for lack of host memory
+    uint64_t checkpoint_bytes     = 0;
+    uint64_t n_checkpoints_no_mem = 0;
+
     std::unique_ptr<server_prompt_cache> prompt_cache;
     std::atomic<uint64_t> kv_capacity_bytes { 0 };
     server_kv_occupancy_stats_store      kv_occupancy;
@@ -2113,6 +2118,27 @@ private:
                     params_base.n_ctx_checkpoints, params_base.checkpoint_min_step);
         } else {
             SRV_TRC("%s", "context checkpoints disabled\n");
+        }
+
+        // a server that starts inside its host memory margin has no room left for anything it stores under load
+        {
+            const uint64_t available = server_host_memory_available();
+            const uint64_t margin    = params_base.fit_params_host_target;
+            const uint32_t n_rs_seq  = llama_n_rs_seq(ctx_tgt);
+
+            const double gib = 1024.0*1024.0*1024.0;
+            SRV_INF("host memory: %.1f GiB available after loading, margin %.1f GiB (--fit-host-target)\n", available / gib, margin / gib);
+
+            if (!server_memory_fits(available, 0, margin)) {
+                SRV_ERR("not enough memory to serve %d slots: %.1f GiB are available after loading, the margin is %.1f GiB (--fit-host-target)\n",
+                        params_base.n_parallel, available / gib, margin / gib);
+                if (n_rs_seq > 0) {
+                    SRV_ERR("the speculative rollback window keeps %u snapshots of the recurrent state for each of the %d slots\n",
+                            n_rs_seq, params_base.n_parallel);
+                }
+                SRV_ERR("%s", "use fewer slots (-np), a smaller context (-c), a shorter draft (--spec-draft-n-max) or --spec-type none\n");
+                return false;
+            }
         }
 
         if (!params_base.model_alias.empty()) {
@@ -3079,6 +3105,42 @@ private:
             slot.prompt.checkpoints.erase(slot.prompt.checkpoints.begin());
         }
 
+        // a checkpoint is only stored while the host keeps its memory margin: the oldest checkpoints of the slot
+        //   that holds the most make room, and no more of them than the missing bytes
+        {
+            const uint64_t available = server_host_memory_available();
+            const uint64_t margin    = params_base.fit_params_host_target;
+
+            uint64_t n_missing = server_memory_missing(available, checkpoint_bytes, margin);
+
+            while (n_missing > 0) {
+                server_slot * victim = nullptr;
+                for (auto & other : slots) {
+                    if (!other.prompt.checkpoints.empty() &&
+                            (victim == nullptr || other.prompt.checkpoints.size() > victim->prompt.checkpoints.size())) {
+                        victim = &other;
+                    }
+                }
+
+                if (victim == nullptr) {
+                    if (n_checkpoints_no_mem++ % 64 == 0) {
+                        SLT_WRN(slot, "not enough host memory for a context checkpoint of %.0f MiB, skipping it (%" PRIu64 " skipped so far)\n",
+                                checkpoint_bytes / (1024.0*1024.0), n_checkpoints_no_mem);
+                    }
+                    return;
+                }
+
+                const uint64_t n_freed = victim->prompt.checkpoints.front().size();
+
+                SLT_WRN(*victim, "erasing a context checkpoint to keep host memory available (size = %.3f MiB)\n",
+                        (float) n_freed / 1024 / 1024);
+
+                victim->prompt.checkpoints.erase(victim->prompt.checkpoints.begin());
+
+                n_missing -= std::min<uint64_t>(n_missing, std::max<uint64_t>(n_freed, 1));
+            }
+        }
+
         auto & cur = slot.prompt.checkpoints.emplace_back();
 
         cur.id_task = id_task;
@@ -3092,6 +3154,8 @@ private:
         cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
         // stash the draft's speculative state with the checkpoint
         common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
+
+        checkpoint_bytes = cur.size();
 
         SLT_TRC(slot,
                 "created context checkpoint %d of %d (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
