@@ -73,6 +73,16 @@ public:
             idxs.clear();
         }
 
+        // check if the streams are consecutive and increasing, so that one view of the cache covers them
+        bool is_stream_contiguous() const {
+            for (size_t s = 1; s < strm.size(); ++s) {
+                if (strm[s] != strm[0] + (llama_seq_id) s) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
         // check if indices are contiguous starting from head()
         bool is_contiguous() const {
             if (idxs.empty() || idxs[0].empty()) {
@@ -200,8 +210,19 @@ public:
     uint32_t get_n_kv(const slot_info & sinfo) const;
 
     // get views of the current state of the cache
+    // when the streams of sinfo are not consecutive, the views start at stream 0 and the attention has to pick the
+    // stream of each sequence with the input of build_input_kv_streams
     ggml_tensor * get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
     ggml_tensor * get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
+
+    // check if sequences whose streams are not consecutive can share a ubatch: the attention then reads every
+    // stream in place, which takes flash attention on a backend with ggml_flash_attn_ext_set_kv_streams for all
+    // layers; prepare() fails for such ubatches otherwise
+    bool supports_scattered_streams() const { return scattered_streams; }
+
+    // the stream of each sequence of the ubatch (I32 [n_stream]), nullptr when one view covers them
+    ggml_tensor * build_input_kv_streams(ggml_context * ctx, const slot_info & sinfo) const;
+    void set_input_kv_streams(ggml_tensor * dst, const slot_info & sinfo) const;
 
     // store k_cur and v_cur in the cache based on the provided head location
     ggml_tensor * cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il, const slot_info & sinfo) const;
@@ -299,6 +320,10 @@ private:
 
     // ggml contexts for the KV cache along with the allocated backend buffers:
     std::vector<std::pair<ggml_context_ptr, ggml_backend_buffer_ptr>> ctxs_bufs;
+
+    bool scattered_streams = false;
+
+    bool init_scattered_streams() const;
 
     // the current index from where we start searching for a free slot in the ring buffer of KV cells (see find_slot())
     // note: this is not part of the KV state and it's only used to speed-up the find_slot() method
@@ -423,6 +448,13 @@ public:
     // get views of the current state of the cache
     ggml_tensor * get_k(ggml_context * ctx, int32_t il) const;
     ggml_tensor * get_v(ggml_context * ctx, int32_t il) const;
+
+    // check if the streams of the current ubatch are not consecutive
+    bool is_scattered() const;
+
+    // nullptr when the streams of the current ubatch are consecutive
+    ggml_tensor * build_input_kv_streams(ggml_context * ctx) const;
+    void set_input_kv_streams(ggml_tensor * dst) const;
 
     // store k_cur and v_cur in the cache based on the provided head location
     // note: the heads in k_cur and v_cur should be laid out contiguously in memory

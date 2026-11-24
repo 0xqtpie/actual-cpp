@@ -384,6 +384,8 @@ llama_kv_cache::llama_kv_cache(
                 ggml_type_name(type_v), (float)memory_size_v / (1024.0f * 1024.0f));
     }
 
+    scattered_streams = init_scattered_streams();
+
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         n_embd_head_k_all = other->n_embd_head_k_all;
@@ -911,6 +913,11 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
         // only find a suitable slot for the ubatch. don't modify the cells yet
         const auto sinfo_new = find_slot(ubatch, false);
         if (sinfo_new.empty()) {
+            success = false;
+            break;
+        }
+
+        if (!sinfo_new.is_stream_contiguous() && !scattered_streams) {
             success = false;
             break;
         }
@@ -1494,14 +1501,20 @@ ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_k
 
     assert(n_embd_k_gqa == hparams.n_embd_k_gqa(il));
 
-    const uint32_t ns = sinfo.s1 - sinfo.s0 + 1;
+    // streams that are not consecutive: the view starts at stream 0 and the attention reads stream sinfo.strm[s]
+    // for sequence s (build_input_kv_streams)
+    const bool     contiguous = sinfo.is_stream_contiguous();
+    const uint32_t ns         = sinfo.n_stream();
+    const uint64_t s0         = contiguous ? sinfo.s0 : 0;
+
+    GGML_ASSERT(contiguous || scattered_streams);
 
     return ggml_view_4d(ctx, k,
             hparams.n_embd_head_k(il), hparams.n_head_kv(il), n_kv, ns,
             ggml_row_size(k->type, hparams.n_embd_head_k(il)),
             ggml_row_size(k->type, n_embd_k_gqa),
             ggml_row_size(k->type, n_embd_k_gqa*kv_size),
-            ggml_row_size(k->type, n_embd_k_gqa*kv_size)*sinfo.s0);
+            ggml_row_size(k->type, n_embd_k_gqa*kv_size)*s0);
 }
 
 ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const {
@@ -1515,7 +1528,11 @@ ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_k
     // [TAG_V_CACHE_VARIABLE]
     assert(n_embd_v_gqa >= hparams.n_embd_v_gqa(il));
 
-    const uint32_t ns = sinfo.s1 - sinfo.s0 + 1;
+    const bool     contiguous = sinfo.is_stream_contiguous();
+    const uint32_t ns         = sinfo.n_stream();
+    const uint64_t s0         = contiguous ? sinfo.s0 : 0;
+
+    GGML_ASSERT(contiguous || (scattered_streams && !v_trans));
 
     if (!v_trans) {
         // note: v->nb[1] <= v->nb[2]
@@ -1524,7 +1541,7 @@ ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_k
                 ggml_row_size(v->type, hparams.n_embd_head_v(il)),          // v->nb[1]
                 ggml_row_size(v->type, n_embd_v_gqa),                   // v->nb[2]
                 ggml_row_size(v->type, n_embd_v_gqa*kv_size),           // v->nb[3]
-                ggml_row_size(v->type, n_embd_v_gqa*kv_size)*sinfo.s0);
+                ggml_row_size(v->type, n_embd_v_gqa*kv_size)*s0);
     }
 
     // note: v->nb[1] > v->nb[2]
@@ -1533,7 +1550,109 @@ ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_k
             ggml_row_size(v->type, kv_size*hparams.n_embd_head_v(il)),  // v->nb[1]
             ggml_row_size(v->type, kv_size),                        // v->nb[2]
             ggml_row_size(v->type, kv_size*n_embd_v_gqa),           // v->nb[3]
-            ggml_row_size(v->type, kv_size*n_embd_v_gqa)*sinfo.s0);
+            ggml_row_size(v->type, kv_size*n_embd_v_gqa)*s0);
+}
+
+// check if device dev runs a flash attention over n_seq streams of layer il that are picked by index
+static bool llama_kv_dev_supports_kv_streams(ggml_backend_dev_t dev, const llama_hparams & hparams, int32_t il, ggml_type type_k, ggml_type type_v) {
+    // the backends that implement ggml_flash_attn_ext_set_kv_streams
+    // a meta (tensor-split) device has no registry
+    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    const char * name = reg ? ggml_backend_reg_name(reg) : "";
+    if (strcmp(name, "CPU") != 0 && strcmp(name, "CUDA") != 0) {
+        return false;
+    }
+
+    ggml_init_params params = {
+        /*.mem_size   =*/ size_t(16u*ggml_tensor_overhead()),
+        /*.mem_buffer =*/ NULL,
+        /*.no_alloc   =*/ true,
+    };
+
+    ggml_context_ptr ctx { ggml_init(params) };
+    if (!ctx) {
+        return false;
+    }
+
+    const int64_t n_kv  = 256;
+    const int64_t n_seq = 2;
+
+    ggml_tensor * q    = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F32, hparams.n_embd_head_k(il), 1,    hparams.n_head(il),    n_seq);
+    ggml_tensor * k    = ggml_new_tensor_4d(ctx.get(), type_k,        hparams.n_embd_head_k(il), n_kv, hparams.n_head_kv(il), n_seq);
+    ggml_tensor * v    = ggml_new_tensor_4d(ctx.get(), type_v,        hparams.n_embd_head_v(il), n_kv, hparams.n_head_kv(il), n_seq);
+    ggml_tensor * mask = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F16, n_kv, 1, 1, n_seq);
+    ggml_tensor * strm = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, n_seq);
+
+    ggml_tensor * cur = ggml_flash_attn_ext(ctx.get(), q, k, v, mask, 1.0f, 0.0f, 0.0f);
+    ggml_flash_attn_ext_set_prec(cur, GGML_PREC_F32);
+    ggml_flash_attn_ext_set_kv_streams(cur, strm);
+
+    return ggml_backend_dev_supports_op(dev, cur);
+}
+
+bool llama_kv_cache::init_scattered_streams() const {
+    // without flash attention the attention is built from ops that need one view of K and V
+    if (n_stream == 1 || v_trans || layers.empty() || hparams.no_alloc) {
+        return false;
+    }
+
+    for (const auto & layer : layers) {
+        // a cache without V attends over views of K
+        const ggml_tensor * k = layer.k;
+        const ggml_tensor * v = layer.v ? layer.v : layer.k;
+
+        for (const ggml_tensor * t : { k, v }) {
+            if (t->buffer == nullptr) {
+                return false;
+            }
+
+            ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(t->buffer);
+
+            // the CPU buffer type has no device
+            ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+            if (dev == nullptr && ggml_backend_buft_is_host(buft)) {
+                dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+            }
+
+            if (!llama_kv_dev_supports_kv_streams(dev, hparams, layer.il, k->type, v->type)) {
+                return false;
+            }
+
+            // the attention has to run on the device that holds the cache: the scheduler hands a cache on another
+            // device to the attention as a copy of the views, and that copy holds the first streams only. a cache
+            // on the host is copied when the layer is offloaded (no KV offload) and when a device takes over the
+            // ops of a host layer for a large batch
+            if (ggml_backend_buft_is_host(buft) ? !model.devices.empty() : dev != model.dev_layer(layer.il)) {
+                return false;
+            }
+        }
+    }
+
+    return true;
+}
+
+ggml_tensor * llama_kv_cache::build_input_kv_streams(ggml_context * ctx, const slot_info & sinfo) const {
+    if (sinfo.is_stream_contiguous()) {
+        return nullptr;
+    }
+
+    GGML_ASSERT(scattered_streams);
+
+    ggml_tensor * res = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, sinfo.n_stream());
+    ggml_set_input(res);
+
+    return res;
+}
+
+void llama_kv_cache::set_input_kv_streams(ggml_tensor * dst, const slot_info & sinfo) const {
+    GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
+    GGML_ASSERT(dst->ne[0] == (int64_t) sinfo.n_stream());
+
+    int32_t * data = (int32_t *) dst->data;
+
+    for (size_t s = 0; s < sinfo.n_stream(); ++s) {
+        data[s] = sinfo.strm[s];
+    }
 }
 
 ggml_tensor * llama_kv_cache::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il, const slot_info & sinfo) const {
@@ -2926,6 +3045,18 @@ ggml_tensor * llama_kv_cache_context::get_k(ggml_context * ctx, int32_t il) cons
 
 ggml_tensor * llama_kv_cache_context::get_v(ggml_context * ctx, int32_t il) const {
     return kv->get_v(ctx, il, n_kv, sinfos[i_cur]);
+}
+
+bool llama_kv_cache_context::is_scattered() const {
+    return !sinfos[i_cur].is_stream_contiguous();
+}
+
+ggml_tensor * llama_kv_cache_context::build_input_kv_streams(ggml_context * ctx) const {
+    return kv->build_input_kv_streams(ctx, sinfos[i_cur]);
+}
+
+void llama_kv_cache_context::set_input_kv_streams(ggml_tensor * dst) const {
+    kv->set_input_kv_streams(dst, sinfos[i_cur]);
 }
 
 ggml_tensor * llama_kv_cache_context::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il) const {

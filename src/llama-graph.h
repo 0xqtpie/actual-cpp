@@ -359,6 +359,8 @@ public:
     ggml_tensor * self_kq_mask     = nullptr; // F32/F16 [n_kv, n_batch/n_stream, 1, n_stream]
     ggml_tensor * self_kq_mask_cnv = nullptr; //         [n_kv, n_batch/n_stream, 1, n_stream]
 
+    ggml_tensor * self_kv_streams = nullptr; // I32 [n_stream], only when the streams are not consecutive
+
     // note: assumes v_rot^2 == I
     ggml_tensor * self_k_rot = nullptr;
     ggml_tensor * self_v_rot = nullptr;
@@ -398,6 +400,8 @@ public:
 
     ggml_tensor * self_kq_mask     = nullptr; // F32/F16 [n_kv, n_batch/n_stream, 1, n_stream]
     ggml_tensor * self_kq_mask_cnv = nullptr; //         [n_kv, n_batch/n_stream, 1, n_stream]
+
+    ggml_tensor * self_kv_streams = nullptr; // I32 [n_stream], only when the streams are not consecutive
 
     const llama_hparams hparams;
     const llama_cparams cparams;
@@ -1226,7 +1230,8 @@ struct llm_graph_context {
             ggml_tensor * sinks,   // [n_head_q]
             ggml_tensor * v_mla,   // [n_embd_head_v_mla, n_embd_head_v, n_head_v]
                   float   kq_scale,
-                    int   il) const;
+                    int   il,
+            ggml_tensor * kv_streams = nullptr) const; // I32 [n_stream], see ggml_flash_attn_ext_set_kv_streams
 
     llm_graph_input_attn_no_cache * build_attn_inp_no_cache() const;
 

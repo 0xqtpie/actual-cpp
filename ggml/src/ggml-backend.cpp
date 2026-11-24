@@ -1406,6 +1406,14 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                 }
 
                 if (src_backend_id != cur_backend_id && !ggml_backend_sched_buffer_supported(sched, src, cur_backend_id)) {
+                    // a flash attention with a stream index reads streams of K and V that lie outside of the views,
+                    // a copy of the views does not hold them (ggml_flash_attn_ext_set_kv_streams)
+                    if (node->op == GGML_OP_FLASH_ATTN_EXT && node->src[6] != NULL && (j == 1 || j == 2)) {
+                        GGML_ABORT("%s: %s reads K and V by stream index and runs on %s, but %s is on %s",
+                            __func__, node->name, ggml_backend_name(sched->backends[cur_backend_id]),
+                            src->name, ggml_backend_name(sched->backends[src_backend_id]));
+                    }
+
                     // create a copy of the input in the split's backend
                     if (tensor_id_copy(src_id, cur_backend_id, 0) == NULL) {
                         ggml_backend_t backend = sched->backends[cur_backend_id];

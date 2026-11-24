@@ -2445,6 +2445,15 @@ extern "C" {
             struct ggml_tensor * a,
             struct ggml_tensor * sinks);
 
+    // k and v are views into a cache that holds more sequences than q: sequence i of q reads k and v at index
+    // streams[i] of dimension 3 instead of at index i, so the indices may lie outside of the views
+    // streams: I32 [q->ne[3]]
+    // stored in src[6] (src[5] is the kv_rows input of upstream's ggml_flash_attn_ext_rows)
+    // backends that do not implement this must reject the op in supports_op when src[6] is set
+    GGML_API void ggml_flash_attn_ext_set_kv_streams(
+            struct ggml_tensor * a,
+            struct ggml_tensor * streams);
+
     // TODO: needs to be adapted to ggml_flash_attn_ext
     GGML_API struct ggml_tensor * ggml_flash_attn_back(
            struct ggml_context * ctx,

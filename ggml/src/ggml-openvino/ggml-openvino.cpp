@@ -1002,6 +1002,10 @@ static bool is_op_unsupported_case(const ggml_tensor * op) {
         break;
     }
     case GGML_OP_FLASH_ATTN_EXT: {
+        // K/V streams picked by index (ggml_flash_attn_ext_set_kv_streams) are not implemented
+        if (op->src[6] != nullptr) {
+            return true;
+        }
         float scale = 1.0f;
         float max_bias = 0.0f;
         float logit_softcap = 0.0f;

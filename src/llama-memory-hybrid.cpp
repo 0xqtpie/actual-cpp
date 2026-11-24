@@ -66,34 +66,49 @@ llama_memory_hybrid::llama_memory_hybrid(
 
 llama_memory_context_ptr llama_memory_hybrid::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
     do {
-        balloc.split_reset();
-
         // follow the recurrent pattern for creating the ubatch splits
         std::vector<llama_ubatch> ubatches;
 
-        while (true) {
-            llama_ubatch ubatch;
+        // sequences that are not neighbours share a ubatch when the attention can read their streams in place
+        for (const bool join_scattered : { true, false }) {
+            balloc.split_reset();
 
-            if (embd_all) {
-                // if all tokens are output, split by sequence
-                ubatch = balloc.split_seq(n_ubatch);
-            } else {
-                // Use non-sequential split when KV cache is unified (needed for hellaswag/winogrande/multiple-choice)
-                const bool unified = (mem_attn->get_n_stream() == 1);
+            ubatches.clear();
 
-                // [TAG_RECURRENT_ROLLBACK_SPLITS]
-                // the trailing (1 + n_rs_seq) tokens of each seq must stay in the same ubatch
-                //   so that the rollback snapshots remain valid
-                const uint32_t n_rs_seq = mem_recr->n_rs_seq;
+            bool is_scattered = false;
 
-                ubatch = balloc.split_equal(n_ubatch, !unified, n_rs_seq > 0 ? n_rs_seq + 1 : 0);
+            while (true) {
+                llama_ubatch ubatch;
+
+                if (embd_all) {
+                    // if all tokens are output, split by sequence
+                    ubatch = balloc.split_seq(n_ubatch);
+                } else {
+                    // Use non-sequential split when KV cache is unified (needed for hellaswag/winogrande/multiple-choice)
+                    const bool unified = (mem_attn->get_n_stream() == 1);
+
+                    // [TAG_RECURRENT_ROLLBACK_SPLITS]
+                    // the trailing (1 + n_rs_seq) tokens of each seq must stay in the same ubatch
+                    //   so that the rollback snapshots remain valid
+                    const uint32_t n_rs_seq = mem_recr->n_rs_seq;
+
+                    ubatch = balloc.split_equal(n_ubatch, !unified, n_rs_seq > 0 ? n_rs_seq + 1 : 0, join_scattered);
+
+                    for (uint32_t s = 1; !unified && s < ubatch.n_seqs_unq; ++s) {
+                        is_scattered = is_scattered || ubatch.seq_id_unq[s] != ubatch.seq_id_unq[s - 1] + 1;
+                    }
+                }
+
+                if (ubatch.n_tokens == 0) {
+                    break;
+                }
+
+                ubatches.push_back(std::move(ubatch)); // NOLINT
             }
 
-            if (ubatch.n_tokens == 0) {
+            if (!is_scattered || mem_attn->supports_scattered_streams()) {
                 break;
             }
-
-            ubatches.push_back(std::move(ubatch)); // NOLINT
         }
 
         if (balloc.get_n_used() < balloc.get_n_tokens()) {

@@ -507,7 +507,7 @@ llama_ubatch llama_batch_allocr::split_simple(uint32_t n_ubatch) {
     return ubatch_add(idxs, idxs.size(), false);
 }
 
-llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential, uint32_t n_keep_tail) {
+llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential, uint32_t n_keep_tail, bool join_scattered) {
     if (sequential && has_cpl) {
         LLAMA_LOG_ERROR("%s: sequential split is not supported when there are coupled sequences in the input batch (you may need to use the -kvu flag)\n", __func__);
 
@@ -548,6 +548,12 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
         cands.push_back({ &idxs, i_beg, (uint32_t) idxs.size() - i_beg });
     };
 
+    // longest per-sequence run that joins sequences whose ids are not consecutive: sampled tokens, draft verify rows,
+    //   the prompt tail after a context checkpoint
+    static constexpr uint32_t n_join_max = 32;
+
+    bool scattered = false;
+
     if (sequential) {
         // a ubatch holds consecutive increasing sequence ids, whatever the order of the sequences in the batch:
         //   take the run that starts at the lowest sequence id with unused tokens
@@ -564,7 +570,14 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
             ++s;
         }
 
-        for (; s < LLAMA_MAX_SEQ && n_rem[s] > 0; ++s) {
+        // a memory that reads each stream by index (join_scattered) takes every sequence whose run is as short as the
+        //   lowest one's, whatever its id; a long run keeps to its consecutive neighbours
+        scattered = join_scattered && s < LLAMA_MAX_SEQ && n_rem[s] <= n_join_max;
+
+        for (; s < LLAMA_MAX_SEQ && (scattered || n_rem[s] > 0); ++s) {
+            if (n_rem[s] == 0) {
+                continue;
+            }
             seq_set_t set;
             set.set(s);
             add_cand(set);
@@ -594,6 +607,8 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
         }
     }
 
+    const bool contiguous = sequential && !scattered;
+
     // we are done
     if (cands.empty()) {
         return {};
@@ -614,7 +629,7 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
     for (const auto & c : cands) {
         if (c.n_rem == len0) {
             ++n_same;
-        } else if (sequential) {
+        } else if (contiguous) {
             break;
         }
     }
@@ -656,7 +671,7 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
                 members.insert(members.end(), between.begin(), between.end());
                 members.push_back(&c);
                 between.clear();
-            } else if (!sequential) {
+            } else if (!contiguous) {
                 continue;
             } else if (c.n_rem > len0 && c.n_rem - len0 >= n_keep_tail) {
                 between.push_back(&c);

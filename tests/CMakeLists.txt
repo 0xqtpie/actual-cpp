@@ -362,6 +362,8 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
         ARGS --nextn-order-test -s 1068021971)
     llama_test(test-llama-archs NAME test-rs-keep
         ARGS --rs-keep-test -s 1068021971)
+    llama_test(test-llama-archs NAME test-scattered-seq
+        ARGS --scattered-seq-test -s 1068021971)
 
     if (GGML_METAL)
         llama_test(test-llama-archs NAME test-qwen4exp-mtp-metal

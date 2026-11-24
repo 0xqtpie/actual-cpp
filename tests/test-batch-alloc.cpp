@@ -387,6 +387,136 @@ static void test_split(testing & t) {
         t.assert_equal(6u, ba.get_n_used());
     });
 
+    t.test("split_equal_sequential_joins_scattered_ids", [&](testing & t) {
+        // one sampled token for each of the sequences 5, 1 and 3, and a prompt body for sequence 0
+        batch_builder bb;
+        for (llama_seq_id s : {5, 1, 3}) {
+            bb.add(7, {s}, true);
+        }
+        for (int i = 0; i < 40; ++i) {
+            bb.add(i, {0}, false);
+        }
+
+        {
+            llama_batch_allocr ba(1);
+            t.assert_true(ba.init(bb.make(), vocab, nullptr, bb.n_embd, 8, false));
+
+            llama_ubatch ub = ba.split_equal(64, true, 0, true);
+            t.assert_equal("the body runs alone", 40u, ub.n_tokens);
+            t.assert_equal(1u, ub.n_seqs);
+            t.assert_equal(0, ub.seq_id[0][0]);
+
+            ub = ba.split_equal(64, true, 0, true);
+            t.assert_true(ub.equal_seqs());
+            t.assert_equal("the three tokens share one ubatch", 3u, ub.n_tokens);
+            t.assert_equal(3u, ub.n_seqs);
+            t.assert_equal("increasing sequence ids", 1, ub.seq_id[0][0]);
+            t.assert_equal(3, ub.seq_id[1][0]);
+            t.assert_equal(5, ub.seq_id[2][0]);
+            // rows trace back to the batch: sequence 1 was listed second, 3 third and 5 first
+            t.assert_equal(100.0f*1, ub.embd[0]);
+            t.assert_equal(100.0f*2, ub.embd[(size_t) 1*bb.n_embd]);
+            t.assert_equal(100.0f*0, ub.embd[(size_t) 2*bb.n_embd]);
+
+            t.assert_equal(0u, ba.split_equal(64, true, 0, true).n_tokens);
+            t.assert_equal(43u, ba.get_n_used());
+        }
+        // a memory that cannot gather scattered streams keeps them apart
+        {
+            llama_batch_allocr ba(1);
+            t.assert_true(ba.init(bb.make(), vocab, nullptr, bb.n_embd, 8, false));
+
+            llama_ubatch ub = ba.split_equal(64, true, 0);
+            t.assert_equal(40u, ub.n_tokens);
+            ub = ba.split_equal(64, true, 0);
+            t.assert_equal(1u, ub.n_tokens);
+            t.assert_equal(1, ub.seq_id[0][0]);
+        }
+        // the ubatch size bounds the join: the lowest ids go first
+        {
+            batch_builder bs;
+            for (llama_seq_id s : {5, 1, 3}) {
+                bs.add(7, {s}, true);
+            }
+            llama_batch_allocr ba(1);
+            t.assert_true(ba.init(bs.make(), vocab, nullptr, bs.n_embd, 8, false));
+
+            llama_ubatch ub = ba.split_equal(2, true, 0, true);
+            t.assert_equal(2u, ub.n_tokens);
+            t.assert_equal(1, ub.seq_id[0][0]);
+            t.assert_equal(3, ub.seq_id[1][0]);
+        }
+    });
+
+    t.test("split_equal_sequential_groups_short_runs_by_length", [&](testing & t) {
+        // slots 2..4 verify drafts of different lengths, slot 6 starts a prompt body, slots 1 and 5 sample one token
+        batch_builder bb;
+        const std::vector<std::pair<llama_seq_id, int>> runs = { {1, 1}, {2, 3}, {3, 5}, {4, 3}, {5, 1}, {6, 40} };
+        for (const auto & [s, n] : runs) {
+            for (int i = 0; i < n; ++i) {
+                bb.add(i, {s}, i == n - 1);
+            }
+        }
+
+        llama_batch_allocr ba(1);
+        t.assert_true(ba.init(bb.make(), vocab, nullptr, bb.n_embd, 8, false));
+
+        // the one-token rows of 1 and 5, not the first token of the neighbouring runs
+        llama_ubatch ub = ba.split_equal(64, true, 0, true);
+        t.assert_equal(2u, ub.n_tokens);
+        t.assert_equal(2u, ub.n_seqs);
+        t.assert_equal(1, ub.seq_id[0][0]);
+        t.assert_equal(5, ub.seq_id[1][0]);
+
+        ub = ba.split_equal(64, true, 0, true);
+        t.assert_equal("the two 3-token runs", 6u, ub.n_tokens);
+        t.assert_equal(2u, ub.n_seqs);
+        t.assert_equal(2, ub.seq_id[0][0]);
+        t.assert_equal(4, ub.seq_id[3][0]);
+
+        ub = ba.split_equal(64, true, 0, true);
+        t.assert_equal("the 5-token run", 5u, ub.n_tokens);
+        t.assert_equal(1u, ub.n_seqs);
+        t.assert_equal(3, ub.seq_id[0][0]);
+
+        ub = ba.split_equal(64, true, 0, true);
+        t.assert_equal("the body is not cut by its neighbours", 40u, ub.n_tokens);
+        t.assert_equal(1u, ub.n_seqs);
+        t.assert_equal(6, ub.seq_id[0][0]);
+
+        t.assert_equal(0u, ba.split_equal(64, true, 0, true).n_tokens);
+        t.assert_equal(53u, ba.get_n_used());
+    });
+
+    t.test("split_equal_sequential_long_run_leaves_short_neighbours", [&](testing & t) {
+        // increasing ids: two prompt bodies, then a one-token row
+        batch_builder bb;
+        const std::vector<std::pair<llama_seq_id, int>> runs = { {0, 50}, {1, 40}, {2, 1} };
+        for (const auto & [s, n] : runs) {
+            for (int i = 0; i < n; ++i) {
+                bb.add(i, {s}, i == n - 1);
+            }
+        }
+
+        llama_batch_allocr ba(1);
+        t.assert_true(ba.init(bb.make(), vocab, nullptr, bb.n_embd, 8, false));
+
+        // the bodies are split as without join_scattered, the row of sequence 2 is not pulled in
+        llama_ubatch ub = ba.split_equal(128, true, 0, true);
+        t.assert_equal(50u, ub.n_tokens);
+        t.assert_equal(1u, ub.n_seqs);
+        t.assert_equal(0, ub.seq_id[0][0]);
+
+        ub = ba.split_equal(128, true, 0, true);
+        t.assert_equal(40u, ub.n_tokens);
+        t.assert_equal(1u, ub.n_seqs);
+        t.assert_equal(1, ub.seq_id[0][0]);
+
+        ub = ba.split_equal(128, true, 0, true);
+        t.assert_equal(1u, ub.n_tokens);
+        t.assert_equal(2, ub.seq_id[0][0]);
+    });
+
     t.test("split_equal_coupled", [&](testing & t) {
         batch_builder bb;
         bb.add(0, {0, 1}, false);

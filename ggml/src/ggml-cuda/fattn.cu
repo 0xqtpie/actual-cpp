@@ -371,6 +371,11 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     const int gqa_ratio = Q->ne[2] / K->ne[2];
     GGML_ASSERT(Q->ne[2] % K->ne[2] == 0);
 
+    // the kernels read K and V of other streams in place, which rules out the converted copies
+    if (dst->src[6] && (K->type != GGML_TYPE_F16 || V->type != GGML_TYPE_F16)) {
+        return BEST_FATTN_KERNEL_NONE;
+    }
+
     float max_bias = 0.0f;
     memcpy(&max_bias, (const float *) KQV->op_params + 1, sizeof(float));
 

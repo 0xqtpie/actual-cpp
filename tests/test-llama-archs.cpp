@@ -12,6 +12,7 @@
 #include "../src/llama-ext.h"
 #include "../src/llama-model-saver.h"
 
+#include <algorithm>
 #include <cinttypes>
 #include <cstddef>
 #include <cstdio>
@@ -72,7 +73,7 @@ static void set_tensor_data(struct ggml_tensor * tensor, void * userdata) {
 }
 
 static void usage(char ** argv) {
-    printf("Usage: %s [-a/--arch arch] [-s/--seed seed] [-v/--verbose] [--extract-test] [--backend-sampling-test] [--ssm-ab-test] [--nextn-src-test] [--rs-keep-test] [--multi-seq-mm-test] [--merged-layout-test]\n", argv[0]);
+    printf("Usage: %s [-a/--arch arch] [-s/--seed seed] [-v/--verbose] [--extract-test] [--backend-sampling-test] [--ssm-ab-test] [--nextn-src-test] [--rs-keep-test] [--multi-seq-mm-test] [--merged-layout-test] [--scattered-seq-test [-m/--model model.gguf [-ngl/--n-gpu-layers n] [-nkvo/--no-kv-offload] [--n-tail n] [--n-steps n] [--n-prompt n] [--n-seq-max n] [--seq-ids a,b,..]]]\n", argv[0]);
 }
 
 static std::vector<llama_token> get_tokens(const uint32_t n_tokens, const uint32_t n_vocab, const size_t seed){
@@ -1060,6 +1061,270 @@ static int test_merged_layout(const size_t seed) {
 
     printf("merged_layout: %s\n", n_fail == 0 ? "OK" : "FAIL");
     return n_fail == 0 ? 0 : 1;
+}
+
+// A batch of several sequences must give bitwise identical logits whether its sequences sit in consecutive
+// streams of a per-sequence KV cache (one view covers them) or in scattered ones (the attention picks each stream
+// by index), and the scattered sequences must share one ubatch. A server reuses whichever slots are free, so the
+// sequences that decode together rarely have consecutive ids. Without flash attention nothing reads streams by
+// index: sequences with an attention cache then decode in separate ubatches, as they did before.
+struct scattered_seq_run {
+    std::vector<float> logits;
+    int n_ubatch_joint = 0;
+};
+
+static bool scattered_seq_eval_cb(struct ggml_tensor * t, bool ask, void * user_data) {
+    if (ask && strcmp(t->name, "result_output") == 0) {
+        ++*(int *) user_data;
+    }
+    return false;
+}
+
+static scattered_seq_run scattered_seq_decode(
+        llama_model * model, const std::vector<llama_seq_id> & ids, const uint32_t n_seq_max, const uint32_t n_rs_seq,
+        const bool flash_attn, const uint32_t n_prompt, const uint32_t n_ubatch, const size_t seed,
+        const uint32_t n_tail, const bool kv_offload, const uint32_t n_steps = 3) {
+    const uint32_t n_seqs  = ids.size();
+    const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
+
+    int n_ubatch_seen = 0;
+
+    llama_context_params ctx_params = llama_context_default_params();
+    ctx_params.n_ctx             = n_seq_max*(n_prompt + 4*n_seqs + n_steps + n_tail + 64);
+    ctx_params.n_batch           = std::max(n_ubatch, n_prompt + 4*n_seqs);
+    ctx_params.n_ubatch          = n_ubatch;
+    ctx_params.n_seq_max         = n_seq_max;
+    ctx_params.n_rs_seq          = n_rs_seq;
+    ctx_params.kv_unified        = false;
+    ctx_params.offload_kqv       = kv_offload;
+    ctx_params.flash_attn_type   = flash_attn ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_DISABLED;
+    ctx_params.n_threads         = 4;
+    ctx_params.n_threads_batch   = 4;
+    ctx_params.cb_eval           = scattered_seq_eval_cb;
+    ctx_params.cb_eval_user_data = &n_ubatch_seen;
+    llama_context_ptr lctx(llama_init_from_model(model, ctx_params));
+    if (!lctx) {
+        throw std::runtime_error("failed to create llama context");
+    }
+
+    scattered_seq_run ret;
+    auto keep = [&](const int32_t i) {
+        const float * logits = llama_get_logits_ith(lctx.get(), i);
+        ret.logits.insert(ret.logits.end(), logits, logits + n_vocab);
+    };
+
+    const std::vector<llama_token> tokens = get_tokens(n_seqs*(n_prompt + 4*n_seqs + n_steps + n_tail), std::min(n_vocab, 32000u), seed);
+    size_t i_token = 0;
+    std::vector<llama_pos> pos(n_seqs, 0);
+
+    llama_batch batch = llama_batch_init(ctx_params.n_batch, 0, 1);
+    auto decode = [&]() {
+        if (llama_decode(lctx.get(), batch) != 0) {
+            llama_batch_free(batch);
+            throw std::runtime_error("failed to decode batch");
+        }
+    };
+
+    // each sequence gets a prompt of its own length, alone in its batch
+    for (uint32_t s = 0; s < n_seqs; s++) {
+        const uint32_t n = n_prompt + 4*s;
+        common_batch_clear(batch);
+        for (uint32_t i = 0; i < n; i++) {
+            common_batch_add(batch, tokens[i_token++], pos[s]++, { ids[s] }, i == n - 1);
+        }
+        decode();
+        keep(-1);
+    }
+
+    // then all of them decode together, listed last sequence first as a server lists its slots in any order:
+    // one token each for n_steps batches, then n_tail tokens each
+    n_ubatch_seen = 0;
+    for (uint32_t step = 0; step < n_steps + 1; step++) {
+        const uint32_t n = step < n_steps ? 1 : n_tail;
+        common_batch_clear(batch);
+        for (uint32_t r = 0; r < n_seqs; r++) {
+            const uint32_t s = n_seqs - 1 - r;
+            for (uint32_t i = 0; i < n; i++) {
+                common_batch_add(batch, tokens[i_token++], pos[s]++, { ids[s] }, i == n - 1);
+            }
+        }
+        decode();
+        for (uint32_t r = 0; r < n_seqs; r++) {
+            keep(r*n + n - 1);
+        }
+    }
+    ret.n_ubatch_joint = n_ubatch_seen;
+
+    llama_batch_free(batch);
+    return ret;
+}
+
+// what a configuration has to do with scattered sequences besides giving the logits of consecutive ones
+enum scattered_seq_expect {
+    SCATTERED_SEQ_JOINS, // one ubatch per joint batch
+    SCATTERED_SEQ_SPLITS, // more ubatches than joint batches: nothing reads the streams by index
+    SCATTERED_SEQ_EITHER, // joins or splits, depending on where the layers of the model are
+};
+
+// the batches of a run with a model file
+struct scattered_seq_params {
+    int32_t  n_gpu_layers = 999;
+    bool     kv_offload   = true;
+    uint32_t n_tail       = 4;   // tokens per sequence in the last joint batch
+    uint32_t n_steps      = 3;   // joint batches of one token per sequence
+    uint32_t n_prompt     = 300;
+    uint32_t n_seq_max    = 8;
+    std::vector<llama_seq_id> ids; // the scattered sequences, default: three sets of four
+};
+
+static int test_scattered_seq(const llm_arch target_arch, const size_t seed, const std::string & model_path, const scattered_seq_params & params) {
+    llama_log_set([](ggml_log_level /*level*/, const char * /*text*/, void * /*user_data*/) {}, nullptr);
+
+    const uint32_t n_seq_max = params.n_seq_max;
+    std::vector<llama_seq_id> ids_ref = { 0, 1, 2, 3 };
+    std::vector<std::vector<llama_seq_id>> ids_scattered = { { 1, 3, 4, 6 }, { 0, 2, 3, 7 }, { 2, 3, 5, 6 } };
+    if (!params.ids.empty()) {
+        ids_scattered = { params.ids };
+        ids_ref.resize(params.ids.size());
+        for (size_t s = 0; s < ids_ref.size(); s++) {
+            ids_ref[s] = s;
+        }
+    }
+
+    int n_fail = 0;
+    int n_checked = 0;
+
+    auto check = [&](llama_model * model, const char * label, const uint32_t n_rs_seq, const bool flash_attn,
+            const uint32_t n_prompt, const uint32_t n_ubatch, const scattered_seq_expect expect,
+            const uint32_t n_tail = 4, const bool kv_offload = true, const uint32_t n_steps = 3) {
+        const int n_joint = n_steps + 1;
+        const scattered_seq_run ref = scattered_seq_decode(model, ids_ref, n_seq_max, n_rs_seq, flash_attn, n_prompt, n_ubatch, seed, n_tail, kv_offload, n_steps);
+        for (const auto & ids : ids_scattered) {
+            const scattered_seq_run cur = scattered_seq_decode(model, ids, n_seq_max, n_rs_seq, flash_attn, n_prompt, n_ubatch, seed, n_tail, kv_offload, n_steps);
+            size_t n_diff = 0;
+            for (size_t i = 0; i < ref.logits.size(); i++) {
+                n_diff += memcmp(&ref.logits[i], &cur.logits[i], sizeof(float)) != 0;
+            }
+            // one ubatch per joint batch: the scattered sequences were not decoded one by one
+            const bool ok = cur.logits.size() == ref.logits.size() && ref.n_ubatch_joint == n_joint &&
+                (expect == SCATTERED_SEQ_JOINS  ? n_diff == 0 && cur.n_ubatch_joint == n_joint :
+                 expect == SCATTERED_SEQ_SPLITS ? cur.n_ubatch_joint > n_joint :
+                 cur.n_ubatch_joint > n_joint || n_diff == 0);
+            std::string seqs;
+            for (const llama_seq_id id : ids) {
+                seqs += (seqs.empty() ? "" : ",") + std::to_string(id);
+            }
+            printf("%-14s n_rs_seq=%u fa=%d seqs={%s} logits=%zu differing=%zu joint_ubatches=%d (consecutive: %d) %s\n",
+                label, n_rs_seq, flash_attn, seqs.c_str(), cur.logits.size(), n_diff,
+                cur.n_ubatch_joint, ref.n_ubatch_joint, ok ? "OK" : "FAIL");
+            n_fail += !ok;
+            n_checked++;
+        }
+    };
+
+    if (!model_path.empty()) {
+        // a real model on the default devices
+        llama_model_params model_params = llama_model_default_params();
+        model_params.progress_callback = silent_model_load_progress;
+        model_params.n_gpu_layers = params.n_gpu_layers;
+        llama_model_ptr model(llama_model_load_from_file(model_path.c_str(), model_params));
+        if (!model) {
+            throw std::runtime_error("failed to load " + model_path);
+        }
+        for (const uint32_t n_rs_seq : { 0u, 4u }) {
+            // a cache that is not on the device of its layer, or layers on the host next to a device, keep the split
+            const bool one_dev = params.kv_offload && params.n_gpu_layers > llama_model_n_layer(model.get());
+            check(model.get(), "model", n_rs_seq, true, params.n_prompt, 2048, one_dev ? SCATTERED_SEQ_JOINS : SCATTERED_SEQ_EITHER,
+                params.n_tail, params.kv_offload, params.n_steps);
+        }
+    } else {
+        for (const llm_arch arch : llm_arch_all()) {
+            if (target_arch != LLM_ARCH_UNKNOWN && arch != target_arch) {
+                continue;
+            }
+            if (arch == LLM_ARCH_UNKNOWN || !arch_supported(arch) || arch == LLM_ARCH_EAGLE3 || arch == LLM_ARCH_DFLASH) {
+                continue;
+            }
+            if (!llm_arch_is_recurrent(arch) && !llm_arch_is_hybrid(arch)) {
+                continue; // the memories that join scattered sequences
+            }
+            if (arch == LLM_ARCH_LFM2 || arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP) {
+                // llama_memory_hybrid_iswa and llama_memory_hybrid_idx split without join_scattered
+                printf("%-14s exempt: its hybrid memory variant does not join scattered sequences\n", llm_arch_name(arch));
+                continue;
+            }
+            gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, moe_mandatory(arch));
+
+            llama_model_params model_params = llama_model_default_params();
+            model_params.progress_callback = silent_model_load_progress;
+            std::vector<ggml_backend_dev_t> devs = { nullptr };
+            model_params.devices = devs.data();
+            size_t tmp = seed;
+            llama_model_ptr model(llama_model_init_from_user(gguf_ctx.get(), set_tensor_data, &tmp, model_params));
+            if (!model) {
+                throw std::runtime_error("failed to create llama model");
+            }
+            for (const bool flash_attn : { true, false }) {
+                check(model.get(), llm_arch_name(arch), 0, flash_attn, 9, 64,
+                    flash_attn || llm_arch_is_recurrent(arch) ? SCATTERED_SEQ_JOINS : SCATTERED_SEQ_SPLITS);
+            }
+        }
+
+        // a tensor-split device does not read streams by index: the cache has to keep the split there
+        std::vector<ggml_backend_dev_t> devs_meta;
+        for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
+            ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+            if (ggml_backend_dev_buffer_type(dev) != ggml_backend_cpu_buffer_type()) {
+                devs_meta.push_back(dev);
+            }
+        }
+        const llm_arch arch_meta = LLM_ARCH_QWEN35;
+        if (!devs_meta.empty() && (target_arch == LLM_ARCH_UNKNOWN || target_arch == arch_meta)) {
+            devs_meta.push_back(nullptr);
+            gguf_context_ptr gguf_ctx = get_gguf_ctx(arch_meta, moe_mandatory(arch_meta));
+
+            llama_model_params model_params = llama_model_default_params();
+            model_params.progress_callback = silent_model_load_progress;
+            model_params.devices = devs_meta.data();
+            model_params.split_mode = LLAMA_SPLIT_MODE_TENSOR;
+            size_t tmp = seed;
+            llama_model_ptr model(llama_model_init_from_user(gguf_ctx.get(), set_tensor_data, &tmp, model_params));
+            if (!model) {
+                throw std::runtime_error("failed to create llama model");
+            }
+            check(model.get(), "qwen35/meta", 0, true, 9, 64, SCATTERED_SEQ_SPLITS);
+        }
+
+        // the scheduler copies a cache to the device of the attention as views that hold the first streams only.
+        // it does so when the cache is kept on the host next to offloaded layers, and when a batch of 32 rows
+        // offloads the matmuls of host layers. the cache has to keep the split in both cases
+        std::vector<ggml_backend_dev_t> devs_gpu;
+        for (ggml_backend_dev_t dev : devs_meta) {
+            if (dev != nullptr) {
+                devs_gpu.push_back(dev);
+            }
+        }
+        if (!devs_gpu.empty() && (target_arch == LLM_ARCH_UNKNOWN || target_arch == arch_meta)) {
+            devs_gpu.resize(1);
+            devs_gpu.push_back(nullptr);
+            for (const bool partial : { false, true }) {
+                gguf_context_ptr gguf_ctx = get_gguf_ctx(arch_meta, moe_mandatory(arch_meta));
+
+                llama_model_params model_params = llama_model_default_params();
+                model_params.progress_callback = silent_model_load_progress;
+                model_params.devices = devs_gpu.data();
+                model_params.n_gpu_layers = partial ? 1 : 999; // partial: every repeating layer stays on the host
+                size_t tmp = seed;
+                llama_model_ptr model(llama_model_init_from_user(gguf_ctx.get(), set_tensor_data, &tmp, model_params));
+                if (!model) {
+                    throw std::runtime_error("failed to create llama model");
+                }
+                check(model.get(), partial ? "qwen35/partial" : "qwen35/nkvo", 0, true, 9, 64, SCATTERED_SEQ_SPLITS, 8, partial);
+            }
+        }
+    }
+    printf("scattered_seq: %d configs, %s\n", n_checked, n_fail == 0 && n_checked > 0 ? "OK" : "FAIL");
+    return n_fail == 0 && n_checked > 0 ? 0 : 1;
 }
 
 static int save_models(const llm_arch target_arch, const size_t seed, const ggml_log_level log_level, const std::string & dir) {
@@ -2328,7 +2593,9 @@ int main(int argc, char ** argv) {
     bool verify_rows_test = false;
     bool nextn_order_test = false;
     bool rs_keep_test = false;
+    bool scattered_seq_test = false;
     std::string model_path;
+    scattered_seq_params scattered_seq;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-a") == 0 || strcmp(argv[i], "--arch") == 0) {
@@ -2392,6 +2659,10 @@ int main(int argc, char ** argv) {
             verify_rows_test = true;
             continue;
         }
+        if (strcmp(argv[i], "--scattered-seq-test") == 0) {
+            scattered_seq_test = true;
+            continue;
+        }
         if (strcmp(argv[i], "-m") == 0 || strcmp(argv[i], "--model") == 0) {
             if (i + 1 < argc) {
                 model_path = argv[++i];
@@ -2399,6 +2670,47 @@ int main(int argc, char ** argv) {
                 usage(argv);
                 return 1;
             }
+        }
+        if (strcmp(argv[i], "-ngl") == 0 || strcmp(argv[i], "--n-gpu-layers") == 0) {
+            if (i + 1 < argc) {
+                scattered_seq.n_gpu_layers = std::stoi(argv[++i]);
+            } else {
+                usage(argv);
+                return 1;
+            }
+            continue;
+        }
+        if (strcmp(argv[i], "-nkvo") == 0 || strcmp(argv[i], "--no-kv-offload") == 0) {
+            scattered_seq.kv_offload = false;
+            continue;
+        }
+        {
+            uint32_t * dst =
+                strcmp(argv[i], "--n-tail")    == 0 ? &scattered_seq.n_tail :
+                strcmp(argv[i], "--n-steps")   == 0 ? &scattered_seq.n_steps :
+                strcmp(argv[i], "--n-prompt")  == 0 ? &scattered_seq.n_prompt :
+                strcmp(argv[i], "--n-seq-max") == 0 ? &scattered_seq.n_seq_max : nullptr;
+            if (dst) {
+                if (i + 1 < argc) {
+                    *dst = std::stoul(argv[++i]);
+                } else {
+                    usage(argv);
+                    return 1;
+                }
+                continue;
+            }
+        }
+        if (strcmp(argv[i], "--seq-ids") == 0) {
+            if (i + 1 < argc) {
+                std::string list = argv[++i];
+                for (size_t b = 0; b < list.size(); b = list.find(',', b) == std::string::npos ? list.size() : list.find(',', b) + 1) {
+                    scattered_seq.ids.push_back(std::stoi(list.substr(b)));
+                }
+            } else {
+                usage(argv);
+                return 1;
+            }
+            continue;
         }
         if (strcmp(argv[i], "-o") == 0 || strcmp(argv[i], "--out") == 0) {
             if (i + 1 < argc) {
@@ -2441,6 +2753,9 @@ int main(int argc, char ** argv) {
         }
         if (verify_rows_test) {
             return test_verify_rows(seed, log_level, model_path);
+        }
+        if (scattered_seq_test) {
+            return test_scattered_seq(arch, seed, model_path, scattered_seq);
         }
         return test_backends(arch, seed, log_level);
     } catch (const std::exception & err) {

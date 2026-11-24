@@ -34,7 +34,11 @@ static bool ggml_backend_remoting_device_supports_op(ggml_backend_dev_t dev, con
     /* ggml-rpc cheats it like this */
     /* with the current implementation of serialize_tensor, the src/view aren't properly passed */
     UNUSED(dev);
-    UNUSED(op);
+
+    /* the host backend is not asked here and one without ggml_flash_attn_ext_set_kv_streams would ignore the input */
+    if (op->op == GGML_OP_FLASH_ATTN_EXT && op->src[6] != nullptr) {
+        return false;
+    }
 
     return true;
 #else

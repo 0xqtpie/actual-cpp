@@ -8486,6 +8486,8 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
     const ggml_tensor * mask  = dst->src[3];
     const ggml_tensor * sinks = dst->src[4];
 
+    const int32_t * kv_streams = dst->src[6] ? (const int32_t *) dst->src[6]->data : nullptr;
+
     GGML_TENSOR_LOCALS(int64_t, neq, q,   ne)
     GGML_TENSOR_LOCALS(size_t,  nbq, q,   nb)
     GGML_TENSOR_LOCALS(int64_t, nek, k,   ne)
@@ -8582,11 +8584,11 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
         const ggml_fp16_t * mp = mask ? (ggml_fp16_t *)((char *) mask->data + iq1*mask->nb[1] + (iq2%mask->ne[2])*mask->nb[2] + (iq3%mask->ne[3])*mask->nb[3]) : NULL;
 
         // k indices
-        const int ik3 = iq3 / rk3;
+        const int ik3 = kv_streams ? kv_streams[iq3] : iq3 / rk3;
         const int ik2 = iq2 / rk2;
 
         // v indices
-        const int iv3 = iq3 / rv3;
+        const int iv3 = kv_streams ? kv_streams[iq3] : iq3 / rv3;
         const int iv2 = iq2 / rv2;
 
         const float * pq = (const float *) ((char *) q->data + (iq1*nbq1 + iq2*nbq2 + iq3*nbq3));
@@ -8720,6 +8722,8 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
     const ggml_tensor * mask  = dst->src[3];
     const ggml_tensor * sinks = dst->src[4];
 
+    const int32_t * kv_streams = dst->src[6] ? (const int32_t *) dst->src[6]->data : nullptr;
+
     GGML_TENSOR_LOCALS(int64_t, neq, q,   ne)
     GGML_TENSOR_LOCALS(size_t,  nbq, q,   nb)
     GGML_TENSOR_LOCALS(int64_t, nek, k,   ne)
@@ -8832,11 +8836,11 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
         memset(mask32, 0, Q_TILE_SZ * KV_TILE_SZ * sizeof(float));
 
         // k indices
-        const int ik3 = iq3 / rk3;
+        const int ik3 = kv_streams ? kv_streams[iq3] : iq3 / rk3;
         const int ik2 = iq2 / rk2;
 
         // v indices
-        const int iv3 = iq3 / rv3;
+        const int iv3 = kv_streams ? kv_streams[iq3] : iq3 / rv3;
         const int iv2 = iq2 / rv2;
 
         {

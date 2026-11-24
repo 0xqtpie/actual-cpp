@@ -1033,6 +1033,11 @@ class tensor_traits_common : public tensor_traits_base {
                         return true;
                 }
             case GGML_OP_FLASH_ATTN_EXT:
+                // K/V streams picked by index (ggml_flash_attn_ext_set_kv_streams) are handled by the generic CPU path
+                if (op->src[6] != nullptr) {
+                    ggml_compute_forward_flash_attn_ext(params, op);
+                    return true;
+                }
                 forward_flash_attn_ext_f16(params, op);
                 return true;
             case GGML_OP_CONT:
