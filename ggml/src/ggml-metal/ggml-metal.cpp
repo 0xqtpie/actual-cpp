@@ -921,6 +921,15 @@ static int64_t ggml_backend_metal_q8i_counter(ggml_backend_t backend, const char
     return ggml_metal_op_q8i_counter(ggml_metal_device_get_props((ggml_metal_device_t) dev->context), name);
 }
 
+// test hook: how many times the decode fusion `name` (ggml_metal_op_fusion_counter: "mm_add", "add_rms",
+// "add_rms_mul") was encoded, or -1 when backend is not Metal or GGML_METAL_FUSION_DISABLE is set
+static int64_t ggml_backend_metal_fusion_counter(ggml_backend_t backend, const char * name) {
+    if (!ggml_backend_is_metal(backend) || getenv("GGML_METAL_FUSION_DISABLE") != nullptr) {
+        return -1;
+    }
+    return ggml_metal_op_fusion_counter(name);
+}
+
 // test hook: how many times the Q4_K/Q6_K/Q8_0 tensor GEMM (ggml_metal_op_q4kt_counter) was encoded for weight
 // type, or -1 when that type's flag is off or backend's device has no tensor API
 static int64_t ggml_backend_metal_q4kt_counter(ggml_backend_t backend, ggml_type type) {
@@ -950,6 +959,9 @@ static void * ggml_backend_metal_get_proc_address(ggml_backend_reg_t reg, const 
     }
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *)ggml_backend_metal_get_features;
+    }
+    if (strcmp(name, "ggml_backend_metal_fusion_counter") == 0) {
+        return (void *)ggml_backend_metal_fusion_counter;
     }
     if (strcmp(name, "ggml_backend_metal_q8i_counter") == 0) {
         return (void *)ggml_backend_metal_q8i_counter;

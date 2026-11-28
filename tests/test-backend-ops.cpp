@@ -1306,6 +1306,19 @@ static bool cuda_default_on_expected(ggml_backend_t backend, const char * env, c
     return cuda_kq_route_counter(backend, "gb10") == 1 || cuda_kq_route_counter(backend, "sm120") == 1;
 }
 
+// Encode count of the Metal decode fusion `name` on backend (ggml_backend_metal_fusion_counter: "mm_add", "add_rms",
+// "add_rms_mul"), or -1 when backend is not Metal or GGML_METAL_FUSION_DISABLE is set.
+static int64_t metal_fusion_counter(ggml_backend_t backend, const char * name) {
+    ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    if (reg == nullptr) {
+        return -1;
+    }
+    using fusion_counter_t = int64_t (*)(ggml_backend_t, const char *);
+    auto fn = (fusion_counter_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_metal_fusion_counter");
+    return fn ? fn(backend, name) : -1;
+}
+
 // Encode count of the Metal int8 Q8_0 path `name` on backend (ggml_backend_metal_q8i_counter: "gemm", "glu",
 // "glu_size", "glu_overlap"), or -1 when the path is disabled (not Metal, GGML_METAL_Q8_0_INT8 unset, self-test
 // failed, or GGML_METAL_Q8_0_INT8_GLU=0 for the glu counters).
@@ -1449,6 +1462,12 @@ struct test_case {
     // CUDA graph fusion (cuda_fusion_counter) and how many times it must run on backend1 during this case; nullptr for
     // none. Not checked off CUDA or with GGML_CUDA_DISABLE_FUSION set.
     virtual std::pair<const char *, int64_t> cuda_fusion_runs() { return { nullptr, 0 }; }
+    // Metal decode fusion (metal_fusion_counter) and how many times it must be encoded on backend1 during this case;
+    // nullptr or a negative count for none. Not checked off Metal or with GGML_METAL_FUSION_DISABLE set.
+    virtual std::pair<const char *, int64_t> metal_fusion_runs(ggml_backend_t backend) {
+        GGML_UNUSED(backend);
+        return { nullptr, 0 };
+    }
     // why backend1 cannot run this case, or nullptr when it can
     virtual const char * unsupported_reason(ggml_backend_t backend) { GGML_UNUSED(backend); return nullptr; }
     // Metal int8 Q8_0 paths (metal_q8i_counter) that must run on backend1 during this case; not supported
@@ -1706,6 +1725,9 @@ struct test_case {
         if (fusion_runs.first != nullptr && getenv("GGML_CUDA_DISABLE_FUSION") == nullptr) {
             fusion_before = cuda_fusion_counter(backend1, fusion_runs.first);
         }
+        const std::pair<const char *, int64_t> mfusion_runs = metal_fusion_runs(backend1);
+        const int64_t mfusion_before = mfusion_runs.first && mfusion_runs.second >= 0 ?
+            metal_fusion_counter(backend1, mfusion_runs.first) : -1;
         const std::vector<std::string> required_q8i_paths = metal_q8i_paths();
         std::vector<int64_t> q8i_before;
         for (const std::string & path : required_q8i_paths) {
@@ -1901,6 +1923,14 @@ struct test_case {
                     printf("[K-quant route '%s' %s] ", kq_route_names[r], ran ? "ran" : "did not run");
                     soa_ok = false;
                 }
+            }
+        }
+        if (mfusion_before >= 0) {
+            const int64_t runs = metal_fusion_counter(backend1, mfusion_runs.first) - mfusion_before;
+            if (runs != mfusion_runs.second) {
+                printf("[Metal fusion '%s' ran %lld times, expected %lld] ", mfusion_runs.first, (long long) runs,
+                       (long long) mfusion_runs.second);
+                soa_ok = false;
             }
         }
         if (fusion_before >= 0) {
@@ -7323,6 +7353,104 @@ struct test_mul_mat_q4k_ffn : public test_case {
 // that emits down's int8 X image; copy 2 marks its gate as an output, which forces two plain GEMMs, the swiglu
 // quantizer and a plain down GEMM. out = y1 - y2 must be exactly 0. t = 3072 is a 2048 slice plus a 1024 tail.
 // The Q6_K variant compares the dual tile's f16 rows with the GLU kernel + f16 conversion feeding the same kqf16 GEMM.
+// Metal decode fusions against their unfused form, bit for bit: two copies of the same chain on the same inputs,
+// the second with an intermediate marked as a graph output (which refuses the fusion); out = y1 - y2 must be 0.
+// mode "mm_add": MUL_MAT + residual ADD (the few-row MMA store adds the residual), rows = src1 rows.
+// mode "add_rms" / "add_rms_mul" / "add_rms_mul_add": ADD + RMS_NORM (+ MUL by a row weight shared by every row and
+// both copies, + a bias ADD), k = row length. type_x is the type of the ADD's first operand, inplace makes the ADD (and the norm) in place, and fused is
+// how many times the Metal fusion must fire (copy 1 only, or 0 where the chain must not fuse; mm_add rows > 16 are
+// checked in metal_fusion_runs).
+struct test_fuse_exact : public test_case {
+    const std::string mode;
+    const ggml_type type_a;
+    const int64_t k, n, rows;
+    const ggml_type type_x;
+    const bool inplace;
+    const int64_t fused;
+
+    std::string vars() override { return VARS_TO_STR7(mode, type_a, k, n, rows, type_x, inplace); }
+    std::string op_desc(ggml_tensor * t) override { GGML_UNUSED(t); return "FUSE_EXACT"; }
+    double max_nmse_err() override { return 0.0; }
+    double err(const float * a, const float * b, size_t nel) override {
+        double e = 0.0;
+        for (size_t i = 0; i < nel; ++i) {
+            if (std::isnan(a[i]) || std::isnan(b[i])) {
+                return INFINITY;
+            }
+            e = std::max(e, (double) std::fabs(a[i] - b[i]));
+        }
+        return e;
+    }
+    bool run_whole_graph() override { return true; }
+    std::pair<const char *, int64_t> metal_fusion_runs(ggml_backend_t backend) override {
+        // more than 16 rows go to the tensor GEMM where it is on; elsewhere the MMA row limit is a tuning choice
+        if (mode == "mm_add" && rows > 16) {
+            return { "mm_add", metal_q4kt_counter(backend, type_a) >= 0 ? 0 : -1 };
+        }
+        return { mode == "add_rms_mul_add" ? "add_rms_mul" : mode.c_str(), fused };
+    }
+
+    test_fuse_exact(std::string mode, ggml_type type_a, int64_t k, int64_t n, int64_t rows, int64_t fused,
+                    ggml_type type_x = GGML_TYPE_F32, bool inplace = false)
+        : mode(std::move(mode)), type_a(type_a), k(k), n(n), rows(rows), type_x(type_x), inplace(inplace), fused(fused) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * y[2] = { nullptr, nullptr };
+        if (mode == "mm_add") {
+            ggml_tensor * w   = ggml_new_tensor_2d(ctx, type_a, k, n);
+            ggml_tensor * x   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, rows);
+            ggml_tensor * res = ggml_new_tensor_2d(ctx, type_x, n, rows);
+            ggml_set_name(w, "w");
+            for (int c = 0; c < 2; ++c) {
+                // copy 2 reads x + 0*y1[0] (== x) so the graph reorder cannot move it between copy 1's nodes
+                ggml_tensor * xc = c == 0 ? x : ggml_add(ctx, x, ggml_scale(ctx, ggml_view_1d(ctx, y[0], 1, 0), 0.0f));
+                ggml_tensor * mm = ggml_mul_mat(ctx, w, xc);
+                if (c == 1) {
+                    ggml_set_output(mm);
+                }
+                if (inplace) {
+                    y[c] = ggml_add_inplace(ctx, mm, res);
+                } else {
+                    y[c] = c == 0 ? ggml_add(ctx, mm, res) : ggml_add(ctx, res, mm);
+                }
+            }
+        } else if (mode == "add_rms" || mode == "add_rms_mul" || mode == "add_rms_mul_add") {
+            // s = a + b, y = rms_norm(s) (* w); out = (y1 - y2) + (s1 - s2)
+            ggml_tensor * a = ggml_new_tensor_2d(ctx, type_x, k, rows);
+            ggml_tensor * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, rows);
+            ggml_tensor * w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, k);
+            ggml_tensor * bias = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, k);
+            ggml_tensor * sc[2] = { nullptr, nullptr };
+            for (int c = 0; c < 2; ++c) {
+                ggml_tensor * ac = c == 0 ? a : ggml_add(ctx, a, ggml_scale(ctx, ggml_view_1d(ctx, y[0], 1, 0), 0.0f));
+                if (inplace && c == 0) {
+                    // an in-place ADD must not overwrite the leaf copy 2 reads
+                    ac = ggml_scale(ctx, a, 1.0f);
+                }
+                sc[c] = inplace ? ggml_add_inplace(ctx, ac, b) : ggml_add(ctx, ac, b);
+                ggml_tensor * nrm = ggml_rms_norm(ctx, sc[c], 1e-6f);
+                // master's RMS_NORM + MUL + ADD kernel is not bitwise its unfused form, so that chain is checked by the
+                // fusion count alone with both copies left fusable
+                if (c == 1 && mode != "add_rms_mul_add") {
+                    ggml_set_output(nrm);
+                }
+                y[c] = mode == "add_rms" ? nrm : ggml_mul(ctx, nrm, w);
+                if (mode == "add_rms_mul_add") {
+                    y[c] = ggml_add(ctx, y[c], bias);
+                }
+            }
+            ggml_tensor * out = ggml_add(ctx, ggml_sub(ctx, y[0], y[1]), ggml_sub(ctx, sc[0], sc[1]));
+            ggml_set_name(out, "out");
+            return out;
+        } else {
+            GGML_ABORT("unknown mode");
+        }
+        ggml_tensor * out = ggml_sub(ctx, y[0], y[1]);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 struct test_mul_mat_q4k_ffn_exact : public test_case {
     const int64_t n_embd, n_ff, t;
     const ggml_type down_type;
@@ -12941,6 +13069,27 @@ struct test_mul_mat_q8_0_blocks : public test_case {
 
 static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     std::vector<std::unique_ptr<test_case>> test_cases;
+
+    // the few-row fold covers 2..16 src1 rows; 1 and 17 rows take other kernels and must not fuse
+    for (ggml_type ta : { GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0 }) {
+        // ggml_metal_mul_mv_mma_rows_min: Q4_K needs 3 rows
+        const int64_t rows_min = ta == GGML_TYPE_Q4_K ? 3 : 2;
+        for (int64_t rows : { 1, 2, 3, 4, 5, 8, 16, 17 }) {
+            test_cases.emplace_back(new test_fuse_exact("mm_add", ta, 1024, 768, rows, rows >= rows_min && rows <= 16));
+        }
+        test_cases.emplace_back(new test_fuse_exact("mm_add", ta, 1024, 768, 5, 1, GGML_TYPE_F32, true));
+    }
+    // master fuses RMS_NORM + MUL + bias ADD, so the leading residual ADD stays a separate kernel
+    test_cases.emplace_back(new test_fuse_exact("add_rms_mul_add", GGML_TYPE_F32, 5120, 0, 5, 0));
+    for (const char * m : { "add_rms", "add_rms_mul" }) {
+        for (int64_t rows : { 1, 2, 5, 16, 17 }) {
+            test_cases.emplace_back(new test_fuse_exact(m, GGML_TYPE_F32, 5120, 0, rows, 1));
+            test_cases.emplace_back(new test_fuse_exact(m, GGML_TYPE_F32, 1024, 0, rows, 1));
+        }
+        // rows not divisible by 4 use the scalar norm kernel and must not fuse
+        test_cases.emplace_back(new test_fuse_exact(m, GGML_TYPE_F32, 1022, 0, 5, 0));
+        test_cases.emplace_back(new test_fuse_exact(m, GGML_TYPE_F32, 5120, 0, 5, 1, GGML_TYPE_F32, true));
+    }
     std::default_random_engine rng(0);
 
     // unary ops

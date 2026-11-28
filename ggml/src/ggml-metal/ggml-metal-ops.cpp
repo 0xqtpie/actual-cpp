@@ -143,6 +143,11 @@ struct ggml_metal_op {
     bool conv_cat_scanned = false;
     std::vector<const ggml_tensor *> conv_cat_priv;
 
+    // the ADD fused into the MUL_MAT at node mm_add_idx (ggml_metal_op_mul_mat_add), or nullptr; matched once in
+    // encode_impl so the concurrency check and the store use the same dst
+    int                 mm_add_idx = -1;
+    const ggml_tensor * mm_add     = nullptr;
+
 private:
     ggml_cgraph * gf;
 
@@ -227,6 +232,31 @@ static bool ggml_metal_op_concurrency_add(ggml_metal_op_t ctx, const ggml_tensor
     return ggml_mem_ranges_add(ctx->mem_ranges, node);
 }
 
+static const ggml_tensor * ggml_metal_op_mul_mat_add(ggml_metal_op_t ctx, int idx);
+
+// encode counts of the decode fusions, for tests that must prove a fusion fired (ggml_backend_metal_fusion_counter)
+enum ggml_metal_fusion_counter_id {
+    GGML_METAL_FUSION_COUNT_MM_ADD,      // MUL_MAT + ADD in the few-row MMA store
+    GGML_METAL_FUSION_COUNT_ADD_RMS,     // ADD + RMS_NORM
+    GGML_METAL_FUSION_COUNT_ADD_RMS_MUL, // ADD + RMS_NORM + MUL
+    GGML_METAL_FUSION_COUNT_N,
+};
+
+static const char * const ggml_metal_fusion_counter_names[GGML_METAL_FUSION_COUNT_N] = {
+    "mm_add", "add_rms", "add_rms_mul",
+};
+
+static std::atomic<int64_t> ggml_metal_fusion_counters[GGML_METAL_FUSION_COUNT_N];
+
+int64_t ggml_metal_op_fusion_counter(const char * name) {
+    for (int i = 0; i < GGML_METAL_FUSION_COUNT_N; ++i) {
+        if (strcmp(name, ggml_metal_fusion_counter_names[i]) == 0) {
+            return ggml_metal_fusion_counters[i].load();
+        }
+    }
+    return -1;
+}
+
 static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
     struct ggml_tensor * node = ctx->node(idx);
 
@@ -273,7 +303,14 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
     // otherwise, we add the new ranges to the encoding context and process the node concurrently
     //
     {
-        const bool is_concurrent = ggml_metal_op_concurrency_check(ctx, node);
+        bool is_concurrent = ggml_metal_op_concurrency_check(ctx, node);
+
+        // the fused MUL_MAT + ADD writes the ADD's dst and reads its residual
+        ctx->mm_add_idx = idx;
+        ctx->mm_add     = node->op == GGML_OP_MUL_MAT ? ggml_metal_op_mul_mat_add(ctx, idx) : nullptr;
+        if (is_concurrent && ctx->mm_add) {
+            is_concurrent = ggml_metal_op_concurrency_check(ctx, ctx->mm_add);
+        }
 
         if (!is_concurrent) {
             ggml_metal_op_concurrency_reset(ctx);
@@ -2835,6 +2872,56 @@ int ggml_metal_op_pool_2d(ggml_metal_op_t ctx, int idx) {
     return 1;
 }
 
+static bool ggml_metal_op_mul_mat_mma_path(ggml_metal_op_t ctx, const ggml_tensor * op) {
+    const ggml_metal_device_props * props_dev = ggml_metal_device_get_props(ctx->dev);
+
+    return ggml_metal_op_mul_mat_use_mma(op, props_dev->has_simdgroup_mm) &&
+        !(ggml_metal_op_mul_mat_mma_yields(op) &&
+            (props_dev->has_q4kt || props_dev->has_q8t || ggml_metal_op_mul_mat_use_q8i(props_dev, op)));
+}
+
+static bool ggml_metal_op_tensors_overlap(const ggml_tensor * a, const ggml_tensor * b) {
+    const ggml_metal_buffer_id ia = ggml_metal_get_buffer_id(a);
+    const ggml_metal_buffer_id ib = ggml_metal_get_buffer_id(b);
+    return ia.metal == ib.metal && ia.offs < ib.offs + ggml_nbytes(b) && ib.offs < ia.offs + ggml_nbytes(a);
+}
+
+// MUL_MAT + ADD of a same-shape f32 residual (the ADD's other operand): the few-row MMA store adds it, which is the
+// same single f32 add the ADD kernel does. Returns the ADD, or nullptr when the pair does not fuse.
+static const ggml_tensor * ggml_metal_op_mul_mat_add(ggml_metal_op_t ctx, int idx) {
+    if (!ctx->use_fusion) {
+        return nullptr;
+    }
+
+    const ggml_op ops[2] = { GGML_OP_MUL_MAT, GGML_OP_ADD };
+    if (!ctx->can_fuse(idx, ops, 2)) {
+        return nullptr;
+    }
+
+    const ggml_tensor * mm  = ctx->node(idx);
+    const ggml_tensor * add = ctx->node(idx + 1);
+
+    if ((add->src[0] == mm) == (add->src[1] == mm) || !ggml_metal_op_mul_mat_mma_path(ctx, mm)) {
+        return nullptr;
+    }
+
+    const ggml_tensor * res = add->src[0] == mm ? add->src[1] : add->src[0];
+
+    if (mm->type != GGML_TYPE_F32 || res->type != GGML_TYPE_F32 || add->type != GGML_TYPE_F32 ||
+        !ggml_are_same_shape(res, mm) || !ggml_are_same_shape(add, mm) ||
+        !ggml_is_contiguous(mm) || !ggml_is_contiguous(res) || !ggml_is_contiguous(add) ||
+        add->data == nullptr || res->data == nullptr) {
+        return nullptr;
+    }
+
+    if (ggml_metal_op_tensors_overlap(add, mm->src[0]) || ggml_metal_op_tensors_overlap(add, mm->src[1]) ||
+        (add->data != res->data && ggml_metal_op_tensors_overlap(add, res))) {
+        return nullptr;
+    }
+
+    return add;
+}
+
 // few-row MMA mat-mul: one dispatch for 2..16 src1 rows on 8x8 simdgroup matrices, with the K slices
 // of the simdgroups of a threadgroup reduced through threadgroup memory
 static int ggml_metal_op_mul_mat_mma(ggml_metal_op_t ctx, int idx) {
@@ -2850,8 +2937,11 @@ static int ggml_metal_op_mul_mat_mma(ggml_metal_op_t ctx, int idx) {
     GGML_TENSOR_LOCALS( int32_t, ne,  op,         ne);
     GGML_TENSOR_LOCALS(uint64_t, nb,  op,         nb);
 
-    // aci-cpp has no fusion table, so the store never adds a residual
-    auto pipeline = ggml_metal_library_get_pipeline_mul_mv_mma_auto(lib, op, false);
+    const ggml_tensor * add = ctx->mm_add_idx == idx ? ctx->mm_add : nullptr;
+    const ggml_tensor * dst = add ? add : op;
+    const ggml_tensor * res = add ? (add->src[0] == op ? add->src[1] : add->src[0]) : op;
+
+    auto pipeline = ggml_metal_library_get_pipeline_mul_mv_mma_auto(lib, op, add != nullptr);
 
     ggml_metal_kargs_mul_mv_ext args = {
         /*.ne00  =*/ ne00,
@@ -2878,9 +2968,8 @@ static int ggml_metal_op_mul_mat_mma(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), 1);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 2);
-    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         3);
-    // the residual slot of the upstream store fusion, always unused here
-    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         4);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(dst),        3);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(res),        4);
 
     ggml_metal_encoder_set_threadgroup_memory_size(enc, pipeline.smem, 0);
 
@@ -2889,7 +2978,14 @@ static int ggml_metal_op_mul_mat_mma(ggml_metal_op_t ctx, int idx) {
 
     ggml_metal_encoder_dispatch_threadgroups(enc, (ne01 + rows0 - 1)/rows0, (ne11 + rows1 - 1)/rows1, ne12*ne13, 32, pipeline.nsg, 1);
 
-    return 1;
+    if (add) {
+        ggml_metal_fusion_counters[GGML_METAL_FUSION_COUNT_MM_ADD]++;
+        if (ctx->debug_fusion > 1) {
+            GGML_LOG_DEBUG("%s: fuse: MUL_MAT + ADD\n", __func__);
+        }
+    }
+
+    return add ? 2 : 1;
 }
 
 // Q8_0 weights x int8 activations on the int8 tensor ops, opt-in with GGML_METAL_Q8_0_INT8 (ggml_metal_q8i_mode).
@@ -3427,9 +3523,7 @@ int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
     }
     const ggml_metal_device_props * props_dev = ggml_metal_device_get_props(ctx->dev);
 
-    if (ggml_metal_op_mul_mat_use_mma(op, props_dev->has_simdgroup_mm) &&
-            !(ggml_metal_op_mul_mat_mma_yields(op) &&
-                (props_dev->has_q4kt || props_dev->has_q8t || ggml_metal_op_mul_mat_use_q8i(props_dev, op)))) {
+    if (ggml_metal_op_mul_mat_mma_path(ctx, op)) {
         return ggml_metal_op_mul_mat_mma(ctx, idx);
     }
 
@@ -4885,7 +4979,157 @@ static bool ggml_metal_op_can_fuse_snake(ggml_metal_op_t ctx, int idx) {
     return types_ok && shape_ok && dim_ok && contig_ok && x_in_add == x;
 }
 
+// residual ADD followed by the RMS_NORM (+ MUL) that reads it: one dispatch writes the sum and the normalized rows
+// (kernel_add_rms_norm_fuse_impl). Returns the number of fused nodes, 0 when the chain does not fuse.
+static int ggml_metal_op_add_rms_norm(ggml_metal_op_t ctx, int idx) {
+    if (!ctx->use_fusion || idx + 1 >= ctx->n_nodes()) {
+        return 0;
+    }
+
+    const ggml_tensor * add  = ctx->node(idx);
+    const ggml_tensor * norm = ctx->node(idx + 1);
+
+    if (add->op != GGML_OP_ADD || norm->op != GGML_OP_RMS_NORM || norm->src[0] != add ||
+        (norm->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+        return 0;
+    }
+
+    const ggml_tensor * a = add->src[0];
+    const ggml_tensor * b = add->src[1];
+
+    if (add->type != GGML_TYPE_F32 || a->type != GGML_TYPE_F32 || b->type != GGML_TYPE_F32 || norm->type != GGML_TYPE_F32 ||
+        !ggml_are_same_shape(a, add) || !ggml_are_same_shape(b, add) ||
+        !ggml_is_contiguous(a) || !ggml_is_contiguous(b) || !ggml_is_contiguous(add) || !ggml_is_contiguous_rows(norm) ||
+        add->ne[0] % 4 != 0 || add->data == nullptr || norm->data == nullptr) {
+        return 0;
+    }
+
+    // keep master's partition of the nodes after the ADD: the norm fuses exactly the MUL (and never the trailing ADD)
+    // that ggml_metal_op_norm would fuse, so the fused kernel computes the same expressions as master's kernels
+    int n_norm = 1;
+    {
+        const ggml_op fops[3] = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD };
+        for (; n_norm <= 2; ++n_norm) {
+            if (!ctx->can_fuse(idx + n_norm, fops + n_norm - 1, 2)) {
+                break;
+            }
+            const ggml_tensor * f0 = ctx->node(idx + n_norm);
+            const ggml_tensor * f1 = ctx->node(idx + n_norm + 1);
+            if (f0 != f1->src[0] || f1->src[1]->ne[0] != norm->ne[0] || !ggml_is_contiguous_rows(f1->src[1]) ||
+                f1->type != GGML_TYPE_F32) {
+                break;
+            }
+        }
+    }
+    if (n_norm > 2) {
+        return 0;
+    }
+
+    const int n_fuse = n_norm + 1;
+
+    const ggml_tensor * mul = nullptr;
+    if (n_norm == 2) {
+        mul = ctx->node(idx + 2);
+        if (mul->src[1]->type != GGML_TYPE_F32 || !ggml_is_contiguous_rows(mul)) {
+            return 0;
+        }
+    }
+
+    const ggml_tensor * y = mul ? mul : norm;
+
+    // one threadgroup per row reads a, b (and s) of its row before the barrier and writes y after it, so y, s, a and b
+    // may alias each other element for element (same address, same layout) but must not overlap otherwise
+    const auto alias_ok = [](const ggml_tensor * u, const ggml_tensor * v) {
+        return u->data == v->data ? ggml_are_same_layout(u, v) : !ggml_metal_op_tensors_overlap(u, v);
+    };
+    if (!alias_ok(y, a) || !alias_ok(y, b) || !alias_ok(y, add) || !alias_ok(add, a) || !alias_ok(add, b) ||
+        (mul && ggml_metal_op_tensors_overlap(y, mul->src[1]))) {
+        return 0;
+    }
+
+    for (int i = 1; i < n_fuse; ++i) {
+        if (!ggml_metal_op_concurrency_check(ctx, ctx->node(idx + i))) {
+            ggml_metal_op_concurrency_reset(ctx);
+            break;
+        }
+    }
+
+    float eps;
+    memcpy(&eps, norm->op_params, sizeof(float));
+
+    const int32_t ne00 = add->ne[0];
+
+    ggml_metal_kargs_norm args = {
+        /*.ne00   =*/ ne00,
+        /*.ne00_t =*/ ne00/4,
+        /*.nb1    =*/ y->nb[1],
+        /*.nb2    =*/ y->nb[2],
+        /*.nb3    =*/ y->nb[3],
+        /*.eps    =*/ eps,
+        /*.nef1   =*/ { (int32_t) add->ne[1] },
+        /*.nef2   =*/ { (int32_t) add->ne[2] },
+        /*.nef3   =*/ { (int32_t) add->ne[3] },
+        /*.nbf1   =*/ { add->nb[1] },
+        /*.nbf2   =*/ { add->nb[2] },
+        /*.nbf3   =*/ { add->nb[3] },
+    };
+
+    ggml_metal_buffer_id bid_w = ggml_metal_get_buffer_id(add);
+    if (mul) {
+        bid_w = ggml_metal_get_buffer_id(mul->src[1]);
+        args.nef1[1] = mul->src[1]->ne[1];
+        args.nef2[1] = mul->src[1]->ne[2];
+        args.nef3[1] = mul->src[1]->ne[3];
+        args.nbf1[1] = mul->src[1]->nb[1];
+        args.nbf2[1] = mul->src[1]->nb[2];
+        args.nbf3[1] = mul->src[1]->nb[3];
+    } else {
+        args.nef1[1] = args.nef2[1] = args.nef3[1] = 1;
+        args.nbf1[1] = args.nbf2[1] = args.nbf3[1] = 0;
+    }
+
+    auto pipeline = ggml_metal_library_get_pipeline_add_rms_norm(ctx->lib, n_fuse);
+
+    // the row reduction splits over nth threads, so nth must equal what ggml_metal_op_norm picks for master's kernel
+    const int max_nth = ggml_metal_pipeline_max_theads_per_threadgroup(ggml_metal_library_get_pipeline_norm(ctx->lib, norm, n_norm));
+    if (ggml_metal_pipeline_max_theads_per_threadgroup(pipeline) != max_nth) {
+        return 0;
+    }
+
+    int nth = 32;
+    while (nth < args.ne00_t && nth < max_nth) {
+        nth *= 2;
+    }
+    nth = std::min(nth, max_nth);
+    nth = std::min(nth, (args.ne00_t + 31)/32*32);
+
+    ggml_metal_encoder_t enc = ctx->enc;
+
+    ggml_metal_encoder_set_pipeline(enc, pipeline);
+    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(a),   1);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(b),   2);
+    ggml_metal_encoder_set_buffer  (enc, bid_w,                         3);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(add), 4);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(y),   5);
+
+    ggml_metal_encoder_set_threadgroup_memory_size(enc, pipeline.smem, 0);
+
+    ggml_metal_encoder_dispatch_threadgroups(enc, add->ne[1], add->ne[2], add->ne[3], nth, 1, 1);
+
+    ggml_metal_fusion_counters[mul ? GGML_METAL_FUSION_COUNT_ADD_RMS_MUL : GGML_METAL_FUSION_COUNT_ADD_RMS]++;
+    if (ctx->debug_fusion > 1) {
+        GGML_LOG_DEBUG("%s: fuse: ADD + RMS_NORM%s\n", __func__, mul ? " + MUL" : "");
+    }
+
+    return n_fuse;
+}
+
 int ggml_metal_op_bin(ggml_metal_op_t ctx, int idx) {
+    if (const int n_fuse = ggml_metal_op_add_rms_norm(ctx, idx); n_fuse > 0) {
+        return n_fuse;
+    }
+
     if (ctx->use_fusion && ggml_metal_op_can_fuse_snake(ctx, idx)) {
         return ggml_metal_op_snake_fused(ctx, idx);
     }
