@@ -5781,12 +5781,10 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
 
     if (cuda_ctx->stream_context().concurrent_events.empty() && ggml_cuda_can_fuse_add_rms_norm(cgraph, i)) {
         ggml_cuda_norm_emit emit;
-        if ((emit.f16 = ggml_cuda_shared_f16_emit_target(*cuda_ctx, cgraph->nodes[i + 2])) != nullptr) {
-            emit.kind = NORM_EMIT_F16;
-        } else if (ggml_cuda_soa_x_emit_target(*cuda_ctx, cgraph->nodes[i + 2], cgraph->nodes[i + 2]->ne[0],
-                                               &emit.xq, &emit.xd, &emit.xs, &emit.mp, &emit.k)) {
-            emit.kind = NORM_EMIT_SOA_Q8;
-        }
+        emit.f16 = ggml_cuda_shared_f16_emit_target(*cuda_ctx, cgraph->nodes[i + 2]);
+        const bool emit_x = ggml_cuda_soa_x_emit_target(*cuda_ctx, cgraph->nodes[i + 2], cgraph->nodes[i + 2]->ne[0],
+                                                        &emit.xq, &emit.xd, &emit.xs, &emit.mp, &emit.k);
+        emit.kind = emit.f16 != nullptr ? (emit_x ? NORM_EMIT_F16_SOA_Q8 : NORM_EMIT_F16) : emit_x ? NORM_EMIT_SOA_Q8 : NORM_EMIT_NONE;
         ggml_cuda_op_add_rms_norm_fused(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2], emit);
         return 2;
     }
@@ -5986,6 +5984,22 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                             }
                             it->second = nullptr;
                         }
+                    }
+                    // A multi-reader input whose first reader takes the f16 GEMM while a later one takes the int8 Q4_K GEMM
+                    // (Q6_K attn_qkv, then the Q4_K gate projection): the fused norm writes the X image as well, so that
+                    // reader and the MMQ readers of the input (ggml_cuda_mmq_ximage) skip their own quantization.
+                    for (int j = first_mm; cc == GGML_CUDA_CC_DGX_SPARK && j < cgraph->n_nodes; ++j) {
+                        const ggml_tensor * n = cgraph->nodes[j];
+                        if (n->op != GGML_OP_MUL_MAT) {
+                            continue;
+                        }
+                        const ggml_tensor * src1 = n->src[1];
+                        if (std::none_of(emit.begin(), emit.end(), [src1](const auto & e) { return e.first == src1 && e.second == src1; }) ||
+                                std::any_of(soa_emit.begin(), soa_emit.end(), [src1](const auto & e) { return e.src1 == src1; }) ||
+                                emit_route(n) != 3) {
+                            continue;
+                        }
+                        soa_emit.push_back({src1, src1, true});
                     }
                     // single-reader inputs that are a RESHAPE of a MUL (the gated-norm output feeding ssm_out): the
                     // fused norm computing the MUL writes the image, so the reader skips its conversion
@@ -7660,7 +7674,7 @@ static int64_t ggml_backend_cuda_fusion_counter(ggml_backend_t backend, const ch
         const int cc = ggml_cuda_info().devices[ctx->device].cc;
         return GGML_CUDA_CC_IS_NVIDIA(cc) && cc == GGML_CUDA_CC_DGX_SPARK;
     }
-    static const char * const pf_names[GGML_CUDA_PF_COUNT] = { "f16_shared_hit", "f16_shared_publish", "swiglu_f16", "kqf16_glu", "rms_silu_projection", "f16_norm_emit", "soa_norm_emit", "soa_ffn_x_hit", "soa_x_hit", "q4k_x_hit", "soa_ring", "q4k_ring", "fattn_act_scan", "fattn_act_hit", "fattn_align" };
+    static const char * const pf_names[GGML_CUDA_PF_COUNT] = { "f16_shared_hit", "f16_shared_publish", "swiglu_f16", "kqf16_glu", "rms_silu_projection", "f16_norm_emit", "soa_norm_emit", "soa_ffn_x_hit", "soa_x_hit", "q4k_x_hit", "soa_ring", "q4k_ring", "fattn_act_scan", "fattn_act_hit", "fattn_align", "mmq_x_hit", "fattn_gqa_nopad" };
     for (int i = 0; i < GGML_CUDA_PF_COUNT; ++i) {
         if (strcmp(name, pf_names[i]) == 0) {
             return ctx->pf_fusion_counters[i];
@@ -7706,6 +7720,10 @@ static int64_t ggml_backend_cuda_mmq_few_supported(ggml_backend_t backend, const
 
 // Test hook (test-backend-ops): overrides the GGML_CUDA_MMQ_FEW mode (0 off, 1 measured routes, 2 all, 3 upstream; -1 ends the
 // override) and returns the previous override, so one process can compare a mat-mul with the kernel on and off.
+static int ggml_backend_cuda_fa_gqa_nopad_set(int mode) {
+    return ggml_cuda_fattn_gqa_nopad_set_override(mode);
+}
+
 static int ggml_backend_cuda_mmq_few_set_mode(int mode) {
     return ggml_cuda_mmq_few_set_mode_override(mode);
 }
@@ -7731,6 +7749,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_mmq_few_supported") == 0) {
         return (void *)ggml_backend_cuda_mmq_few_supported;
+    }
+    if (strcmp(name, "ggml_backend_cuda_fa_gqa_nopad_set") == 0) {
+        return (void *)ggml_backend_cuda_fa_gqa_nopad_set;
     }
     if (strcmp(name, "ggml_backend_cuda_mmq_few_set_mode") == 0) {
         return (void *)ggml_backend_cuda_mmq_few_set_mode;

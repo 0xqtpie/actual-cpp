@@ -1082,6 +1082,42 @@ static __global__ void flash_attn_combine_results(
     dst[tid] = VKQ_numerator / VKQ_denominator;
 }
 
+// Whether launch_fattn scans the mask for the per-tile KV bound: only worth the overhead if there is at least one
+// FATTN_KQ_STRIDE x FATTN_KQ_STRIDE square to be skipped or multiple sequences of possibly different lengths.
+static bool ggml_cuda_fattn_scan_mask(const ggml_tensor * Q, const ggml_tensor * K, const ggml_tensor * mask) {
+    return mask && mask->ne[2] == 1 && K->ne[1] % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1);
+}
+
+static int ggml_cuda_fattn_ntiles_dst(const ggml_tensor * Q, const ggml_tensor * K, const int ncols1, const int ncols2) {
+    const int ntiles_x     = (Q->ne[1] + ncols1 - 1) / ncols1;
+    const int gqa_ratio    = Q->ne[2] / K->ne[2];
+    const int ntiles_z_gqa = (gqa_ratio + ncols2 - 1) / ncols2;
+    return ntiles_x * ntiles_z_gqa * K->ne[2] * Q->ne[3];
+}
+
+static int ggml_cuda_fattn_tiles_efficiency_percent(const int ntiles_dst, const int max_blocks) {
+    const int tiles_nwaves = (ntiles_dst + max_blocks - 1) / max_blocks;
+    return 100 * ntiles_dst / (max_blocks*tiles_nwaves);
+}
+
+// Stream-K splits the work before the mask scan is applied, so skipped KV tiles make the blocks uneven: on GB10 the
+// async-preload kernel prefers whole tiles once the mask is scanned.
+static bool ggml_cuda_fattn_prefer_whole_tiles(
+        const int cc, const bool async_kv_preload, const ggml_tensor * Q, const ggml_tensor * K, const ggml_tensor * mask) {
+    return GGML_CUDA_CC_IS_NVIDIA(cc) && cc == GGML_CUDA_CC_DGX_SPARK && async_kv_preload && ggml_cuda_fattn_scan_mask(Q, K, mask);
+}
+
+// Whether launch_fattn (with stream_k) runs whole tiles because of the GB10 preference rather than Stream-K. Shared with
+// the FA dispatcher, which relies on it for bitwise equality between tilings.
+static bool ggml_cuda_fattn_whole_tiles(
+        const int cc, const int nsm, const bool async_kv_preload, const ggml_tensor * Q, const ggml_tensor * K,
+        const ggml_tensor * mask, const int ncols1, const int ncols2, const int max_blocks_per_sm) {
+    if (!ggml_cuda_fattn_prefer_whole_tiles(cc, async_kv_preload, Q, K, mask) || max_blocks_per_sm <= 0) {
+        return false;
+    }
+    return ggml_cuda_fattn_tiles_efficiency_percent(ggml_cuda_fattn_ntiles_dst(Q, K, ncols1, ncols2), max_blocks_per_sm*nsm) >= 75;
+}
+
 template <int DV, int ncols1, int ncols2>
 void launch_fattn(
     ggml_backend_cuda_context & ctx, ggml_tensor * dst, fattn_kernel_t fattn_kernel, const int nwarps, const size_t nbytes_shared,
@@ -1205,12 +1241,10 @@ void launch_fattn(
     const int ntiles_x     = ((Q->ne[1] + ncols1 - 1) / ncols1);
     const int gqa_ratio    = Q->ne[2] / K->ne[2];
     const int ntiles_z_gqa = ((gqa_ratio + ncols2 - 1) / ncols2);
-    const int ntiles_dst   = ntiles_x * ntiles_z_gqa * K->ne[2] * Q->ne[3];
+    const int ntiles_dst   = ggml_cuda_fattn_ntiles_dst(Q, K, ncols1, ncols2);
 
     // Optional optimization where the mask is scanned to determine whether part of the calculation can be skipped.
-    // Only worth the overhead if there is at lease one FATTN_KQ_STRIDE x FATTN_KQ_STRIDE square to be skipped or
-    //     multiple sequences of possibly different lengths.
-    const bool scan_mask = mask && mask->ne[2] == 1 && K->ne[1] % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1);
+    const bool scan_mask = ggml_cuda_fattn_scan_mask(Q, K, mask);
     // The chunk skip is read by the mma kernel only (the one launch_fattn caller that sets async_kv_preload or
     // ncols2 > 1 on the mma path passes skip_masked). It is worth its scan once the cache spans several chunks.
     uint32_t * KV_act_ptr = nullptr;
@@ -1302,14 +1336,18 @@ void launch_fattn(
     if (stream_k) {
         // For short contexts it can be faster to have the SMs work on whole tiles because this lets us skip the fixup.
         const int max_blocks = max_blocks_per_sm*nsm;
-        const int tiles_nwaves = (ntiles_dst + max_blocks - 1) / max_blocks;
-        const int tiles_efficiency_percent = 100 * ntiles_dst / (max_blocks*tiles_nwaves);
+        const int tiles_efficiency_percent = ggml_cuda_fattn_tiles_efficiency_percent(ntiles_dst, max_blocks);
 
-        // Stream-K splits the work before the mask scan is applied, so skipped KV tiles make the blocks uneven.
-        const bool prefer_whole_tiles = GGML_CUDA_CC_IS_NVIDIA(cc) && cc == GGML_CUDA_CC_DGX_SPARK && async_kv_preload && scan_mask;
+        const bool prefer_whole_tiles = ggml_cuda_fattn_prefer_whole_tiles(cc, async_kv_preload, Q, K, mask);
+        const bool whole_tiles = ggml_cuda_fattn_whole_tiles(cc, nsm, async_kv_preload, Q, K, mask, ncols1, ncols2, max_blocks_per_sm);
 
-        const bool use_stream_k = prefer_whole_tiles ? tiles_efficiency_percent < 75 :
+        const bool use_stream_k = prefer_whole_tiles ? !whole_tiles :
             cc >= GGML_CUDA_CC_ADA_LOVELACE || amd_wmma_available(cc) || tiles_efficiency_percent < 75;
+
+        // The unpadded GQA tiles (ggml_cuda_fattn_gqa_nopad_route in fattn.cu) are only bitwise to the padded ones on
+        // whole tiles, which the dispatcher checked with the same predicate.
+        GGML_ASSERT(!(GGML_CUDA_CC_IS_NVIDIA(cc) && cc == GGML_CUDA_CC_DGX_SPARK && async_kv_preload && ncols2 > 1 && ncols2 < 8 &&
+                      gqa_ratio > 4 && gqa_ratio % 8 != 0 && use_stream_k));
 
         blocks_num.x = ntiles_dst;
         blocks_num.y = 1;

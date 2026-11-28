@@ -4,7 +4,10 @@
 #include "mmid.cuh"
 #include "soa.cuh"
 
+#include <cctype>
 #include <cstdint>
+#include <cstdlib>
+#include <string>
 
 static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream, const int prec_src1) {
     switch (args.type_x) {
@@ -135,6 +138,35 @@ static int ggml_cuda_mmq_get_J_best(
     return J_best;
 }
 
+// GB10: an MMQ MUL_MAT (Q4_K or Q8_0 weight, 128-token tiles) whose f32 input already has an int8 GEMM X image in
+// this graph walk (ctx.soa_x_quant, written by the input's fused producer) reads that image in place of quantizing the
+// input again: the image holds quantize_mmq_q8_1's values, so the tiles and the output are the same bits.
+// GGML_CUDA_MMQ_XIMAGE=0 (or "off", "false") keeps the separate quantization.
+static bool ggml_cuda_mmq_ximage_enabled() {
+    static const bool enabled = ggml_cuda_env_switch("GGML_CUDA_MMQ_XIMAGE", true);
+    return enabled;
+}
+
+static const int * ggml_cuda_mmq_ximage(const ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
+                                        const int cc, const int J_best) {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    GGML_UNUSED_VARS(ctx, src0, src1, cc, J_best);
+    return nullptr;
+#else
+    const auto & sx = ctx.soa_x_quant;
+    const int64_t K = src1->ne[0], M = src1->ne[1];
+    if (cc != GGML_CUDA_CC_DGX_SPARK || J_best != 128 || (src0->type != GGML_TYPE_Q4_K && src0->type != GGML_TYPE_Q8_0) ||
+            !ggml_cuda_mmq_ximage_enabled() || src1->type != GGML_TYPE_F32 || src1->op == GGML_OP_NONE ||
+            src1->ne[2] != 1 || src1->ne[3] != 1 || !ggml_is_contiguous(src1) || K % MATRIX_ROW_PADDING != 0 || M > 2048 ||
+            ctx.curr_stream_no != 0 || ctx.mul_mat_id_fallback_active ||
+            sx.src1 != src1 || sx.src1_data != src1->data || sx.generation != ctx.soa_x_quant_generation ||
+            sx.buffer == nullptr || sx.ne10 != K || sx.ne11 != M || (src0->type == GGML_TYPE_Q4_K && !sx.has_xs)) {
+        return nullptr;
+    }
+    return (const int *) sx.buffer;
+#endif
+}
+
 static void ggml_cuda_mul_mat_q_impl(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids,
         ggml_tensor * dst, const ggml_cuda_mm_fusion_args_host * fusion = nullptr,
@@ -232,6 +264,27 @@ static void ggml_cuda_mul_mat_q_impl(
     const size_t src1_q8_1_padding = ((J_best * sizeof(block_q8_1_mmq) + src1_load_chunk_size - 1) / src1_load_chunk_size)
         * src1_load_chunk_size;
     if (!ids) {
+        if (!gate && !glu_up && !shared_quant && !use_native_fp4) {
+            if (const int * ximage = ggml_cuda_mmq_ximage(ctx, src0, src1, cc, J_best)) {
+                const int64_t s12 = ne11 * ne10_padded * sizeof(block_q8_1) / (QK8_1 * sizeof(int));
+                const mmq_args args = {
+                    src0_d, src0->type, ximage, nullptr, nullptr, dst_d, nullptr,
+                    ne00, ne01, ne1, s01, ne11, s1,
+                    ne02, ne12, s02, s12, s2,
+                    ne03, ne13, s03, ne12*s12, s3,
+                    ne1, J_best, {}, soa_kb};
+                if (soa_kb) {
+                    ggml_cuda_soa_count(ctx, GGML_CUDA_SOA_MMQ);
+                }
+                if (src0->type == GGML_TYPE_Q4_K) {
+                    mul_mat_q_ximage_case<GGML_TYPE_Q4_K>(ctx, args, stream);
+                } else {
+                    mul_mat_q_ximage_case<GGML_TYPE_Q8_0>(ctx, args, stream);
+                }
+                ctx.pf_fusion_counters[GGML_CUDA_PF_MMQ_X_HIT]++;
+                return;
+            }
+        }
         // Shared-quant candidates size the workspace for the max J_max over both MMQ
         // fallback variants, because later consumers of the same input may have weight
         // row counts that select the fallback kernel (ne01 % 128 != 0).

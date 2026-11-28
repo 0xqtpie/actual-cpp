@@ -25,6 +25,7 @@
 #include <array>
 #include <algorithm>
 #include <cassert>
+#include <cctype>
 #include <cfloat>
 #include <cstdio>
 #include <string>
@@ -1454,6 +1455,19 @@ struct ggml_cuda_stream_context {
     }
 };
 
+// An on/off environment switch: unset or empty gives def, and 0, off and false (any case) turn it off.
+static bool ggml_cuda_env_switch(const char * name, const bool def) {
+    const char * env = getenv(name);
+    if (env == nullptr || env[0] == '\0') {
+        return def;
+    }
+    std::string v = env;
+    for (char & c : v) {
+        c = (char) std::tolower((unsigned char) c);
+    }
+    return !(v == "0" || v == "off" || v == "false");
+}
+
 // prefill activation-format fusion counters; names in ggml_backend_cuda_fusion_counter
 enum ggml_cuda_pf_counter {
     GGML_CUDA_PF_F16_SHARED_HIT,      // f16 MUL_MAT input served from the shared conversion
@@ -1471,6 +1485,8 @@ enum ggml_cuda_pf_counter {
     GGML_CUDA_PF_FATTN_ACT_SCAN,      // a FLASH_ATTN_EXT launch scanned its mask for the masked-chunk skip
     GGML_CUDA_PF_FATTN_ACT_HIT,       // a FLASH_ATTN_EXT launch reused the chunk map of an earlier node of the walk
     GGML_CUDA_PF_FATTN_ALIGN,         // a Stream-K FLASH_ATTN_EXT launch gave every output tile the same number of blocks (DGX Spark)
+    GGML_CUDA_PF_MMQ_X_HIT,           // an MMQ MUL_MAT read the int8 GEMM X image instead of quantizing its input
+    GGML_CUDA_PF_FATTN_GQA_NOPAD,     // a FLASH_ATTN_EXT launch took the unpadded GQA tiles (DGX Spark)
     GGML_CUDA_PF_COUNT,
 };
 

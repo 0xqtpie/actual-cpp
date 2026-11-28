@@ -22,7 +22,8 @@ void ggml_cuda_op_rms_norm_fused_add(ggml_backend_cuda_context & ctx,
 // MUL_MAT input image that a fused norm writes besides its f32 output: none, f16 (row-major, the output's elements in
 // order), or the SoA GEMM X image of the output read as k-column rows (int8 xq[row][k], fp32 xd[k / 32][mp]; padding
 // rows untouched) plus, when xs is set, the int8 Q4_K GEMM's block sums (f16 xs[k / 256][mp][8] = d * sum(q)).
-enum { NORM_EMIT_NONE = 0, NORM_EMIT_F16 = 1, NORM_EMIT_SOA_Q8 = 2 };
+// NORM_EMIT_F16_SOA_Q8 writes both (readers on the f16 GEMM and on the int8 GEMMs / MMQ).
+enum { NORM_EMIT_NONE = 0, NORM_EMIT_F16 = 1, NORM_EMIT_SOA_Q8 = 2, NORM_EMIT_F16_SOA_Q8 = 3 };
 struct ggml_cuda_norm_emit {
     int      kind = NORM_EMIT_NONE;
     half   * f16  = nullptr;

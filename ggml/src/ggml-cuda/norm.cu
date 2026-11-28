@@ -284,7 +284,7 @@ static __global__ void add_rms_norm_mul_f32(const float * a, const float * b, fl
                                             const int ncols, const float eps, const float * mul,
                                             const int64_t mul_stride_row, const uint3 mul_ncols_packed,
                                             const uint3 mul_nrows_packed, const ggml_cuda_norm_emit emit) {
-    static_assert(EMIT != NORM_EMIT_SOA_Q8 || block_size % 32 == 0, "a Q8 block must be one warp");
+    static_assert((EMIT != NORM_EMIT_SOA_Q8 && EMIT != NORM_EMIT_F16_SOA_Q8) || block_size % 32 == 0, "a Q8 block must be one warp");
     ggml_cuda_pdl_lc();
     const int row = blockIdx.x;
     const int tid = threadIdx.x;
@@ -314,9 +314,10 @@ static __global__ void add_rms_norm_mul_f32(const float * a, const float * b, fl
         const int mul_col = fastmodulo(col, mul_ncols_packed);
         const float v     = scale * sum_dst[col] * mul[mul_col];
         dst[col]          = v;
-        if constexpr (EMIT == NORM_EMIT_F16) {
+        if constexpr (EMIT == NORM_EMIT_F16 || EMIT == NORM_EMIT_F16_SOA_Q8) {
             emit.f16[int64_t(row)*ncols + col] = __float2half_rn(v);
-        } else if constexpr (EMIT == NORM_EMIT_SOA_Q8) {
+        }
+        if constexpr (EMIT == NORM_EMIT_SOA_Q8 || EMIT == NORM_EMIT_F16_SOA_Q8) {
             float amax = fmaxf(0.0f, fabsf(v));
 #pragma unroll
             for (int offset = 16; offset > 0; offset >>= 1) {
@@ -931,17 +932,19 @@ void ggml_cuda_op_add_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tenso
         ggml_cuda_kernel_launch(kernel, launch_params, a, b, sum_dst, dst, ncols, eps, mul,
                                 mul_stride_row, mul_ncols_packed, mul_nrows_packed, emit);
     };
-    GGML_ASSERT(emit.kind != NORM_EMIT_SOA_Q8 || ncols % 32 == 0);
+    GGML_ASSERT((emit.kind != NORM_EMIT_SOA_Q8 && emit.kind != NORM_EMIT_F16_SOA_Q8) || ncols % 32 == 0);
     if (ncols < 1024) {
         switch (emit.kind) {
             case NORM_EMIT_F16:    launch(add_rms_norm_mul_f32<256, NORM_EMIT_F16>, 256);    break;
             case NORM_EMIT_SOA_Q8: launch(add_rms_norm_mul_f32<256, NORM_EMIT_SOA_Q8>, 256); break;
+            case NORM_EMIT_F16_SOA_Q8: launch(add_rms_norm_mul_f32<256, NORM_EMIT_F16_SOA_Q8>, 256); break;
             default:               launch(add_rms_norm_mul_f32<256>, 256);                   break;
         }
     } else {
         switch (emit.kind) {
             case NORM_EMIT_F16:    launch(add_rms_norm_mul_f32<1024, NORM_EMIT_F16>, 1024);    break;
             case NORM_EMIT_SOA_Q8: launch(add_rms_norm_mul_f32<1024, NORM_EMIT_SOA_Q8>, 1024); break;
+            case NORM_EMIT_F16_SOA_Q8: launch(add_rms_norm_mul_f32<1024, NORM_EMIT_F16_SOA_Q8>, 1024); break;
             default:               launch(add_rms_norm_mul_f32<1024>, 1024);                   break;
         }
     }

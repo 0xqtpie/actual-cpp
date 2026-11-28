@@ -907,14 +907,61 @@ static constexpr __device__ ggml_cuda_mmq_write_back_t ggml_cuda_mmq_get_write_b
 
 // ---------------------------------------------------------------------------------------------
 
+// One y tile (J tokens x MMQ_TILE_Y_K ints, the words of block_q8_1_mmq) of 128-value block kb128, read from the X
+// image a fused producer wrote for the int8 GEMMs (mmq-soa-gemm.cu ggml_cuda_soa_x_emit_target: Xq int8 [mp][K] |
+// Xd fp32 [K/32][mp] | Xs f16 [K/256][mp][8]) instead of from a block_q8_1_mmq array. The image holds
+// quantize_mmq_q8_1's int8 values and fp32 scales (D4), and for DS4 its f16 block sums; DS4's scale is the fp32 scale
+// rounded to f16, as make_half2 rounds it. Tokens past the image (the tile's unused columns) read its last row.
+template <ggml_type type, int J, int nthreads>
+static __device__ __forceinline__ void ggml_cuda_mmq_load_tile_y_ximage(
+        const int * __restrict__ ximage, int * __restrict__ tile_y, const int kb128, const int j0, const int mp, const int K) {
+    static_assert(type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q8_0, "DS4 (Q4_K) and D4 (Q8_0) only");
+    constexpr int sz = sizeof(block_q8_1_mmq) / sizeof(int);
+    const int8_t *         xq  = (const int8_t *) ximage;
+    const float *          xd  = (const float *) (xq + (size_t) mp * K);
+    const unsigned short * xs  = (const unsigned short *) (xd + (size_t) mp * (K / 32));
+    const int              tid = threadIdx.y*ggml_cuda_get_physical_warp_size() + threadIdx.x;
+    // int8 values: 8 x 16 B per token
+#pragma unroll
+    for (int c0 = 0; c0 < J * 8; c0 += nthreads) {
+        const int c = c0 + tid;
+        if (c < J * 8) {
+            const int j = c >> 3;
+            const int i = c & 7;
+            const int m = min(j0 + j, mp - 1);
+            reinterpret_cast<int4 *>(tile_y + j*sz + 4)[i] =
+                reinterpret_cast<const int4 *>(xq + (size_t) m*K + kb128*QK8_1_MMQ)[i];
+        }
+    }
+    // scales (and DS4 sums): 4 words per token
+#pragma unroll
+    for (int c0 = 0; c0 < J * 4; c0 += nthreads) {
+        const int c = c0 + tid;
+        if (c < J * 4) {
+            const int   j  = c >> 2;
+            const int   b  = 4*kb128 + (c & 3);
+            const int   m  = min(j0 + j, mp - 1);
+            const float dx = xd[(size_t) b*mp + m];
+            if constexpr (type == GGML_TYPE_Q4_K) {
+                const unsigned d16 = __half_as_ushort(__float2half_rn(dx));
+                tile_y[j*sz + (c & 3)] = (int) (d16 | ((unsigned) xs[((size_t) (b / 8)*mp + m)*8 + b % 8] << 16));
+            } else {
+                tile_y[j*sz + (c & 3)] = __float_as_int(dx);
+            }
+        }
+    }
+}
+
 // has_fusion: x and x_gate are the up and gate weights.
-template <ggml_type type, int J, bool fallback, bool fixup, int prec_src1, bool has_fusion, bool soa = false>
+template <ggml_type type, int J, bool fallback, bool fixup, int prec_src1, bool has_fusion, bool soa = false, bool ximage = false>
 static __device__ __forceinline__ void mul_mat_q_process_tile(
         const char * __restrict__ x, const char * __restrict__ x_gate, const int offset_x, const int * __restrict__ y,
         const int * __restrict__ ids_dst, float * __restrict__ dst, float * __restrict__ tmp_fixup,
         const float * __restrict__ y_scale, const ggml_glu_op glu_op, const float glu_limit,
         const int stride_row_x, const int ncols_y, const int stride_col_dst,
-        const int tile_x_max_i, const int tile_y_max_j, const int kb0_start, const int kb0_stop, const int soa_kb) {
+        const int tile_x_max_i, const int tile_y_max_j, const int kb0_start, const int kb0_stop, const int soa_kb,
+        const int ximage_j0 = 0, const int ximage_mp = 0, const int ximage_k = 0) {
+    static_assert(!(ximage && has_fusion), "the fused gate/up path quantizes its own input");
     static_assert(!(fixup && has_fusion), "the fused gate/up path does not split K");
     static_assert(!(fallback && has_fusion), "the fused gate/up path needs nrows_x % 128 == 0");
 
@@ -950,7 +997,9 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
         } else {
             load_tiles(x, x_gate, tile_x, offset_x + kb0, tile_x_max_i, stride_row_x);
         }
-        {
+        if constexpr (ximage) {
+            ggml_cuda_mmq_load_tile_y_ximage<type, J, nwarps*warp_size>(y, tile_y, kb0 * qk / ne_block, ximage_j0, ximage_mp, ximage_k);
+        } else {
             const int * by0 = y + ncols_y * (kb0 * qk / ne_block) * sz;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200
             if constexpr (type == GGML_TYPE_Q8_0 && J == 128) {
@@ -979,7 +1028,9 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
 
         __syncthreads();
 
-        {
+        if constexpr (ximage) {
+            ggml_cuda_mmq_load_tile_y_ximage<type, J, nwarps*warp_size>(y, tile_y, kb0 * qk / ne_block + 1, ximage_j0, ximage_mp, ximage_k);
+        } else {
             const int * by0 = y + ncols_y * ((kb0 * qk / ne_block) * sz + sz);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200
             if constexpr (type == GGML_TYPE_Q8_0 && J == 128) {
@@ -1019,7 +1070,7 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
 
 // The mul_mat_q kernel implements "stream-k" work partitioning as described in https://arxiv.org/abs/2301.03598
 
-template <ggml_type type, int J, bool fallback, int prec_src1, bool has_fusion, bool soa = false>
+template <ggml_type type, int J, bool fallback, int prec_src1, bool has_fusion, bool soa = false, bool ximage = false>
 __launch_bounds__(ggml_cuda_mmq_get_nthreads(type, J, fallback, prec_src1), ggml_cuda_mmq_get_occupancy(type, J, fallback, prec_src1))
 static __global__ void mul_mat_q(
         const char * __restrict__ x, const char * __restrict__ x_gate, const int * __restrict__ y, const int32_t * __restrict__ ids_dst,
@@ -1134,10 +1185,11 @@ static __global__ void mul_mat_q(
         const int offset_x = fastdiv(wt, sample_ratio)*stride_sample_x + fastdiv(zt, channel_ratio)*stride_channel_x + it*I_dst*stride_row_x;
 
         constexpr bool fixup = false;
-        mul_mat_q_process_tile<type, J, fallback, fixup, prec_src1, has_fusion, soa>
-            (x, x_gate, offset_x, y + offset_y, ids_dst_shared, dst + offset_dst, tmp_fixup, y_scale_tile,
+        mul_mat_q_process_tile<type, J, fallback, fixup, prec_src1, has_fusion, soa, ximage>
+            (x, x_gate, offset_x, ximage ? y : y + offset_y, ids_dst_shared, dst + offset_dst, tmp_fixup, y_scale_tile,
              glu_op, glu_limit, stride_row_x, ncols_y, stride_col_dst,
-             tile_x_max_i, tile_y_max_j, 0, blocks_per_ne00.z, soa_kb);
+             tile_x_max_i, tile_y_max_j, 0, blocks_per_ne00.z, soa_kb,
+             offset_y / (int) (sizeof(block_q8_1_mmq)/sizeof(int)), GGML_PAD(ncols_y, 128), (int) blocks_per_ne00.z*ggml_cuda_type_traits<type>::qk);
         return;
     }
 
@@ -1228,10 +1280,11 @@ static __global__ void mul_mat_q(
         const int offset_x = fastdiv(wt, sample_ratio)*stride_sample_x + fastdiv(zt, channel_ratio)*stride_channel_x + it*I*stride_row_x;
 
         constexpr bool fixup = false; // All but (potentially) the last iterations write their data to dst rather than the fixup buffer.
-        mul_mat_q_process_tile<type, J, fallback, fixup, prec_src1, false, soa>
-            (x, x_gate, offset_x, y + offset_y, ids_dst_shared, dst + offset_dst, tmp_fixup, y_scale_tile,
+        mul_mat_q_process_tile<type, J, fallback, fixup, prec_src1, false, soa, ximage>
+            (x, x_gate, offset_x, ximage ? y : y + offset_y, ids_dst_shared, dst + offset_dst, tmp_fixup, y_scale_tile,
              glu_op, glu_limit, stride_row_x, ncols_y, stride_col_dst,
-             tile_x_max_i, tile_y_max_j, kb0_start, kb0_stop, soa_kb);
+             tile_x_max_i, tile_y_max_j, kb0_start, kb0_stop, soa_kb,
+             offset_y / (int) (sizeof(block_q8_1_mmq)/sizeof(int)), GGML_PAD(ncols_y, 128), (int) blocks_per_ne00.z*ggml_cuda_type_traits<type>::qk);
 
         kbc += blocks_per_ne00.z;
         kbc -= fastmodulo(kbc, blocks_per_ne00);
@@ -1312,10 +1365,11 @@ static __global__ void mul_mat_q(
     const int offset_x = fastdiv(wt, sample_ratio)*stride_sample_x + fastdiv(zt, channel_ratio)*stride_channel_x + it*I*stride_row_x;
 
     constexpr bool fixup = true; // Last index writes its data to fixup buffer to avoid data races with other blocks.
-    mul_mat_q_process_tile<type, J, fallback, fixup, prec_src1, false, soa>
-        (x, x_gate, offset_x, y + offset_y, ids_dst_shared, dst + offset_dst, tmp_fixup, y_scale_tile,
+    mul_mat_q_process_tile<type, J, fallback, fixup, prec_src1, false, soa, ximage>
+        (x, x_gate, offset_x, ximage ? y : y + offset_y, ids_dst_shared, dst + offset_dst, tmp_fixup, y_scale_tile,
          glu_op, glu_limit, stride_row_x, ncols_y, stride_col_dst,
-         tile_x_max_i, tile_y_max_j, kb0_start, kb0_stop, soa_kb);
+         tile_x_max_i, tile_y_max_j, kb0_start, kb0_stop, soa_kb,
+             offset_y / (int) (sizeof(block_q8_1_mmq)/sizeof(int)), GGML_PAD(ncols_y, 128), (int) blocks_per_ne00.z*ggml_cuda_type_traits<type>::qk);
 }
 
 template <ggml_type type, int J, bool fallback, int prec_src1>
@@ -1475,7 +1529,7 @@ static size_t mmq_get_nbytes_shared(const ggml_cuda_mmq_config & config, const i
     return nbs_ids + nbs_x + GGML_PAD(nbs_y, config.nthreads*sizeof(int));
 }
 
-template <ggml_type type, int J, bool fallback, int prec_src1, bool has_fusion, bool soa = false>
+template <ggml_type type, int J, bool fallback, int prec_src1, bool has_fusion, bool soa = false, bool ximage = false>
 static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream) {
     static_assert(!soa || type == GGML_TYPE_Q8_0, "only Q8_0 has an SoA loader");
     const int id = ggml_cuda_get_device();
@@ -1490,9 +1544,9 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
 
     const dim3 block_dims(warp_size, nwarps, 1);
 
-    CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q<type, J, /*fallback =*/ false, prec_src1, has_fusion, soa>), nbytes_shared);
+    CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q<type, J, /*fallback =*/ false, prec_src1, has_fusion, soa, ximage>), nbytes_shared);
     if constexpr (!has_fusion) {
-        CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q<type, J, /*fallback =*/ true, prec_src1, false, soa>), nbytes_shared);
+        CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q<type, J, /*fallback =*/ true, prec_src1, false, soa, ximage>), nbytes_shared);
     }
 
     const int I_dst = has_fusion ? config.I/2 : config.I; // Rows of dst per tile, see mul_mat_q.
@@ -1516,7 +1570,7 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
 
     if (has_fusion || !config.stream_k) {
         GGML_ASSERT(nty <= 65535); // gridDim.y limit
-        mul_mat_q<type, J, fallback, prec_src1, has_fusion, soa><<<block_nums_xy_tiling, block_dims, nbytes_shared, stream>>>
+        mul_mat_q<type, J, fallback, prec_src1, has_fusion, soa, ximage><<<block_nums_xy_tiling, block_dims, nbytes_shared, stream>>>
             (args.x, (const char *) args.fusion.gate, args.y, args.ids_dst, args.expert_bounds, args.dst, nullptr, args.y_scale, args.fusion.glu_op, args.fusion.glu_limit,
              blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
              channel_ratio_fd, nchannels_y_fd, args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
@@ -1552,7 +1606,7 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
     const dim3 block_nums_fixup(block_nums_stream_k.x, config.I/warp_size, 1);
     const dim3 block_dims_fixup(block_dims.x, block_dims.y/2, block_dims.z);
 
-    mul_mat_q<type, J, fallback, prec_src1, has_fusion, soa><<<block_nums_stream_k, block_dims, nbytes_shared, stream>>>
+    mul_mat_q<type, J, fallback, prec_src1, has_fusion, soa, ximage><<<block_nums_stream_k, block_dims, nbytes_shared, stream>>>
         (args.x, (const char *) args.fusion.gate, args.y, args.ids_dst, args.expert_bounds, args.dst, tmp_fixup.ptr, args.y_scale, args.fusion.glu_op, args.fusion.glu_limit,
          blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
          channel_ratio_fd, nchannels_y_fd, args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
@@ -1701,6 +1755,35 @@ void mul_mat_q_case(ggml_backend_cuda_context & ctx, const mmq_args & args, cuda
         mul_mat_q_switch_fusion<type, fallback, prec_src1, false>(ctx, args, stream);
     }
 }
+
+// MUL_MAT whose q8_1 input is read from the int8 GEMM X image (args.y) instead of a block_q8_1_mmq array: the J = 128
+// kernels with the y loader swapped, everything else (tiles, stream-K split, fixup) as mul_mat_q_case launches it.
+template <ggml_type type>
+void mul_mat_q_ximage_case(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream) {
+    GGML_ASSERT(!args.fusion.gate && !args.ids_dst);
+    const bool fallback = ggml_cuda_mmq_needs_fallback(args.nrows_x);
+    if constexpr (type == GGML_TYPE_Q8_0) {
+        if (args.soa_kb != 0) {
+            if (fallback) {
+                launch_mul_mat_q<type, 128, true, GGML_MMQ_PREC_Q8, false, true, true>(ctx, args, stream);
+            } else {
+                launch_mul_mat_q<type, 128, false, GGML_MMQ_PREC_Q8, false, true, true>(ctx, args, stream);
+            }
+            return;
+        }
+    }
+    if (fallback) {
+        launch_mul_mat_q<type, 128, true, GGML_MMQ_PREC_Q8, false, false, true>(ctx, args, stream);
+    } else {
+        launch_mul_mat_q<type, 128, false, GGML_MMQ_PREC_Q8, false, false, true>(ctx, args, stream);
+    }
+}
+
+#define DECL_MMQ_XIMAGE_CASE(type)                                                 \
+    template void mul_mat_q_ximage_case<type>(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream) \
+
+extern DECL_MMQ_XIMAGE_CASE(GGML_TYPE_Q4_K);
+extern DECL_MMQ_XIMAGE_CASE(GGML_TYPE_Q8_0);
 
 #define DECL_MMQ_CASE(type)                                                        \
     template void mul_mat_q_case<type, GGML_MMQ_PREC_Q8>(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream) \

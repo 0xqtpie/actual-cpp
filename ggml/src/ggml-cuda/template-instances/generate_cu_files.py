@@ -105,6 +105,8 @@ for ncols in [8, 16, 32, 64]:
 for type in TYPES_MMQ:
     with open(f"mmq-instance-{get_short_name(type)}.cu", "w") as f:
         f.write(SOURCE_MMQ.format(type=type))
+        if type in ("GGML_TYPE_Q4_K", "GGML_TYPE_Q8_0"):
+            f.write(f"DECL_MMQ_XIMAGE_CASE({type});\n")
 
 for type in range(1, 17):
     with open(f"mmf-instance-ncols_{type}.cu", "w") as f:

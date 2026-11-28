@@ -1956,8 +1956,16 @@ static __global__ void flash_attn_ext_f16(
 #endif // defined(FLASH_ATTN_AVAILABLE) && (defined(VOLTA_MMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE))
 }
 
+// Launch parameters of the mma kernel that launch_fattn's tiling decision depends on (ggml_cuda_fattn_whole_tiles).
+struct ggml_cuda_fattn_mma_launch_info {
+    int  ncols1;
+    bool async_kv_preload;
+    int  max_blocks_per_sm;
+};
+
+// With info != nullptr, fills info for this config and dst instead of launching.
 template <int DKQ, int DV, int ncols1, int ncols2>
-void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_cuda_fattn_mma_launch_info * info) {
     const ggml_tensor * KQV = dst;
     const int id = ggml_cuda_get_device();
     const int cc = ggml_cuda_info().devices[id].cc;
@@ -2027,6 +2035,18 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
     }
 
     const bool async_kv_preload = nstages == 2;
+    if (info != nullptr) {
+        // the occupancy call launch_fattn makes, once per device, config and softcap
+        static int max_blocks_per_sm[GGML_CUDA_MAX_DEVICES][2] = {};
+        int & cached = max_blocks_per_sm[id][logit_softcap != 0.0f];
+        if (cached == 0) {
+            CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&cached, fattn_kernel, warp_size_host*nwarps, nbytes_shared_total));
+        }
+        info->ncols1            = ncols1;
+        info->async_kv_preload  = async_kv_preload;
+        info->max_blocks_per_sm = cached;
+        return;
+    }
     launch_fattn<DV, ncols1, ncols2>
         (ctx, dst, fattn_kernel, nwarps, nbytes_shared_total, nbatch_fa, true, true, true, warp_size_host, async_kv_preload,
          /*skip_masked =*/ ncols2 > 1);
@@ -2035,7 +2055,8 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
 
 #define DECL_FATTN_MMA_F16_CASE(DKQ, DV, ncols1, ncols2)                          \
     template void ggml_cuda_flash_attn_ext_mma_f16_case                           \
-    <DKQ, DV, ncols1, ncols2>(ggml_backend_cuda_context & ctx, ggml_tensor * dst) \
+    <DKQ, DV, ncols1, ncols2>(ggml_backend_cuda_context & ctx, ggml_tensor * dst, \
+                              ggml_cuda_fattn_mma_launch_info * info)             \
 
 #define DECL_FATTN_MMA_F16_CASE_ALL_NCOLS2(DKQ, DV, ncols)   \
     extern DECL_FATTN_MMA_F16_CASE(DKQ, DV, (ncols)/ 1,  1); \

@@ -10114,6 +10114,83 @@ struct test_pf_norm_soa : public test_pf_fusion_exact {
     }
 };
 
+// GB10: an MMQ MUL_MAT (ns rows: 48 takes the fallback kernel, 1024 the plain one) on an activation whose fused norm
+// already wrote the int8 GEMM X image for an earlier reader reads that image instead of quantizing the activation
+// (mmq_x_hit). The twin reads a copy of the activation and quantizes it with quantize_mmq_q8_1, so a zero difference
+// proves the tiles built from the image. t = 2044 pads the image to 2048 rows and leaves the last tile ragged.
+struct test_pf_mmq_ximage : public test_pf_fusion_exact {
+    const ggml_type type;
+    const int64_t n, ns, k, t;
+    test_pf_mmq_ximage(ggml_type type, int64_t n, int64_t ns, int64_t k, int64_t t) : type(type), n(n), ns(ns), k(k), t(t) {}
+    std::string vars() override { return "pf_mmq_ximage," + VARS_TO_STR5(type, n, ns, k, t); }
+    std::pair<const char *, int64_t> cuda_fusion_runs() override { return { "mmq_x_hit", 1 }; }
+    const char * unsupported_reason(ggml_backend_t backend) override {
+        if (cuda_kq_route_counter(backend, "gb10") != 1 || cuda_fusion_counter(backend, "mmq_x_hit") < 0) {
+            return "needs the GB10 int8 GEMM X image";
+        }
+        if (const char * env = getenv("GGML_CUDA_MMQ_XIMAGE"); env != nullptr && (strcmp(env, "0") == 0 || strcmp(env, "off") == 0 || strcmp(env, "false") == 0)) {
+            return "GGML_CUDA_MMQ_XIMAGE is off";
+        }
+        if (type == GGML_TYPE_Q8_0) {
+            return soa_gemm_expected(backend, n, k, t) == 1 ? nullptr : "needs the GB10 Q8_0 SoA GEMM";
+        }
+        return q4k_path_counter(backend, "gemm") >= 0 && t >= q4k_min_ne11() ? nullptr : "needs the GB10 int8 Q4_K GEMM";
+    }
+    bool use_weight_context() override { return type == GGML_TYPE_Q8_0; }
+    ggml_tensor * build_graph(ggml_context * ctx) override { return build_graph(ctx, nullptr); }
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, t);
+        ggml_tensor * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, t);
+        ggml_tensor * w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, k);
+        ggml_context * cw = ctx_weights != nullptr ? ctx_weights : ctx;
+        ggml_tensor * wa = ggml_new_tensor_2d(cw, type, k, n);
+        ggml_tensor * ws = ggml_new_tensor_2d(cw, type, k, ns);
+        ggml_tensor * x = ggml_mul(ctx, ggml_rms_norm(ctx, ggml_add(ctx, a, b), 1e-6f), w);
+        ggml_tensor * y[2];
+        for (int c = 0; c < 2; ++c) {
+            ggml_tensor * ya = ggml_mul_mat(ctx, wa, c == 0 ? x : ggml_cont(ctx, x));
+            ggml_tensor * ys = ggml_mul_mat(ctx, ws, c == 0 ? x : ggml_cont(ctx, x));
+            y[c] = ggml_concat(ctx, ggml_scale(ctx, ya, 1.0f), ys, 0);
+        }
+        ggml_tensor * out = ggml_sub(ctx, y[0], y[1]);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
+// GB10: an activation read first by a Q6_K weight (fused f16 GEMM) and then by Q4_K weights (int8 Q4_K GEMM, and a 48-row
+// one on MMQ): the fused norm writes the f16 image and the int8 X image, so the Q4_K GEMM reads the cached X image
+// (q4k_x_hit = 1; without the second image it would quantize the activation itself). The twin reads copies.
+struct test_pf_norm_f16_q4k : public test_pf_fusion_exact {
+    const int64_t n, k, t;
+    test_pf_norm_f16_q4k(int64_t n, int64_t k, int64_t t) : n(n), k(k), t(t) {}
+    std::string vars() override { return "pf_norm_f16_q4k," + VARS_TO_STR3(n, k, t); }
+    std::pair<const char *, int64_t> cuda_fusion_runs() override { return { "q4k_x_hit", 1 }; }
+    const char * unsupported_reason(ggml_backend_t backend) override {
+        return cuda_kq_route_counter(backend, "gb10") == 1 && cuda_kq_route_counter(backend, "kqf16_on") == 1 &&
+            q4k_path_counter(backend, "gemm") >= 0 && t >= q4k_min_ne11() ? nullptr : "needs the GB10 f16 and int8 Q4_K GEMMs";
+    }
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, t);
+        ggml_tensor * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, t);
+        ggml_tensor * w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, k);
+        ggml_tensor * wa = ggml_new_tensor_2d(ctx, GGML_TYPE_Q6_K, k, n);
+        ggml_tensor * wb = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, k, n);
+        ggml_tensor * ws = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, k, 48);
+        ggml_tensor * x = ggml_mul(ctx, ggml_rms_norm(ctx, ggml_add(ctx, a, b), 1e-6f), w);
+        ggml_tensor * y[2];
+        for (int c = 0; c < 2; ++c) {
+            ggml_tensor * ya = ggml_mul_mat(ctx, wa, c == 0 ? x : ggml_cont(ctx, x));
+            ggml_tensor * yb = ggml_mul_mat(ctx, wb, c == 0 ? x : ggml_cont(ctx, x));
+            ggml_tensor * ys = ggml_mul_mat(ctx, ws, c == 0 ? x : ggml_cont(ctx, x));
+            y[c] = ggml_concat(ctx, ggml_concat(ctx, ggml_scale(ctx, ya, 1.0f), yb, 0), ys, 0);
+        }
+        ggml_tensor * out = ggml_sub(ctx, y[0], y[1]);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // Q4_K counterpart on the int8 Q4_K GEMM (GB10): ADD + RMS_NORM + MUL writes the GEMM's X image with its block-sum plane,
 // read by two plain int8 Q4_K GEMMs (ffn = false, q4k_x_hit = 2) or by the int8 Q4_K FFN arm (ffn = true, q4k_x_hit =
 // 1). The unfused twin quantizes its own copies with quantize_row_q8_x_q4g, so a zero difference proves the emitted
@@ -11609,6 +11686,66 @@ struct test_flash_attn_ext : public test_case {
     }
 
     bool grad_precise() override {
+        return true;
+    }
+};
+
+// Sets whether CUDA FLASH_ATTN_EXT may take the GB10 unpadded GQA tiles (0 no, 1 yes, -1 back to GGML_CUDA_FA_GQA_NOPAD);
+// returns the previous override, or -2 when the backend has no such hook.
+static int cuda_fa_gqa_nopad_set(ggml_backend_t backend, int mode) {
+    ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    using set_t = int (*)(int);
+    auto fn = reg ? (set_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_fa_gqa_nopad_set") : nullptr;
+    return fn ? fn(mode) : -2;
+}
+
+// Head 256 at GQA ratio 6 on GB10: post_compute_check runs the op again with the unpadded GQA tiles allowed and with
+// them off, requires byte-identical outputs, and requires the route (fattn_gqa_nopad) to be taken exactly when
+// `route` says so. The route needs whole tiles for both tilings, which launch_fattn only runs with a scanned mask
+// (a mask with one head and KV a multiple of 256), so the mask-less and KV = 2049 cases must decline it.
+struct test_flash_attn_ext_gqa_nopad : public test_flash_attn_ext {
+    const bool route;
+
+    test_flash_attn_ext_gqa_nopad(int64_t kv, int64_t nb, bool mask, int64_t n_seq, bool route)
+        : test_flash_attn_ext(256, 256, 4, {6, n_seq}, kv, nb, mask, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16),
+          route(route) {}
+
+    std::string vars() override { return test_flash_attn_ext::vars() + ",gqa_nopad_route=" + (route ? "1" : "0"); }
+
+    bool post_compute_check(ggml_backend_t backend, ggml_context * ctx, ggml_context * ctx_weights) override {
+        GGML_UNUSED(ctx_weights);
+        if (cuda_fusion_counter(backend, "fattn_gqa_nopad") < 0) {
+            return true;
+        }
+        const bool gb10 = cuda_fusion_counter(backend, "fattn_align_build") == 1;
+        ggml_tensor * out = ggml_get_tensor(ctx, "out");
+        std::vector<uint8_t> on(ggml_nbytes(out)), off(ggml_nbytes(out));
+
+        const int prev = cuda_fa_gqa_nopad_set(backend, 1);
+        const int64_t before = cuda_fusion_counter(backend, "fattn_gqa_nopad");
+        ggml_status status = ggml_backend_graph_compute(backend, gf);
+        const int64_t taken = cuda_fusion_counter(backend, "fattn_gqa_nopad") - before;
+        ggml_backend_tensor_get(out, on.data(), 0, on.size());
+        if (status == GGML_STATUS_SUCCESS) {
+            cuda_fa_gqa_nopad_set(backend, 0);
+            status = ggml_backend_graph_compute(backend, gf);
+            ggml_backend_tensor_get(out, off.data(), 0, off.size());
+        }
+        cuda_fa_gqa_nopad_set(backend, prev);
+        if (status != GGML_STATUS_SUCCESS) {
+            printf("[GQA nopad twin: compute failed] ");
+            return false;
+        }
+        const int64_t want = route && gb10 ? 1 : 0;
+        if (taken != want) {
+            printf("[unpadded GQA tiles taken %lld times, expected %lld] ", (long long) taken, (long long) want);
+            return false;
+        }
+        if (memcmp(on.data(), off.data(), on.size()) != 0) {
+            printf("[unpadded GQA tiles differ from the padded ones] ");
+            return false;
+        }
         return true;
     }
 };
@@ -15113,6 +15250,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {16, 1},  1025,  64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}));
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {16, 1}, 16384,   1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
 
+    // head 256 at GQA ratio 6 (Qwen3.5/3.8): prompt batches take the unpadded GQA tiles on GB10
+    for (int64_t nb : { 1024, 1029, 2048 }) {
+        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, 2048, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+    }
+    // the same against the padded tiles bit for bit; without a mask or with KV not a multiple of 256 launch_fattn runs
+    // Stream-K, so the route must decline
+    for (int64_t nb : { 1024, 2048 }) {
+        test_cases.emplace_back(new test_flash_attn_ext_gqa_nopad(2048, nb, true,  1, true));
+        test_cases.emplace_back(new test_flash_attn_ext_gqa_nopad(2048, nb, false, 1, false));
+        test_cases.emplace_back(new test_flash_attn_ext_gqa_nopad(2049, nb, true,  1, false));
+        test_cases.emplace_back(new test_flash_attn_ext_gqa_nopad(2048, nb, true,  2, true));
+    }
+
     // MLA shape: the V cache is a sub-view of the K cache, with quantized KV
     test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {20, 1},  113,   1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, true));
     test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {20, 1}, 1024,   1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, true));
@@ -15515,6 +15665,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_pf_norm_q4k(2048, 2048, t, false));
         test_cases.emplace_back(new test_pf_norm_q4k(2048, 2048, t, true));
         test_cases.emplace_back(new test_pf_soa_foreign_entry(2048, 2048, t));
+        test_cases.emplace_back(new test_pf_norm_f16_q4k(2048, 2048, t));
+        for (ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q8_0}) {
+            for (int64_t ns : {48, 1024}) {
+                if (ns == 1024 && t == 2048) {
+                    continue; // 1024-row weights leave MMQ at 2048 tokens
+                }
+                test_cases.emplace_back(new test_pf_mmq_ximage(type, 2048, ns, 2048, t));
+            }
+        }
     }
     for (ggml_type type_down : {GGML_TYPE_Q4_K, GGML_TYPE_Q6_K}) {
         // T = 128 and 144 tiles (plain on 48 SMs), a token tail, a reader outside the chain, and n_ff = 1024 at

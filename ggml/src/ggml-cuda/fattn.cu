@@ -5,32 +5,69 @@
 #include "fattn-vec.cuh"
 #include "fattn.cuh"
 
+#include <atomic>
+
 template <int DKQ, int DV, int ncols2>
-static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1(
+        ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_cuda_fattn_mma_launch_info * info = nullptr) {
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
     const ggml_tensor * Q = dst->src[0];
 
     if constexpr (ncols2 <= 8) {
         if (turing_mma_available(cc) && Q->ne[1] <= 8/ncols2) {
-            ggml_cuda_flash_attn_ext_mma_f16_case<DKQ, DV, 8/ncols2, ncols2>(ctx, dst);
+            ggml_cuda_flash_attn_ext_mma_f16_case<DKQ, DV, 8/ncols2, ncols2>(ctx, dst, info);
             return;
         }
     }
 
     if constexpr (ncols2 <= 16) {
         if (Q->ne[1] <= 16/ncols2) {
-            ggml_cuda_flash_attn_ext_mma_f16_case<DKQ, DV, 16/ncols2, ncols2>(ctx, dst);
+            ggml_cuda_flash_attn_ext_mma_f16_case<DKQ, DV, 16/ncols2, ncols2>(ctx, dst, info);
             return;
         }
     }
 
     if (Q->ne[1] <= 32/ncols2 || (GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) == GGML_CUDA_CC_TURING) ||
             (GGML_CUDA_CC_IS_AMD(cc) && DKQ > 256)) {
-        ggml_cuda_flash_attn_ext_mma_f16_case<DKQ, DV, 32/ncols2, ncols2>(ctx, dst);
+        ggml_cuda_flash_attn_ext_mma_f16_case<DKQ, DV, 32/ncols2, ncols2>(ctx, dst, info);
         return;
     }
 
-    ggml_cuda_flash_attn_ext_mma_f16_case<DKQ, DV, 64/ncols2, ncols2>(ctx, dst);
+    ggml_cuda_flash_attn_ext_mma_f16_case<DKQ, DV, 64/ncols2, ncols2>(ctx, dst, info);
+}
+
+// Measurement twin: GGML_CUDA_FA_GQA_NOPAD=0 (or off/false) restores the padded ncols2 = 8 tiles.
+static std::atomic<int> fattn_gqa_nopad_override{-1};
+
+int ggml_cuda_fattn_gqa_nopad_set_override(const int mode) {
+    return fattn_gqa_nopad_override.exchange(mode);
+}
+
+static bool ggml_cuda_fattn_gqa_nopad_enabled() {
+    static const bool env_enabled = ggml_cuda_env_switch("GGML_CUDA_FA_GQA_NOPAD", true);
+    const int mode = fattn_gqa_nopad_override.load(std::memory_order_relaxed);
+    return mode < 0 ? env_enabled : mode != 0;
+}
+
+// Runs the unpadded GQA tiles (ncols2 < 8) when launch_fattn runs whole tiles for them and for the padded ncols2 = 8
+// tiles; returns false without launching otherwise.
+template <int DKQ, int DV, int ncols2>
+static bool ggml_cuda_fattn_gqa_nopad_route(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_cuda_device_info::cuda_device_info & dev = ggml_cuda_info().devices[ggml_cuda_get_device()];
+    const ggml_tensor * Q    = dst->src[0];
+    const ggml_tensor * K    = dst->src[1];
+    const ggml_tensor * mask = dst->src[3];
+
+    ggml_cuda_fattn_mma_launch_info nopad  = {};
+    ggml_cuda_fattn_mma_launch_info padded = {};
+    ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<DKQ, DV, ncols2>(ctx, dst, &nopad);
+    ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<DKQ, DV, 8>(ctx, dst, &padded);
+    if (!ggml_cuda_fattn_whole_tiles(dev.cc, dev.nsm, nopad.async_kv_preload, Q, K, mask, nopad.ncols1, ncols2, nopad.max_blocks_per_sm) ||
+            !ggml_cuda_fattn_whole_tiles(dev.cc, dev.nsm, padded.async_kv_preload, Q, K, mask, padded.ncols1, 8, padded.max_blocks_per_sm)) {
+        return false;
+    }
+    ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<DKQ, DV, ncols2>(ctx, dst);
+    return true;
 }
 
 template <int DKQ, int DV>
@@ -86,6 +123,20 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2(ggml_backend_cuda_con
             return;
         } else {
             GGML_ABORT("fatal error");
+        }
+    }
+
+    // A GQA ratio of 6 packs 6 Q heads into 8 columns per K/V head with ncols2 = 8, so a quarter of the KQ and VKQ
+    // tensor work is padding. Prompt batches on GB10 take ncols2 = 2 (32 tokens x 2 heads, the same 64-column config)
+    // instead: every row runs the same arithmetic, only the padded columns go away. This is bitwise only when both
+    // tilings run whole tiles, since Stream-K would put its seams at different places.
+    if (use_gqa_opt && gqa_ratio > 4 && gqa_ratio % 8 != 0 && gqa_ratio % 2 == 0 && Q->ne[1] >= 1024 &&
+            GGML_CUDA_CC_IS_NVIDIA(cc) && cc == GGML_CUDA_CC_DGX_SPARK && ggml_cuda_fattn_gqa_nopad_enabled()) {
+        const bool taken = gqa_ratio % 4 == 0 ?
+            ggml_cuda_fattn_gqa_nopad_route<DKQ, DV, 4>(ctx, dst) : ggml_cuda_fattn_gqa_nopad_route<DKQ, DV, 2>(ctx, dst);
+        if (taken) {
+            ctx.pf_fusion_counters[GGML_CUDA_PF_FATTN_GQA_NOPAD]++;
+            return;
         }
     }
 
