@@ -77,6 +77,23 @@ bool common_fit_account_shared_host_memory(
     common_device_memory_data_vec &         memory,
     std::string &                           error);
 
+// Moving layers to CPU frees nothing when every fitted device shares host memory.
+struct common_fit_unified_check {
+    bool        unified; // every fitted device is the shared-host device
+    bool        fits;    // projected use leaves at least the margin free
+    std::string message; // refusal reason with numbers when unified && !fits
+};
+
+common_fit_unified_check common_fit_check_unified(
+    const std::vector<ggml_backend_dev_t> & devices,
+    ggml_backend_dev_t                      shared_host_device,
+    int64_t                                 projected_used,
+    int64_t                                 free,
+    int64_t                                 margin,
+    uint32_t                                n_ctx,
+    bool                                    n_ctx_user_set,
+    uint32_t                                n_seq_max);
+
 // C++ extension for callers that can identify a unique unified-memory device.
 common_params_fit_status common_fit_params_with_shared_host(
                          const char * path_model,

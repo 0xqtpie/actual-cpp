@@ -229,6 +229,33 @@ bool common_fit_account_shared_host_memory(
     return true;
 }
 
+common_fit_unified_check common_fit_check_unified(
+        const std::vector<ggml_backend_dev_t> & devices,
+        ggml_backend_dev_t                      shared_host_device,
+        int64_t                                 projected_used,
+        int64_t                                 free,
+        int64_t                                 margin,
+        uint32_t                                n_ctx,
+        bool                                    n_ctx_user_set,
+        uint32_t                                n_seq_max) {
+    common_fit_unified_check ret;
+    ret.unified = shared_host_device != nullptr && !devices.empty() &&
+        std::all_of(devices.begin(), devices.end(), [&](ggml_backend_dev_t d) { return d == shared_host_device; });
+    ret.fits = free - projected_used >= margin;
+    if (!ret.unified || ret.fits) {
+        return ret;
+    }
+    constexpr int64_t MiB = 1024*1024;
+    const int64_t deficit = projected_used + margin - free;
+    ret.message = "unified memory: need " + std::to_string(projected_used/MiB) + " MiB + " +
+        std::to_string(margin/MiB) + " MiB margin but only " + std::to_string(free/MiB) +
+        " MiB is available (short by " + std::to_string((deficit + MiB - 1)/MiB) + " MiB) at n_ctx = " +
+        std::to_string(n_ctx) + " across " + std::to_string(n_seq_max) + " slot(s); " +
+        (n_ctx_user_set ? "lower -c/--ctx-size (set by user)" : "lower --fit-ctx") +
+        " or -np/--parallel, or free memory; layers stay on the GPU because CPU offload frees no unified memory";
+    return ret;
+}
+
 static void common_params_fit_impl(
         const char * path_model, struct llama_model_params * mparams, struct llama_context_params * cparams,
         float * tensor_split, struct llama_model_tensor_buft_override * tensor_buft_overrides,
@@ -380,6 +407,7 @@ static void common_params_fit_impl(
 
     // step 2: try reducing memory use by reducing the context size
 
+    const bool n_ctx_user_set = cparams->n_ctx != 0;
     {
         int64_t global_surplus = sum_projected_free;
         if (nd == 0) {
@@ -463,6 +491,19 @@ static void common_params_fit_impl(
     }
     if (nd == 0) {
         throw common_params_fit_exception("was unable to fit model into system memory by reducing context, abort");
+    }
+
+    if (common_fit_check_unified(devs, shared_host_device, 0, 0, 0, 0, false, 0).unified) {
+        const uint32_t n_ctx_eff = cparams->n_ctx == 0 ? hp_nct : cparams->n_ctx;
+        const dmds_t dmds_now = cparams->n_ctx == 0 ? dmds_full : get_device_memory_data(mparams, cparams);
+        const common_fit_unified_check check = common_fit_check_unified(
+            devs, shared_host_device, dmds_now[0].mb.total(), dmds_now[0].free, margins[0],
+            n_ctx_eff, n_ctx_user_set, cparams->n_seq_max);
+        if (check.fits) {
+            LOG_TRC("%s: unified memory fits at n_ctx = %" PRIu32 " with all layers on the GPU\n", __func__, n_ctx_eff);
+            return;
+        }
+        throw common_params_fit_exception(check.message + ", abort");
     }
 
     if (mparams->n_gpu_layers != default_mparams.n_gpu_layers) {

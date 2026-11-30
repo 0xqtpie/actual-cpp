@@ -780,6 +780,39 @@ static void test_target_fit_accounts_shared_host_memory(testing & t) {
                    std::numeric_limits<size_t>::max(), overflow[1].model);
 }
 
+static void test_fit_unified_memory_never_trades_layers(testing & t) {
+    int gpu_marker = 0;
+    int other_marker = 0;
+    auto * gpu = reinterpret_cast<ggml_backend_dev_t>(&gpu_marker);
+    auto * other = reinterpret_cast<ggml_backend_dev_t>(&other_marker);
+    constexpr int64_t MiB = 1024*1024;
+
+    const common_fit_unified_check over = common_fit_check_unified(
+        { gpu }, gpu, 60000*MiB, 58000*MiB, 2048*MiB, 327680, true, 8);
+    t.assert_true("a lone shared-host device is unified", over.unified);
+    t.assert_true("over-budget unified plan does not fit", !over.fits);
+    t.assert_true("refusal names needed bytes", over.message.find("need 60000 MiB") != std::string::npos);
+    t.assert_true("refusal names available bytes", over.message.find("only 58000 MiB") != std::string::npos);
+    t.assert_true("refusal names the deficit", over.message.find("short by 4048 MiB") != std::string::npos);
+    t.assert_true("refusal names user context", over.message.find("-c/--ctx-size") != std::string::npos);
+    t.assert_true("refusal names slots", over.message.find("8 slot(s)") != std::string::npos);
+
+    const common_fit_unified_check auto_ctx = common_fit_check_unified(
+        { gpu }, gpu, 60000*MiB, 58000*MiB, 2048*MiB, 4096, false, 1);
+    t.assert_true("fit-chosen context points at --fit-ctx", auto_ctx.message.find("--fit-ctx") != std::string::npos);
+
+    const common_fit_unified_check ok = common_fit_check_unified(
+        { gpu }, gpu, 50000*MiB, 58000*MiB, 2048*MiB, 327680, true, 8);
+    t.assert_true("in-budget unified plan fits", ok.unified && ok.fits && ok.message.empty());
+
+    t.assert_true("discrete GPU keeps the layer-offload path",
+                  !common_fit_check_unified({ gpu }, nullptr, 60000*MiB, 58000*MiB, 2048*MiB, 327680, true, 8).unified);
+    t.assert_true("shared device plus RPC keeps the layer-offload path",
+                  !common_fit_check_unified({ other, gpu }, gpu, 60000*MiB, 58000*MiB, 2048*MiB, 327680, true, 8).unified);
+    t.assert_true("no devices is not unified",
+                  !common_fit_check_unified({}, gpu, 0, 0, 0, 0, false, 0).unified);
+}
+
 static void test_sidecar_fit_reservations_grow_monotonically(testing & t) {
     int first_marker = 0;
     int second_marker = 0;
@@ -1711,6 +1744,7 @@ int main() {
     t.test("server resume restores requested fit params", test_server_resume_restores_requested_fit_params);
     t.test("sidecar fit classifies host memory", test_sidecar_fit_classifies_host_memory);
     t.test("target fit accounts for shared host memory", test_target_fit_accounts_shared_host_memory);
+    t.test("fit never trades layers on unified memory", test_fit_unified_memory_never_trades_layers);
     t.test("sidecar fit reservations grow monotonically", test_sidecar_fit_reservations_grow_monotonically);
     t.test("MTP fit context references target context", test_mtp_fit_context_references_target_context);
     t.test("draft fit context references target context", test_draft_fit_context_references_target_context);
