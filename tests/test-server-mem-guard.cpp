@@ -1,4 +1,5 @@
 #include "server-mem-guard.h"
+#include "ggml/src/ggml-apple-memory.h"
 
 #include <cstdio>
 #include <initializer_list>
@@ -44,6 +45,28 @@ int main() {
     CHECK(avail == 0 || (avail > (16ull << 20) && avail < (64ull << 40)));
 #if defined(__linux__) || defined(__APPLE__)
     CHECK(avail > 0);
+#endif
+
+    // Activity Monitor available, 128 GB Mac with 16 KiB pages: total - (internal - purgeable) - wired - compressed
+    {
+        const uint64_t page  = 16384;
+        const uint64_t total = 128*gib/page;
+        const uint64_t pages = ggml_apple_memory_available_pages(total, 2094510, 353101, 349913, 197366);
+        CHECK(pages == total - (2094510 - 353101) - 349913 - 197366);
+        CHECK(pages*page > 93*gib && pages*page < 94*gib);
+    }
+    // 16 GB Mac under heavy compression: about 1 GiB left, and over-commitment clamps to 0 instead of wrapping
+    {
+        const uint64_t page  = 16384;
+        const uint64_t total = 16*gib/page;
+        const uint64_t pages = ggml_apple_memory_available_pages(total, 600000, 20000, 150000, 250000);
+        CHECK(pages == 68576);
+        CHECK(ggml_apple_memory_available_pages(total, 900000, 0, 150000, 250000) == 0);
+        CHECK(ggml_apple_memory_available_pages(total, 10, 20, 0, 0) == total);
+    }
+#if defined(__APPLE__)
+    CHECK(server_host_memory_available() > 0);
+    CHECK(server_phys_footprint_read().current > 0);
 #endif
 
     if (failures) {

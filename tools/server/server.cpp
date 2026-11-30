@@ -4,6 +4,7 @@
 #include "server-cors-proxy.h"
 #include "server-stream.h"
 #include "server-tools.h"
+#include "server-mem-guard.h"
 
 #include "aci-engine.h"
 #include "aci-parent.h"
@@ -18,6 +19,7 @@
 #include "llama.h"
 #include "log.h"
 #include "ggml-rpc.h"
+#include "../../src/llama-ext.h"
 
 #include <atomic>
 #include <clocale>
@@ -659,9 +661,48 @@ int llama_server(common_params & params, int argc, char ** argv) {
             const uint32_t aci_context_length = ll_ctx != nullptr ? llama_n_ctx(ll_ctx) : 0;
             const auto aci_meta = ctx_server->get_meta();
             const std::string aci_spec_mode = aci_speculative_mode(params, aci_dspark_configured, aci_dspark_status);
-            routes->aci_props = [&params, aci_meta, aci_context_length, aci_spec_mode, aci_dspark_status]() {
-                return aci_server_props_json(params, aci_meta, aci_context_length,
+            llama_memory_breakdown_data aci_planned;
+            if (ll_ctx != nullptr) {
+                for (const auto & [_, mb] : llama_get_memory_breakdown(ll_ctx)) {
+                    aci_planned.model   += mb.model;
+                    aci_planned.context += mb.context;
+                    aci_planned.compute += mb.compute;
+                }
+            }
+            const server_phys_footprint aci_footprint = server_phys_footprint_read();
+            const double mib = 1024.0*1024.0;
+            SRV_INF("memory: planned %.1f MiB (model %.1f + context %.1f + compute %.1f), phys_footprint %.1f MiB (peak %.1f MiB)\n",
+                    aci_planned.total()/mib, aci_planned.model/mib, aci_planned.context/mib, aci_planned.compute/mib,
+                    aci_footprint.current/mib, aci_footprint.lifetime_max/mib);
+            routes->aci_props = [&params, aci_meta, aci_context_length, aci_spec_mode, aci_dspark_status, aci_planned, aci_footprint]() {
+                json props = aci_server_props_json(params, aci_meta, aci_context_length,
                     aci_spec_mode, aci_dspark_status, /* decision_model */ false);
+                const server_phys_footprint now = server_phys_footprint_read();
+                json devices = json::array();
+                for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+                    ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+                    if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+                        continue;
+                    }
+                    size_t free = 0;
+                    size_t total = 0;
+                    ggml_backend_dev_memory(dev, &free, &total);
+                    devices.push_back({ { "name", ggml_backend_dev_name(dev) }, { "free", free }, { "total", total } });
+                }
+                props["memory"] = json {
+                    { "planned", {
+                        { "model",   aci_planned.model },
+                        { "context", aci_planned.context },
+                        { "compute", aci_planned.compute },
+                        { "total",   aci_planned.total() },
+                    } },
+                    { "phys_footprint_after_load", aci_footprint.current },
+                    { "phys_footprint",            now.current },
+                    { "phys_footprint_peak",       now.lifetime_max },
+                    { "host_available",            server_host_memory_available() },
+                    { "devices",                   devices },
+                };
+                return props;
             };
             server_context * aci_ctx_server = ctx_server.get();
             routes->aci_metrics = [aci_ctx_server]() {

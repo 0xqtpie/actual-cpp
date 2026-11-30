@@ -4,6 +4,7 @@
 #import "ggml-backend-impl.h"
 #import "ggml-metal-impl.h"
 #import "ggml-metal-common.h"
+#import "../ggml-apple-memory.h"
 
 #include <Foundation/Foundation.h>
 
@@ -2675,6 +2676,11 @@ void ggml_metal_device_get_memory(ggml_metal_device_t dev, size_t * free, size_t
         size_t cur = dev->mtl_device.currentAllocatedSize;
         // it's possible to allocate more than `recommendedMaxWorkingSetSize`
         *free      = *total > cur ? *total - cur : 0;
+        // the working set only counts this process; other processes compete for the same unified memory
+        const uint64_t avail = ggml_apple_memory_available();
+        if (avail > 0 && avail < *free) {
+            *free = (size_t) avail;
+        }
     } else {
         *free = 0;
         *total = 0;

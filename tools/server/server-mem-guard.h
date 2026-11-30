@@ -8,7 +8,11 @@
 #include <cstring>
 
 #if defined(__APPLE__)
-#include <mach/mach.h>
+#include "ggml/src/ggml-apple-memory.h"
+
+#include <libproc.h>
+#include <sys/resource.h>
+#include <unistd.h>
 #endif
 
 // Host memory that can still be allocated without swapping, 0 if this platform gives no reading.
@@ -28,14 +32,7 @@ inline uint64_t server_host_memory_available() {
     }
     return res;
 #elif defined(__APPLE__)
-    vm_statistics64_data_t vm;
-    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
-    vm_size_t page_size = 0;
-    if (host_page_size(mach_host_self(), &page_size) != KERN_SUCCESS ||
-        host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t) &vm, &count) != KERN_SUCCESS) {
-        return 0;
-    }
-    return ((uint64_t) vm.free_count + vm.inactive_count + vm.purgeable_count)*page_size;
+    return ggml_apple_memory_available();
 #elif defined(_WIN32)
     // the CPU device reports the available physical memory on Windows
     for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
@@ -65,4 +62,22 @@ inline uint64_t server_memory_missing(uint64_t available, uint64_t bytes, uint64
     }
     const uint64_t needed = margin + bytes;
     return needed > available ? needed - available : 0;
+}
+
+struct server_phys_footprint {
+    uint64_t current      = 0;
+    uint64_t lifetime_max = 0;
+};
+
+// The kernel's per-process memory charge (what Activity Monitor shows as Memory). Zeros where unavailable.
+inline server_phys_footprint server_phys_footprint_read() {
+    server_phys_footprint res;
+#if defined(__APPLE__)
+    rusage_info_v6 ri;
+    if (proc_pid_rusage(getpid(), RUSAGE_INFO_V6, (rusage_info_t *) &ri) == 0) {
+        res.current      = ri.ri_phys_footprint;
+        res.lifetime_max = ri.ri_lifetime_max_phys_footprint;
+    }
+#endif
+    return res;
 }
