@@ -1596,6 +1596,21 @@ static common_chat_params common_chat_params_init_qwen3_coder(const common_chat_
         "</tool_call>",
     };
 
+    // Compact reasoning: "<think>" + reasoning + "</think>" + content with no separators (Qwen4), unlike the
+    // "<think>\n...\n</think>\n\n" of Qwen3.5. The template shows it when thinking is turned off.
+    bool compact_think = false;
+    if (supports_reasoning) {
+        autoparser::generation_params probe;
+        probe.messages              = json::array({ { { "role", "user" }, { "content", "x" } } });
+        probe.add_generation_prompt = true;
+        probe.enable_thinking       = false;
+        try {
+            compact_think = string_ends_with(common_chat_template_generation_prompt(tmpl, probe), "<think></think>");
+        } catch (const std::exception &) {
+            // a template that cannot render without thinking keeps the default layout
+        }
+    }
+
     if (supports_reasoning) {
         data.thinking_start_tag = "<think>";
         // Support both </think> and <tool_call> as reasoning end sequences.
@@ -1608,6 +1623,7 @@ static common_chat_params common_chat_params_init_qwen3_coder(const common_chat_
         { COMMON_CHAT_ROLE_ASSISTANT, "<|im_start|>assistant"             },
         { COMMON_CHAT_ROLE_TOOL,      "<|im_start|>user\n<tool_response>" }, // Qwen3-Coder, Qwen3.5, Nemotron Nano 3
         { COMMON_CHAT_ROLE_TOOL,      "<|im_start|>tool_response"         }, // StepFun-3.5-Flash
+        { COMMON_CHAT_ROLE_TOOL,      "<|im_start|>tool\n"                }, // Qwen4
         { COMMON_CHAT_ROLE_USER,      "<|im_start|>user"                  },
         { COMMON_CHAT_ROLE_SYSTEM,    "<|im_start|>system"                },
     };
@@ -1622,9 +1638,9 @@ static common_chat_params common_chat_params_init_qwen3_coder(const common_chat_
 
         data.generation_prompt = GEN_PREFIX;
         if (supports_reasoning) {
-            data.generation_prompt += "<think>\n" + msg.reasoning_content;
+            data.generation_prompt += (compact_think ? "<think>" : "<think>\n") + msg.reasoning_content;
             if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
-                data.generation_prompt += "\n</think>\n\n";
+                data.generation_prompt += compact_think ? "</think>" : "\n</think>\n\n";
             }
         }
         if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {

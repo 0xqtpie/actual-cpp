@@ -1100,6 +1100,14 @@ json oaicompat_chat_params_parse(
         throw std::invalid_argument("invalid type for \"enable_thinking\" (expected boolean, got string)");
     }
 
+    // Parse the OAI "reasoning_effort" field; "none" (or "off") disables reasoning.
+    if (body.contains("reasoning_effort")) {
+        const auto reasoning_effort = json_value(body, "reasoning_effort", std::string(""));
+        if (reasoning_effort == "none" || reasoning_effort == "off") {
+            inputs.enable_thinking = false;
+        }
+    }
+
     inputs.force_pure_content = opt.force_pure_content;
 
     // Apply chat template to the list of messages
