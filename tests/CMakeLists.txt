@@ -146,7 +146,7 @@ if (TARGET toks)
     llama_build(test-tokenizer-toks.cpp)
 
     set(TOKS_CHALLENGE      ${CMAKE_CURRENT_SOURCE_DIR}/toks-challenge-v1)
-    set(TOKS_CHALLENGE_ROOT 1ddd9b6a93eb45dccab0e027174754c7be73a8b998285b799d13dffa7e1488d6)
+    set(TOKS_CHALLENGE_ROOT 24b004d1e11e4c70380ab601c7f69a0c843820ed3ed8d661797dfbe7b16ce81b)
 
     # an extra argument is a chunk size: the same expectations with every text over it encoded in parts
     function(llama_test_toks family vocab vocab_sha256 expect)
@@ -180,7 +180,7 @@ if (TARGET toks)
 
     # the families added after the v1 challenge was frozen (tests/toks-challenge-families/README.md)
     set(TOKS_CHALLENGE_NEW   ${CMAKE_CURRENT_SOURCE_DIR}/toks-challenge-families)
-    set(TOKS_CHALLENGE_NEW_ROOT 8a4443d865d8c75fb6c8de6bd3896b2e7753704c50c00a0b1f9c68a9dcfeb783)
+    set(TOKS_CHALLENGE_NEW_ROOT e2afc263aaac5484ecd03179b07423924a948294c3a3929d5c73e1c5c7b6892c)
 
     # an extra argument is a mode other than toks (native-fails) or a chunk size: the same expectations with every text
     # over it encoded in parts
@@ -223,7 +223,7 @@ if (TARGET toks)
 
     # the vocabs added by the families-2 challenge (tests/toks-challenge-families-2/README.md)
     set(TOKS_CHALLENGE_NEW2      ${CMAKE_CURRENT_SOURCE_DIR}/toks-challenge-families-2)
-    set(TOKS_CHALLENGE_NEW2_ROOT 9162df95dfd7a9864e471ce6a9203deccde21868568cab2c23671fed2709b18d)
+    set(TOKS_CHALLENGE_NEW2_ROOT 1c0f7335beba11902a77dba3028fde914410863db058bb69e6dff89e197ecf03)
 
     function(llama_test_toks_new2 family vocab vocab_sha256)
         set(TEST_NAME test-tokenizer-toks-${family})
@@ -264,7 +264,7 @@ if (TARGET toks)
             set(LAYA_EXPECT toks)
         endif()
         add_test(NAME test-tokenizer-toks-laya-${expect} COMMAND ${CMAKE_COMMAND}
-            -DDIR=${TOKS_CHALLENGE_LAYA} -DROOT=c48b8b85585620bbfd7aa8ef583da3bffc834503f793da8f7e4f45427b619909
+            -DDIR=${TOKS_CHALLENGE_LAYA} -DROOT=f9ecaa686feda3f77891311d5fac93f78c26ba783547cd0fd048f1d66f49fe2a
             -DGGUF=${PROJECT_SOURCE_DIR}/models/ggml-vocab-laya-multilingual.gguf -DGGUF_SHA256=4ee171ade2cc590dfb6c8a65beec5f7c0a425a730568ac08a01e8300bdc22fab
             -DFAMILY=laya -DEXPECT=${LAYA_EXPECT} -DBIN=$<TARGET_FILE:test-tokenizer-toks>
             -P ${TOKS_CHALLENGE_LAYA}/check.cmake)
