@@ -1,0 +1,29 @@
+name: Stale pull requests
+
+on:
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  pull-requests: write
+  issues: write
+
+jobs:
+  stale:
+    if: github.repository == 'actual-computer/actual-cpp'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/stale@v9
+        with:
+          days-before-issue-stale: -1
+          days-before-issue-close: -1
+          days-before-pr-stale: 30
+          days-before-pr-close: 14
+          stale-pr-label: stale
+          exempt-pr-labels: salvage-candidate
+          stale-pr-message: >
+            This pull request has had no activity for 30 days. It will be closed in 14 days unless it is updated.
+            Pull requests with the evidence described in CONTRIBUTING.md are the ones we are able to pick up.
+          close-pr-message: >
+            Closed for inactivity. You are welcome to reopen it with updated evidence.
