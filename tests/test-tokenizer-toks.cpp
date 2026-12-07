@@ -1,4 +1,4 @@
-// Judges llama_tokenize against a frozen toks challenge (tests/toks-challenge/README.md).
+// Judges llama_tokenize against a frozen toks challenge (tests/toks-fixtures/v1/README.md).
 //
 // usage: test-tokenizer-toks <challenge dir> <family> <vocab gguf> <toks|native-fails>
 //

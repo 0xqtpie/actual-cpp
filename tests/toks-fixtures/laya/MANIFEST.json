@@ -1,0 +1,196 @@
+{
+ "challenge": "aci-cpp-toks-laya",
+ "created_utc": "2026-10-17T01:14:52Z",
+ "derived_from": {
+  "corpora": {
+   "toks-challenge-v1": {
+    "corpus_sha256": "72d9a195b9ddffb7b25c2a7eb4f27accca1419264bddc8aca6b8effd88c061dd",
+    "root": "d3d02618f83ce31afb0a9ceb48f8ad5f9bca9d8a5619413c08efd6bbf31eb37f"
+   },
+   "toks-challenge-families": {
+    "corpus_sha256": "ea013d107fac0b026cd80e26ef35eabdd8431da511d20b4b51a2cb6de2e6f59b",
+    "root": "e2afc263aaac5484ecd03179b07423924a948294c3a3929d5c73e1c5c7b6892c"
+   }
+  },
+  "texts": 174,
+  "public_only": {
+   "source_revisions": {
+    "toks": "7bdb41a6dfa14961489ea8a188e949adcf1c877a",
+    "upstream": "8b8de44c287ae2390adbb7a6d7e251f514602c43"
+   },
+   "public_source_texts": 58,
+   "synthetic_texts": 116,
+   "dropped_unverified_source_texts": 38,
+   "dropped_forbidden_term_texts": 1,
+   "selection": "Exact byte matches in the named public revisions, plus existing seeded multi-script and synthetic probes. Other source excerpts and all flagged strings were dropped without changing any retained expected ids."
+  }
+ },
+ "reference": {
+  "engine": "huggingface tokenizers",
+  "version": "0.23.2"
+ },
+ "generator": {
+  "script": "make_aci_challenge.py",
+  "sha256": "bb51037e3c45711b80fc6fec109d4cfc798e2d9e90ef3b4c0b616ad4a3a0c74a"
+ },
+ "modes": {
+  "plain": [
+   false,
+   true
+  ],
+  "nonspecial": [
+   false,
+   false
+  ],
+  "llama_default": [
+   true,
+   true
+  ]
+ },
+ "rules": {
+  "R2-gguf-special-labels": "llama_tokenize(parse_special=false) matches only USER_DEFINED added tokens; expected ids are hf tokenizers 0.23.2 with each added token's special flag set from the GGUF token type as llama-vocab resolves it (CONTROL/UNKNOWN special, USER_DEFINED not, the gpt-oss tokens forced USER_DEFINED), encode_special_tokens=True",
+  "R1-llama-bos-eos": "llama_tokenize(add_special=true) adds BOS/EOS per the GGUF's add_bos/add_eos instead of the hf post-processor; expected ids are the plain hf ids wrapped accordingly"
+ },
+ "allowlist": "the two rules above, each frozen as its own expected ids; any other difference fails",
+ "corpus": {
+  "file": "corpus.bin",
+  "sha256": "8e14766ba8f075a1ff6bce767996919378f03b21667560e9b64b759b97b08372"
+ },
+ "families": [
+  {
+   "name": "laya",
+   "pre": "modern-bert",
+   "gguf": "ggml-vocab-laya-multilingual.gguf",
+   "gguf_sha256": "4ee171ade2cc590dfb6c8a65beec5f7c0a425a730568ac08a01e8300bdc22fab",
+   "hf_tokenizer_sha256": "609d8f4c067cd3950f88594c5a802616cea245823836ef5848ee4fc40aab5b6f",
+   "expected": {
+    "plain": {
+     "file": "expected/laya_plain.bin",
+     "sha256": "40a33880a655ee008b533c0c0369cd594a139be4749912711c9c01469b44c3d8"
+    },
+    "nonspecial": {
+     "file": "expected/laya_nonspecial.bin",
+     "sha256": "284108cf7fa3f00da9c6150c22cb924d66b688b4b2a6714fca47f646589d6c03"
+    },
+    "llama_default": {
+     "file": "expected/laya_llama_default.bin",
+     "sha256": "c018a3fc1b42553392d1f08c9ce7db8b33ec39202d7939a6b51fe20406159929"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": [
+      "<2mass>",
+      "[@BOS@]",
+      "<unused0>",
+      "<unused1>",
+      "<unused2>",
+      "<unused3>",
+      "<unused4>",
+      "<unused5>",
+      "<unused6>",
+      "<unused7>",
+      "<unused8>",
+      "<unused9>",
+      "<unused10>",
+      "<unused11>",
+      "<unused12>",
+      "<unused13>",
+      "<unused14>",
+      "<unused15>",
+      "<unused16>",
+      "<unused17>",
+      "<unused18>",
+      "<unused19>",
+      "<unused20>",
+      "<unused21>",
+      "<unused22>",
+      "<unused23>",
+      "<unused24>",
+      "<unused25>",
+      "<unused26>",
+      "<unused27>",
+      "<unused28>",
+      "<unused29>",
+      "<unused30>",
+      "<unused31>",
+      "<unused32>",
+      "<unused33>",
+      "<unused34>",
+      "<unused35>",
+      "<unused36>",
+      "<unused37>",
+      "<unused38>",
+      "<unused39>",
+      "<unused40>",
+      "<unused41>",
+      "<unused42>",
+      "<unused43>",
+      "<unused44>",
+      "<unused45>",
+      "<unused46>",
+      "<unused47>",
+      "<unused48>",
+      "<unused49>",
+      "<unused50>",
+      "<unused51>",
+      "<unused52>",
+      "<unused53>",
+      "<unused54>",
+      "<unused55>",
+      "<unused56>",
+      "<unused57>",
+      "<unused58>",
+      "<unused59>",
+      "<unused60>",
+      "<unused61>",
+      "<unused62>",
+      "<unused63>",
+      "<unused64>",
+      "<unused65>",
+      "<unused66>",
+      "<unused67>",
+      "<unused68>",
+      "<unused69>",
+      "<unused70>",
+      "<unused71>",
+      "<unused72>",
+      "<unused73>",
+      "<unused74>",
+      "<unused75>",
+      "<unused76>",
+      "<unused77>",
+      "<unused78>",
+      "<unused79>",
+      "<unused80>",
+      "<unused81>",
+      "<unused82>",
+      "<unused83>",
+      "<unused84>",
+      "<unused85>",
+      "<unused86>",
+      "<unused87>",
+      "<unused88>",
+      "<unused89>",
+      "<unused90>",
+      "<unused91>",
+      "<unused92>",
+      "<unused93>",
+      "<unused94>",
+      "<unused95>",
+      "<unused96>",
+      "<unused97>",
+      "<unused98>",
+      "<unused99>"
+     ]
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": true,
+     "add_eos": true
+    }
+   }
+  }
+ ]
+}
