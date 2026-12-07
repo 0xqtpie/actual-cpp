@@ -1235,7 +1235,8 @@ struct llm_graph_context {
             ggml_tensor * v_mla,   // [n_embd_head_v_mla, n_embd_head_v, n_head_v]
                   float   kq_scale,
                     int   il,
-            ggml_tensor * kv_streams = nullptr) const; // I32 [n_stream], see ggml_flash_attn_ext_set_kv_streams
+            ggml_tensor * kv_streams = nullptr, // I32 [n_stream], see ggml_flash_attn_ext_set_kv_streams
+            ggml_tensor * kv_rows = nullptr) const; // I32 [n_kv, n_stream], K/V shared by all streams
 
     llm_graph_input_attn_no_cache * build_attn_inp_no_cache() const;
 

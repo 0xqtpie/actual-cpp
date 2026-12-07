@@ -520,6 +520,16 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         }
     }
 
+    if (dst->src[5]) {
+        const ggml_tensor * rows = dst->src[5];
+        float logit_softcap = 0.0f;
+        memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
+        const bool vec_rows = rows->ne[0] % FATTN_KQ_STRIDE == 0 && Q->ne[1] == 1 && logit_softcap == 0.0f &&
+            (Q->ne[0] == 64 || Q->ne[0] == 128 || Q->ne[0] == 256) && K->type != GGML_TYPE_F32 && V->type != GGML_TYPE_F32;
+        return vec_rows && mask && GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc) ?
+            BEST_FATTN_KERNEL_VEC : BEST_FATTN_KERNEL_NONE;
+    }
+
     // For small batch sizes the vector kernel may be preferable over the kernels optimized for large batch sizes:
     // 192 satisfies % 64 == 0 but has no vec instance (DKQ != DV); force it onto the MMA path.
     const bool can_use_vector_kernel = Q->ne[0] <= 256 && Q->ne[0] % 64 == 0 && Q->ne[0] != 192 && K->ne[1] % FATTN_KQ_STRIDE == 0;

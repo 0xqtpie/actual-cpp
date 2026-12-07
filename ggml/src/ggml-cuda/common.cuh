@@ -1487,6 +1487,7 @@ enum ggml_cuda_pf_counter {
     GGML_CUDA_PF_FATTN_ALIGN,         // a Stream-K FLASH_ATTN_EXT launch gave every output tile the same number of blocks (DGX Spark)
     GGML_CUDA_PF_MMQ_X_HIT,           // an MMQ MUL_MAT read the int8 GEMM X image instead of quantizing its input
     GGML_CUDA_PF_FATTN_GQA_NOPAD,     // a FLASH_ATTN_EXT launch took the unpadded GQA tiles (DGX Spark)
+    GGML_CUDA_PF_RMS_SIGMOID_GATE,
     GGML_CUDA_PF_COUNT,
 };
 

@@ -160,6 +160,57 @@ static __global__ void rms_norm_f32(const float * x,
     }
 }
 
+template <int block_size>
+static __global__ void rms_norm_sigmoid_gate_f32(
+        const float * x,
+        const float * weight,
+        const float * gate,
+        float * dst,
+        const int ncols,
+        const int64_t stride_row,
+        const int64_t stride_channel,
+        const int64_t stride_sample,
+        const int64_t weight_stride_row,
+        const int64_t weight_stride_channel,
+        const int64_t weight_stride_sample,
+        const uint3 weight_ncols_packed,
+        const uint3 weight_nrows_packed,
+        const uint3 weight_nchannels_packed,
+        const uint3 weight_nsamples_packed,
+        const float eps) {
+    ggml_cuda_pdl_lc();
+    const int nrows = gridDim.x;
+    const int nchannels = gridDim.y;
+    const int row = blockIdx.x;
+    const int channel = blockIdx.y;
+    const int sample = blockIdx.z;
+    const int tid = threadIdx.x;
+
+    x += sample*stride_sample + channel*stride_channel + row*stride_row;
+    const int64_t offset = ((int64_t(sample)*nchannels + channel)*nrows + row)*ncols;
+    gate += offset;
+    dst += offset;
+    weight += fastmodulo(sample, weight_nsamples_packed)*weight_stride_sample +
+              fastmodulo(channel, weight_nchannels_packed)*weight_stride_channel +
+              fastmodulo(row, weight_nrows_packed)*weight_stride_row;
+
+    float tmp = 0.0f;
+    ggml_cuda_pdl_sync();
+    for (int col = tid; col < ncols; col += block_size) {
+        const float xi = x[col];
+        tmp += xi*xi;
+    }
+
+    extern __shared__ float s_sum_gate[];
+    tmp = block_reduce<block_reduce_method::SUM, block_size>(tmp, s_sum_gate);
+    const float scale = rsqrtf(tmp/ncols + eps);
+    for (int col = tid; col < ncols; col += block_size) {
+        const int weight_col = fastmodulo(col, weight_ncols_packed);
+        const float normalized = scale*x[col]*weight[weight_col];
+        dst[col] = (1.0f/(1.0f + expf(-gate[col])))*normalized;
+    }
+}
+
 // EMIT: also write the output as a MUL_MAT input image (ggml_cuda_norm_emit); for NORM_EMIT_SOA_Q8 each warp holds
 // one 32-element block (emit.k % 32 == 0 and every row starts at a multiple of 128)
 template <int EMIT = NORM_EMIT_NONE>
@@ -216,6 +267,37 @@ void ggml_cuda_op_rms_norm_silu_gate(ggml_backend_cuda_context & ctx, const ggml
         case NORM_EMIT_F16:    launch(rms_norm_silu_gate_128<NORM_EMIT_F16>);    break;
         case NORM_EMIT_SOA_Q8: launch(rms_norm_silu_gate_128<NORM_EMIT_SOA_Q8>); break;
         default:               launch(rms_norm_silu_gate_128<>);                 break;
+    }
+}
+
+void ggml_cuda_op_rms_norm_sigmoid_gate(ggml_backend_cuda_context & ctx,
+                                     const ggml_tensor * norm,
+                                     const ggml_tensor * weighted,
+                                     const ggml_tensor * gate,
+                                     ggml_tensor * dst) {
+    const ggml_tensor * x = norm->src[0];
+    const ggml_tensor * weight = weighted->src[0] == norm ? weighted->src[1] : weighted->src[0];
+    const int ncols = x->ne[0];
+    const int nrows = x->ne[1];
+    const int nchannels = x->ne[2];
+    const int nsamples = x->ne[3];
+    const dim3 blocks(nrows, nchannels, nsamples);
+    const float eps = ggml_get_op_params_f32(norm, 0);
+    const ggml_cuda_kernel_launch_params params_256 = {blocks, dim3(256), 32*sizeof(float), ctx.stream()};
+    const ggml_cuda_kernel_launch_params params_1024 = {blocks, dim3(1024), 32*sizeof(float), ctx.stream()};
+    auto launch = [&](auto kernel, const ggml_cuda_kernel_launch_params & params) {
+        ggml_cuda_kernel_launch(kernel, params,
+            static_cast<const float *>(x->data), static_cast<const float *>(weight->data),
+            static_cast<const float *>(gate->data), static_cast<float *>(dst->data), ncols,
+            x->nb[1]/sizeof(float), x->nb[2]/sizeof(float), x->nb[3]/sizeof(float),
+            weight->nb[1]/sizeof(float), weight->nb[2]/sizeof(float), weight->nb[3]/sizeof(float),
+            init_fastdiv_values(weight->ne[0]), init_fastdiv_values(weight->ne[1]),
+            init_fastdiv_values(weight->ne[2]), init_fastdiv_values(weight->ne[3]), eps);
+    };
+    if (ncols < 1024) {
+        launch(rms_norm_sigmoid_gate_f32<256>, params_256);
+    } else {
+        launch(rms_norm_sigmoid_gate_f32<1024>, params_1024);
     }
 }
 

@@ -2220,6 +2220,7 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * w_down,
                     ggml_tensor * w_up,
                     ggml_tensor * w_inject,
+                    ggml_tensor * w_down_inject, // [w_down | w_inject] in one weight, can be null
                     ggml_tensor ** inject,
                             int   il);
 
@@ -2244,6 +2245,7 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * k_cur,
                     ggml_tensor * v_cur,
                     ggml_tensor * top_k,
+                    ggml_tensor * sel_mask,
                           float   kq_scale,
                             int   il);
 
@@ -2253,6 +2255,7 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * cur,
                     ggml_tensor * inp_pos,
                             int * sections,
+                    ggml_tensor ** sel_mask,
                             int   il);
 
         ggml_tensor * build_layer_attn_linear(
@@ -2293,6 +2296,8 @@ struct llama_model_qwen4exp : public llama_model_base {
         std::pair<ggml_tensor *, ggml_tensor *> build_qkvz(
                     ggml_tensor * input,
                             int   il);
+
+        llm_graph_input_i * qsa_input = nullptr;
 
         const llama_model & model;
     };

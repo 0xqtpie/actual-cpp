@@ -578,6 +578,9 @@ void llama_memory_hybrid_idx_context::set_input_qsa(
         ggml_tensor * blk_cells,
         ggml_tensor * blk_pos,
         ggml_tensor * bias,
+        ggml_tensor * pool_bias,
+        ggml_tensor * tail_cells,
+        ggml_tensor * tail_mask,
         const llama_ubatch * ubatch,
         uint32_t ratio) const {
     GGML_ASSERT(ratio > 0);
@@ -597,7 +600,13 @@ void llama_memory_hybrid_idx_context::set_input_qsa(
     int32_t * dst_cell_blk  = (int32_t *) cell_blk->data;
     int32_t * dst_blk_cells = (int32_t *) blk_cells->data;
     int32_t * dst_blk_pos   = (int32_t *) blk_pos->data;
-    float   * dst_bias      = (float   *) bias->data;
+    float   * dst_bias       = (float   *) bias->data;
+    float   * dst_pool_bias  = (float   *) pool_bias->data;
+    int32_t * dst_tail_cells = (int32_t *) tail_cells->data;
+    float   * dst_tail_mask  = (float   *) tail_mask->data;
+
+    std::fill(dst_tail_cells, dst_tail_cells + n_tokens*(r - 1), -1);
+    std::fill(dst_tail_mask,  dst_tail_mask  + n_tokens*(r - 1), -INFINITY);
 
     // block b covers [b*ratio, (b+1)*ratio), so its first token is at b*ratio
     // all mrope sections carry it: exact for text, approximate for images
@@ -659,7 +668,18 @@ void llama_memory_hybrid_idx_context::set_input_qsa(
             // the tail is an incomplete block and is always visible, as in the reference
             const llama_pos tail_start = (q + 1)/r*r;
 
-            float * cur_bias = dst_bias + i*n_kv;
+            float * cur_bias      = dst_bias      + i*n_kv;
+            float * cur_pool_bias = dst_pool_bias + i*n_blocks;
+
+            for (int64_t b = 0; b < n_blocks; ++b) {
+                cur_pool_bias[b] = -INFINITY;
+                if (filled[b] == r) {
+                    const int32_t j = cur_blk_cells[b*r];
+                    if (!cells.is_empty(j) && cells.seq_has(j, seq_id) && cells.pos_get(j) <= q) {
+                        cur_pool_bias[b] = 0.0f;
+                    }
+                }
+            }
 
             for (int64_t j = 0; j < n_kv; ++j) {
                 float v = -INFINITY;
@@ -667,6 +687,12 @@ void llama_memory_hybrid_idx_context::set_input_qsa(
                 if (!cells.is_empty(j) && cells.seq_has(j, seq_id) && cells.pos_get(j) <= q) {
                     // finite, so it can never meet a -inf and produce a nan
                     v = cells.pos_get(j) >= tail_start ? 1e9f : (blk_of[j] < 0 ? -INFINITY : 0.0f);
+                    if (cells.pos_get(j) >= tail_start) {
+                        const int64_t t = cells.pos_get(j) - tail_start;
+                        GGML_ASSERT(t >= 0 && t < r - 1);
+                        dst_tail_cells[i*(r - 1) + t] = (int32_t) j;
+                        dst_tail_mask [i*(r - 1) + t] = 0.0f;
+                    }
                 }
 
                 cur_bias[j] = v;

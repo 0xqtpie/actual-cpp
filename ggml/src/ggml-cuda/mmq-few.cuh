@@ -29,4 +29,8 @@ bool ggml_cuda_mmq_few_routed(ggml_type type, int cc, int64_t ne00, int64_t ne01
 // routed and supported: a mat-mul the kernel declines keeps its MMVQ or MMQ path
 bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, int cc);
 
-void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
+// MUL_MAT_ID routed and supported, with the destination checked separately from the plain-matmul overload above.
+bool ggml_cuda_should_use_mmq_few_id(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids,
+    const ggml_tensor * dst, int cc);
+
+void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst);

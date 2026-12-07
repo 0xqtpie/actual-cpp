@@ -2900,8 +2900,9 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
         case GGML_OP_ROLL:
             return ggml_is_contiguous(op->src[0]);
         case GGML_OP_FLASH_ATTN_EXT:
-            // K/V streams picked by index (ggml_flash_attn_ext_set_kv_streams) are not implemented
-            if (op->src[6] != NULL) {
+            // Sparse K/V row lists (ggml_flash_attn_ext_rows) and indexed K/V streams
+            // (ggml_flash_attn_ext_set_kv_streams) are not implemented on Metal.
+            if (op->src[5] != NULL || op->src[6] != NULL) {
                 return false;
             }
             // for new head sizes, add checks here
@@ -2991,13 +2992,16 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 op->type         == GGML_TYPE_F32 &&
                 op->src[0]->ne[1] == 4 &&
                 op->src[1]->ne[0] == 4 &&
+                op->src[1]->ne[2] == 1 &&
                 ggml_is_contiguous_rows(op->src[0]) &&
                 ggml_is_contiguous_rows(op->src[1]);
         case GGML_OP_DSV4_HC_POST:
-            return has_simdgroup_reduction &&
+            return ggml_get_op_params_f32(op, 1) == 0.0f &&
+                has_simdgroup_reduction &&
                 op->src[0]->type == GGML_TYPE_F32 &&
                 op->src[1]->type == GGML_TYPE_F32 &&
                 op->src[2]->type == GGML_TYPE_F32 &&
+                op->src[3] != NULL &&
                 op->src[3]->type == GGML_TYPE_F32 &&
                 op->type         == GGML_TYPE_F32 &&
                 op->src[1]->ne[1] == 4 &&

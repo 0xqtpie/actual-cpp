@@ -1137,6 +1137,11 @@ void launch_fattn(
 
     // sequence i reads K and V at index kv_streams[i] of dimension 3, which can lie outside of the views
     const ggml_tensor * kv_streams = dst->src[6];
+    const ggml_tensor * kv_rows    = dst->src[5];
+
+    // with kv_rows the kernel iterates over the mask columns
+    const int64_t n_kv = kv_rows ? kv_rows->ne[0] : K->ne[1];
+    GGML_ASSERT(!kv_rows || !skip_masked);
     GGML_ASSERT(!kv_streams || (K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16));
 
     ggml_tensor * KQV = dst;
@@ -1244,7 +1249,7 @@ void launch_fattn(
     const int ntiles_dst   = ggml_cuda_fattn_ntiles_dst(Q, K, ncols1, ncols2);
 
     // Optional optimization where the mask is scanned to determine whether part of the calculation can be skipped.
-    const bool scan_mask = ggml_cuda_fattn_scan_mask(Q, K, mask);
+    const bool scan_mask = !kv_rows && ggml_cuda_fattn_scan_mask(Q, K, mask);
     // The chunk skip is read by the mma kernel only (the one launch_fattn caller that sets async_kv_preload or
     // ncols2 > 1 on the mma path passes skip_masked). It is worth its scan once the cache spans several chunks.
     uint32_t * KV_act_ptr = nullptr;
@@ -1324,13 +1329,19 @@ void launch_fattn(
         CUDA_CHECK(cudaGetLastError());
     }
 
+    // K/V are shared by all slices when read through kv_rows.
+    if (kv_rows) {
+        nb13 = 0;
+        nb23 = 0;
+    }
+
     const dim3 block_dim(warp_size, nwarps, 1);
     int max_blocks_per_sm = 1; // Max. number of active blocks limited by occupancy.
     CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&max_blocks_per_sm, fattn_kernel, block_dim.x * block_dim.y * block_dim.z, nbytes_shared));
     GGML_ASSERT(max_blocks_per_sm > 0);
     int parallel_blocks = max_blocks_per_sm;
 
-    const int ntiles_KV = (K->ne[1] + nbatch_fa - 1) / nbatch_fa; // Max. number of parallel blocks limited by KV cache length.
+    const int ntiles_KV = (n_kv + nbatch_fa - 1) / nbatch_fa; // Max. number of parallel blocks limited by KV cache length.
 
     dim3 blocks_num;
     if (stream_k) {
@@ -1445,11 +1456,11 @@ void launch_fattn(
         mask ? ((const char *) mask->data) : nullptr,
         sinks ? ((const char *) sinks->data) : nullptr,
         KV_max.ptr,
-        KV_act_ptr,
+        kv_rows ? (const uint32_t *) kv_rows->data : KV_act_ptr,
         !stream_k && parallel_blocks > 1 ? dst_tmp.ptr : (float *) KQV->data, dst_tmp_meta.ptr,
         scale, max_bias, m0, m1, n_head_log2, logit_softcap,
         Q->ne[0], ne01,     Q->ne[2], Q->ne[3], Q->nb[1], Q->nb[2], Q->nb[3],
-        K->ne[0], K->ne[1], K->ne[2], K->ne[3], nb11, nb12, nb13,
+        K->ne[0], n_kv, K->ne[2], K->ne[3], nb11, nb12, nb13,
         nb21, nb22, nb23,
         mask ? mask->ne[1] : 0, mask ? mask->ne[2] : 0, mask ? mask->ne[3] : 0,
         mask ? mask->nb[1] : 0, mask ? mask->nb[2] : 0, mask ? mask->nb[3] : 0,
