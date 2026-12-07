@@ -14,14 +14,14 @@ jobs:
     if: github.repository == 'actual-computer/actual-cpp'
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/stale@v9
+      - uses: actions/stale@5bef64f19d7facfb25b37b414482c7164d639639 # v9.1.0
         with:
           days-before-issue-stale: -1
           days-before-issue-close: -1
           days-before-pr-stale: 30
           days-before-pr-close: 14
           stale-pr-label: stale
-          exempt-pr-labels: salvage-candidate
+          exempt-pr-labels: salvage-candidate,release
           stale-pr-message: >
             This pull request has had no activity for 30 days. It will be closed in 14 days unless it is updated.
             Pull requests with the evidence described in CONTRIBUTING.md are the ones we are able to pick up.

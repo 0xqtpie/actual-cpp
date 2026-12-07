@@ -11,12 +11,20 @@ permissions:
   pull-requests: write
   issues: write
 
+concurrency:
+  group: pr-evidence-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
 jobs:
   evidence:
-    if: github.repository == 'actual-computer/actual-cpp'
+    # Release PRs come from the maintainers' export, not from contributors.
+    if: >-
+      github.repository == 'actual-computer/actual-cpp' &&
+      !(github.event.pull_request.head.repo.full_name == github.repository &&
+        startsWith(github.event.pull_request.head.ref, 'release/'))
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/github-script@v7
+      - uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
         with:
           script: |
             const body = context.payload.pull_request.body || "";
@@ -33,19 +41,26 @@ jobs:
             const { owner, repo } = context.repo;
             const issue_number = context.payload.pull_request.number;
             const commits = await github.paginate(github.rest.pulls.listCommits, { owner, repo, pull_number: issue_number });
-            const unsigned = commits.filter((c) => !/^Signed-off-by: .+ <.+@.+>$/m.test(c.commit.message));
+            const unsigned = commits.filter((c) => !/^Signed-off-by: [^\r\n<>]+ <[^\r\n<>@\s]+@[^\r\n<>@\s]+>$/m.test(c.commit.message));
             const labels = (context.payload.pull_request.labels || []).map((l) => l.name);
+            const unlabel = async (name) => {
+              try {
+                await github.rest.issues.removeLabel({ owner, repo, issue_number, name });
+              } catch (e) {
+                if (e.status !== 404) throw e;
+              }
+            };
             if (missing.length) {
               if (!labels.includes(label)) {
                 await github.rest.issues.addLabels({ owner, repo, issue_number, labels: [label] });
               }
               core.notice(`missing or empty sections: ${missing.join(", ")}`);
             } else if (labels.includes(label)) {
-              await github.rest.issues.removeLabel({ owner, repo, issue_number, name: label });
+              await unlabel(label);
             }
             const dco = "needs-dco";
             if (unsigned.length && !labels.includes(dco)) {
               await github.rest.issues.addLabels({ owner, repo, issue_number, labels: [dco] });
             } else if (!unsigned.length && labels.includes(dco)) {
-              await github.rest.issues.removeLabel({ owner, repo, issue_number, name: dco });
+              await unlabel(dco);
             }
