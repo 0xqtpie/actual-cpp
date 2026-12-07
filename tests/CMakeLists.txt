@@ -146,7 +146,7 @@ if (TARGET toks)
     llama_build(test-tokenizer-toks.cpp)
 
     set(TOKS_CHALLENGE      ${CMAKE_CURRENT_SOURCE_DIR}/toks-challenge-v1)
-    set(TOKS_CHALLENGE_ROOT 24b004d1e11e4c70380ab601c7f69a0c843820ed3ed8d661797dfbe7b16ce81b)
+    set(TOKS_CHALLENGE_ROOT d3d02618f83ce31afb0a9ceb48f8ad5f9bca9d8a5619413c08efd6bbf31eb37f)
 
     # an extra argument is a chunk size: the same expectations with every text over it encoded in parts
     function(llama_test_toks family vocab vocab_sha256 expect)
@@ -223,7 +223,7 @@ if (TARGET toks)
 
     # the vocabs added by the families-2 challenge (tests/toks-challenge-families-2/README.md)
     set(TOKS_CHALLENGE_NEW2      ${CMAKE_CURRENT_SOURCE_DIR}/toks-challenge-families-2)
-    set(TOKS_CHALLENGE_NEW2_ROOT 1c0f7335beba11902a77dba3028fde914410863db058bb69e6dff89e197ecf03)
+    set(TOKS_CHALLENGE_NEW2_ROOT 25de18959c3fe80ece018be5b215bbed3b1303c3cdfd96292a561c3c36a00611)
 
     function(llama_test_toks_new2 family vocab vocab_sha256)
         set(TEST_NAME test-tokenizer-toks-${family})
@@ -264,7 +264,7 @@ if (TARGET toks)
             set(LAYA_EXPECT toks)
         endif()
         add_test(NAME test-tokenizer-toks-laya-${expect} COMMAND ${CMAKE_COMMAND}
-            -DDIR=${TOKS_CHALLENGE_LAYA} -DROOT=f9ecaa686feda3f77891311d5fac93f78c26ba783547cd0fd048f1d66f49fe2a
+            -DDIR=${TOKS_CHALLENGE_LAYA} -DROOT=22d5c6dd34dc1e0467af143e36f493253e25aeb0c9676ccfd0111131d4c0a9c6
             -DGGUF=${PROJECT_SOURCE_DIR}/models/ggml-vocab-laya-multilingual.gguf -DGGUF_SHA256=4ee171ade2cc590dfb6c8a65beec5f7c0a425a730568ac08a01e8300bdc22fab
             -DFAMILY=laya -DEXPECT=${LAYA_EXPECT} -DBIN=$<TARGET_FILE:test-tokenizer-toks>
             -P ${TOKS_CHALLENGE_LAYA}/check.cmake)
