@@ -12,21 +12,16 @@
 
 ## Reporting a vulnerability
 
-> [!IMPORTANT]
-> The private security disclosure program is disabled until further notice. Please submit patches with fixes directly to the repo as public PRs. Emails will be ignored.
+If you have found a security vulnerability in this project that falls inside the [covered topics](#covered-topics), please report it privately through a [GitHub security advisory](https://github.com/actual-computer/actual-cpp/security/advisories/new). **Do not disclose it in a public discussion or pull request.** This gives us time to fix it, including in the Actual client that ships this engine, before it is public.
 
-If you have discovered a security vulnerability in this project that falls inside the [covered topics](#covered-topics), please report it privately. **Do not disclose it as a public issue.** This gives us time to work with you to fix the issue before public exposure, reducing the chance that the exploit will be used before a patch is released.
-
-Please disclose it as a private [security advisory](https://github.com/ggml-org/llama.cpp/security/advisories/new).
-
-A team of volunteers on a reasonable-effort basis maintains this project. As such, please give us at least 90 days to work on a fix before public exposure.
+Please give us at least 90 days before public disclosure. Vulnerabilities that also affect upstream llama.cpp should be reported to [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp/security) as well.
 
 ### Requirements
 
 Before submitting your report, ensure you meet the following requirements:
 
 - You have read this policy and fully understand it.
-- AI is only permitted in an assistive capacity as stated in [AGENTS.md](AGENTS.md). We do not accept reports that are written exclusively by AI.
+- Reports written entirely by AI, without a human who has verified them, are not accepted.
 - Your report must include a working Proof-of-Concept in the form of a script and/or attached files.
 
 Maintainers reserve the right to close the report if these requirements are not fulfilled.

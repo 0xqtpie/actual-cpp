@@ -1,84 +1,74 @@
 <div align="center">
 
-# aci-cpp
+# actual-cpp
 
-**Actual's fork of llama.cpp**
+**aci-cpp, the inference engine inside the [Actual](https://actual.inc) client: a fork of llama.cpp**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![C++](https://img.shields.io/badge/C++-17-00599C?logo=cplusplus)](https://isocpp.org/)
-[![CMake](https://img.shields.io/badge/CMake-3.14+-064F8C?logo=cmake)](https://cmake.org/)
 
-[Build Guide](docs/build.md) · [Upstream](https://github.com/ggml-org/llama.cpp) · [API Changelog](https://github.com/ggml-org/llama.cpp/issues/9289)
+[Build guide](docs/build.md) · [In Search of Perfection](https://actual.inc/blog/in-search-of-perfection) · [Upstream llama.cpp](https://github.com/ggml-org/llama.cpp) · [Contributing](CONTRIBUTING.md)
 
 </div>
 
 ---
 
-> [!NOTE]
-> We sync periodically with upstream llama.cpp while maintaining our own customizations.
+aci-cpp is Actual Computer's fork of [llama.cpp](https://github.com/ggml-org/llama.cpp). It is the engine the Actual
+client runs on Macs, on machines like the DGX Spark, on consumer NVIDIA cards and on other hardware. This repository,
+actual-cpp, is its public home. llama.cpp is one of the best pieces of open-source software ever created, and we build
+on it rather than around it: where upstream ships a better kernel we take it, and where our users' workloads need
+something upstream does not do yet, we write it.
 
-## Quick Start
+The history here keeps every upstream llama.cpp commit with its original hash, so upstream merges and cherry-picks
+work in both directions. We sync with upstream regularly.
+
+## What is different from upstream
+
+How aci-cpp compares with llama.cpp v1.0.0 on the same models and hardware, and the conditions for every number, are in
+[In Search of Perfection: aci-cpp vs. llama.cpp v1.0.0](https://actual.inc/blog/in-search-of-perfection). In short:
+
+- **Prefill on NVIDIA.** int8 tensor-core matrix multiplies that read GGUF weights in place, on the DGX Spark (GB10)
+  and RTX Blackwell cards.
+- **Gated DeltaNet (Qwen3.8 linear attention).** Fused, chunked kernels on CUDA and Metal, for prefill and decode.
+- **Speculative decoding.** A faster MTP drafter, DFlash/DSpark block drafters, and few-row matrix multiplies that
+  verify several draft tokens for about the cost of one.
+- **Long context.** Flash attention that skips masked blocks, per-sequence KV blocks in shared caches, and a row-list
+  KV read path for very long contexts on Apple GPUs.
+- **Metal.** Tensor-API GEMMs and flash attention on M5-class GPUs, each gated by an on-device self-test.
+- **Serving.** `aci-server` (the fork's llama-server, see [tools/server/README-aci.md](tools/server/README-aci.md)):
+  prefill scheduled by token budget across slots, parallel sampling, faster prompt-cache saves, a bounded
+  `/v1/responses` store, and strict memory fitting (`--fit-strict`).
+- **Tokenization.** [toks](https://github.com/actual-computer/toks) is vendored under `vendor/toks` (Apache-2.0) and
+  serves the vocabularies it reproduces exactly; everything else uses the native tokenizer.
+
+Faster paths are on by default where they are at least as accurate as upstream's; each has an environment kill switch,
+listed in [docs/build.md](docs/build.md).
+
+## Quick start
 
 ```bash
-# Build
-mkdir build && cd build
-cmake .. -DGGML_METAL=ON  # or -DGGML_CUDA=ON for NVIDIA
-make -j
+cmake -B build -DGGML_METAL=ON      # Apple silicon; use -DGGML_CUDA=ON for NVIDIA
+cmake --build build --config Release -j
 
-# Run
-./bin/llama-cli -m model.gguf
-
-# Or fetch directly from HuggingFace
-./bin/llama-cli -hf ggml-org/gemma-3-1b-it-GGUF
-
-# Launch API server
-./bin/llama-server -hf ggml-org/gemma-3-1b-it-GGUF
+./build/bin/llama-cli -hf ggml-org/gemma-3-1b-it-GGUF
+./build/bin/aci-server -hf ggml-org/gemma-3-1b-it-GGUF --port 8080
 ```
 
-See [docs/build.md](docs/build.md) for full build instructions.
+See [docs/build.md](docs/build.md) for every backend and option.
+
+## How this repository works
+
+- Development happens in an internal tree, and a release lands here every week.
+- Pull requests are welcome, with no review SLA. Changes that arrive with the evidence described in
+  [CONTRIBUTING.md](CONTRIBUTING.md) are picked up into the internal tree, tested on our hardware, and come back in a
+  weekly release with your authorship.
+- Questions and proposals go to Discussions; security reports go through a private advisory ([SECURITY.md](SECURITY.md)).
+
+## License
+
+MIT, like llama.cpp ([LICENSE](LICENSE)). Vendored third-party code keeps its own license; `vendor/toks` is Apache-2.0
+with its own notices.
 
 ---
-
-## Features
-
-| Feature | Description |
-|---------|-------------|
-| **Apple Silicon** | First-class support via ARM NEON, Accelerate & Metal |
-| **x86** | AVX, AVX2, AVX512, AMX optimizations |
-| **NVIDIA** | Custom CUDA kernels |
-| **AMD** | HIP support |
-| **Quantization** | 1.5-bit to 8-bit integer quantization |
-| **Hybrid** | CPU+GPU inference for large models |
-| **Distributed** | Ring topology for multi-node pipeline parallelism (EXPERIMENTAL, OFF by default) |
-
-> The [ggml](https://github.com/ggml-org/ggml) tensor library powers the core compute.
-
-### Distributed Inference (Ring Topology) - EXPERIMENTAL
-
-> **Warning**: Ring topology is EXPERIMENTAL and known-incomplete. The ring
-> compute path does not reliably return correct output. It is OFF by default;
-> opt in at build time with `-DACI_RPC_RING=ON`. Do not use in production.
-
-aci-cpp adds **ring topology** for distributed inference across multiple nodes. Unlike hub-and-spoke where the master becomes a bottleneck, ring mode forms a pipeline:
-
-```
-Master → Worker1 → Worker2 → ... → WorkerN → Master
-```
-
-Each node only communicates with immediate neighbors, enabling true pipeline parallelism with multiple batches in-flight simultaneously.
-
-```bash
-# Start workers on each machine
-./bin/rpc-server -H 0.0.0.0 -p 50052
-
-# Run with ring topology (master)
-./bin/llama-cli -m model.gguf \
-  --rpc worker1:50052,worker2:50052,worker3:50052 \
-  --rpc-topology ring \
-  -ngl 99
-```
-
-See [docs/RING_TOPOLOGY_IMPLEMENTATION.md](docs/RING_TOPOLOGY_IMPLEMENTATION.md) for details.
 
 <details>
 <summary>Models</summary>
@@ -529,11 +519,7 @@ To learn more about model quantization, [read this documentation](tools/quantize
 
 ## Contributing
 
-> [!TIP]
-> **General llama.cpp fixes/features** → Contribute upstream, then we'll sync
-> **ACI-specific changes** → PR to this repo
-
-See upstream [CONTRIBUTING.md](https://github.com/ggml-org/llama.cpp/blob/master/CONTRIBUTING.md) for code style and conventions.
+See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ---
 
