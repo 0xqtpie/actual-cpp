@@ -1,2 +1,2 @@
 # toks challenges are hashed byte for byte (SHA256SUMS, pinned roots): never convert line endings
-toks-challenge*/** -text
+toks-fixtures/** -text

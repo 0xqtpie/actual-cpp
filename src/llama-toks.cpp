@@ -19,7 +19,7 @@
 namespace {
 
 // The half of a tokenizer.json a GGUF does not carry, copied verbatim from the family's hf tokenizer.json.
-// Add a family only after the toks challenge (tests/toks-challenge) passes for it against hf tokenizers.
+// Add a family only after the toks challenge (tests/toks-fixtures) passes for it against hf tokenizers.
 struct toks_family {
     const char * pre;             // tokenizer.ggml.pre as llama-vocab resolves it
     bool         added_in_vocab;  // hf also lists the added tokens in model.vocab

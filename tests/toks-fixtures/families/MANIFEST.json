@@ -1,0 +1,300 @@
+{
+ "challenge": "aci-cpp-toks-v1-ci-subset",
+ "created_utc": "2026-10-07T22:05:31Z",
+ "derived_from": {
+  "challenge": "toks-hf-equivalence-v1",
+  "root": "0e0789a0380f581110cdd9e2a7222f15bedbe5fd183f2aa27cda16480d848cb0",
+  "texts_kept": 138,
+  "of": 8811,
+  "public_only": {
+   "source_revisions": {
+    "toks": "7bdb41a6dfa14961489ea8a188e949adcf1c877a",
+    "upstream": "8b8de44c287ae2390adbb7a6d7e251f514602c43"
+   },
+   "public_source_texts": 62,
+   "synthetic_texts": 76,
+   "dropped_unverified_source_texts": 30,
+   "dropped_forbidden_term_texts": 1,
+   "selection": "Exact byte matches in the named public revisions, plus existing seeded multi-script and synthetic probes. Other source excerpts and all flagged strings were dropped without changing any retained expected ids."
+  }
+ },
+ "reference": {
+  "engine": "huggingface tokenizers",
+  "version": "0.23.2"
+ },
+ "generator": {
+  "script": "make_aci_challenge.py",
+  "sha256": "8bb4933ee2d345b7294812d8979a9c6ede406e6de1c3290c80771d5fcb76254b",
+  "note": "same rules, corpus and --subset rule as aci-cpp-toks-v1; new families only"
+ },
+ "modes": {
+  "plain": [
+   false,
+   true
+  ],
+  "nonspecial": [
+   false,
+   false
+  ],
+  "llama_default": [
+   true,
+   true
+  ]
+ },
+ "rules": {
+  "R2-gguf-special-labels": "llama_tokenize(parse_special=false) matches only USER_DEFINED added tokens; expected ids are hf tokenizers 0.23.2 with each added token's special flag set from the GGUF token type (CONTROL/UNKNOWN special, USER_DEFINED not), encode_special_tokens=True",
+  "R1-llama-bos-eos": "llama_tokenize(add_special=true) adds BOS/EOS per the GGUF's add_bos/add_eos instead of the hf post-processor; expected ids are the plain hf ids wrapped accordingly"
+ },
+ "allowlist": "the two rules above, each frozen as its own expected ids; any other difference fails",
+ "corpus": {
+  "file": "corpus.bin",
+  "sha256": "ea013d107fac0b026cd80e26ef35eabdd8431da511d20b4b51a2cb6de2e6f59b"
+ },
+ "families": [
+  {
+   "name": "llama3",
+   "pre": "llama-bpe",
+   "gguf": "ggml-vocab-llama-bpe.gguf",
+   "gguf_sha256": "97272e430d53bc7688f52d5e0ad8ea8f163ede9f1bbd1694feaa504797d5d96e",
+   "hf_tokenizer_file": "llama3.json",
+   "hf_tokenizer_sha256": "e134af98b985517b4f068e3755ae90d4e9cd2d45d328325dc503f1c6b2d06cc7",
+   "expected": {
+    "plain": {
+     "file": "expected/llama3_plain.bin",
+     "sha256": "f9bc3fcfd42580248656e2ddc5879476dd5303f5dbf61bb9108c59c8883bcd0f"
+    },
+    "nonspecial": {
+     "file": "expected/llama3_nonspecial.bin",
+     "sha256": "0ce1b4972a7f5505d50e7cfc4faa37efce22c2a72dfa3dd35b292d53b1f289e0"
+    },
+    "llama_default": {
+     "file": "expected/llama3_llama_default.bin",
+     "sha256": "7b0622ab9364b7f5581d334a86e9962151c2d544e3e3a37713705e47b355cc95"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": [],
+     "texts_changed_vs_hf": 0
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": true,
+     "add_eos": false,
+     "texts_changed_vs_hf": 0
+    }
+   }
+  },
+  {
+   "name": "deepseek-llm",
+   "pre": "deepseek-llm",
+   "gguf": "ggml-vocab-deepseek-llm.gguf",
+   "gguf_sha256": "867f77537b54565f0d81d508c04edc41aa1d4ffc1a92745f225b4c1b02755f76",
+   "hf_tokenizer_file": "deepseek-llm.json",
+   "hf_tokenizer_sha256": "a08b02921f08548065a7b2ec13b2ffeed873231add60f9c3c7b08b04f2cc212a",
+   "expected": {
+    "plain": {
+     "file": "expected/deepseek-llm_plain.bin",
+     "sha256": "fbf7823364c2992162a437ba0ab96030f36b5869e55c763ba764165d24af9959"
+    },
+    "nonspecial": {
+     "file": "expected/deepseek-llm_nonspecial.bin",
+     "sha256": "fbf7823364c2992162a437ba0ab96030f36b5869e55c763ba764165d24af9959"
+    },
+    "llama_default": {
+     "file": "expected/deepseek-llm_llama_default.bin",
+     "sha256": "5d971614418ae0b689cc7d4c45ab88dd5e73ebe029e2d65a018041d6e86f0078"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": [],
+     "texts_changed_vs_hf": 0
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": true,
+     "add_eos": false,
+     "texts_changed_vs_hf": 138
+    }
+   }
+  },
+  {
+   "name": "deepseek-coder",
+   "pre": "deepseek-coder",
+   "gguf": "ggml-vocab-deepseek-coder.gguf",
+   "gguf_sha256": "91cb1379f2e33af1c4866b194622b7a0e12e8f0c9dba7ba2f10d55978730bec1",
+   "hf_tokenizer_file": "deepseek-coder.json",
+   "hf_tokenizer_sha256": "ef48ebdc8546c2d8092349d321f1d162de804a1c8900df2b615c7dc8b02ce141",
+   "expected": {
+    "plain": {
+     "file": "expected/deepseek-coder_plain.bin",
+     "sha256": "7a3f8e93c9f3729a518a14e352f386b0ee512d4f01d519a23b18adb15ab758e4"
+    },
+    "nonspecial": {
+     "file": "expected/deepseek-coder_nonspecial.bin",
+     "sha256": "7a3f8e93c9f3729a518a14e352f386b0ee512d4f01d519a23b18adb15ab758e4"
+    },
+    "llama_default": {
+     "file": "expected/deepseek-coder_llama_default.bin",
+     "sha256": "3c51bc6c583d347c6a9c3af02f4a01f6c5039167a1c03c50c7a78af9aac8bd57"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": [],
+     "texts_changed_vs_hf": 0
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": true,
+     "add_eos": false,
+     "texts_changed_vs_hf": 138
+    }
+   }
+  },
+  {
+   "name": "starcoder",
+   "pre": "starcoder",
+   "gguf": "ggml-vocab-starcoder.gguf",
+   "gguf_sha256": "fedb892b4e1bd3c1f2fcdae356440b14fb458f4264d586e5c987ed93df4e174d",
+   "hf_tokenizer_file": "starcoder.json",
+   "hf_tokenizer_sha256": "6190a6649d90a7fe35bfed8bff990c3e7aafc3cfa5beea185045f03f0890402b",
+   "expected": {
+    "plain": {
+     "file": "expected/starcoder_plain.bin",
+     "sha256": "8dd0e900e8d5511cb0e594719fd5dd7010b317fefa2a20002fabc1c221494916"
+    },
+    "nonspecial": {
+     "file": "expected/starcoder_nonspecial.bin",
+     "sha256": "bb5f6df9de6986ac5644b27c24da8160051247fb368c152e5b493a09374c98f0"
+    },
+    "llama_default": {
+     "file": "expected/starcoder_llama_default.bin",
+     "sha256": "8dd0e900e8d5511cb0e594719fd5dd7010b317fefa2a20002fabc1c221494916"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": [],
+     "texts_changed_vs_hf": 0
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": true,
+     "add_eos": false,
+     "texts_changed_vs_hf": 0
+    }
+   }
+  },
+  {
+   "name": "refact",
+   "pre": "refact",
+   "gguf": "ggml-vocab-refact.gguf",
+   "gguf_sha256": "ac3ceda902fed91ccf74312b305d9b86c37e4f8e35fa9cc6ef3ce34fca7d4678",
+   "hf_tokenizer_file": "refact.json",
+   "hf_tokenizer_sha256": "42b5a37ba11199f024f2b8873e1ecba98da33166e16f700bf7cb2304b0a5583f",
+   "expected": {
+    "plain": {
+     "file": "expected/refact_plain.bin",
+     "sha256": "4c244eab50953403782480b7d92249ced4b740aadcec35e3e2e535e452e9e50d"
+    },
+    "nonspecial": {
+     "file": "expected/refact_nonspecial.bin",
+     "sha256": "0aa46980b5b527b4f15392aba108ca430edf06cdd55f2218dc8c9e45f82957f5"
+    },
+    "llama_default": {
+     "file": "expected/refact_llama_default.bin",
+     "sha256": "4c244eab50953403782480b7d92249ced4b740aadcec35e3e2e535e452e9e50d"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": [],
+     "texts_changed_vs_hf": 0
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": true,
+     "add_eos": false,
+     "texts_changed_vs_hf": 0
+    }
+   }
+  },
+  {
+   "name": "mpt",
+   "pre": "mpt",
+   "gguf": "ggml-vocab-mpt.gguf",
+   "gguf_sha256": "59dc382612866d1fc6c11ea531318d327598f3412d9c8f8600607cdf3030898f",
+   "hf_tokenizer_file": "mpt.json",
+   "hf_tokenizer_sha256": "3cf430678137c8491ca82fb7092ee49e44ad38857fffe1e4a4a5ed860139a5b8",
+   "expected": {
+    "plain": {
+     "file": "expected/mpt_plain.bin",
+     "sha256": "01187c965b2a0a3ecae44576d98d0170b325608a95e5e4752b3590e787a136d2"
+    },
+    "nonspecial": {
+     "file": "expected/mpt_nonspecial.bin",
+     "sha256": "cbd306dcb78e656657c5ef5b5ad0b0f8612a94c0aea1e2617d1afbe48a666f8a"
+    },
+    "llama_default": {
+     "file": "expected/mpt_llama_default.bin",
+     "sha256": "01187c965b2a0a3ecae44576d98d0170b325608a95e5e4752b3590e787a136d2"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": [],
+     "texts_changed_vs_hf": 0
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": true,
+     "add_eos": false,
+     "texts_changed_vs_hf": 0
+    }
+   }
+  },
+  {
+   "name": "command-r",
+   "pre": "command-r",
+   "gguf": "ggml-vocab-command-r.gguf",
+   "gguf_sha256": "a2f8cfea952ef7c391a6d92a1c309d0bd32e36384d9b9230569a7425732f27d9",
+   "hf_tokenizer_file": "command-r.json",
+   "hf_tokenizer_sha256": "0cc8a79eafcf1043fbfad77df083de446a61424b222284d602c4edee497ce1e4",
+   "expected": {
+    "plain": {
+     "file": "expected/command-r_plain.bin",
+     "sha256": "7e34cfc0a53c0bd12a6b25793f34b888e32a52cde44382b7db1e1a0e646bd800"
+    },
+    "nonspecial": {
+     "file": "expected/command-r_nonspecial.bin",
+     "sha256": "7e34cfc0a53c0bd12a6b25793f34b888e32a52cde44382b7db1e1a0e646bd800"
+    },
+    "llama_default": {
+     "file": "expected/command-r_llama_default.bin",
+     "sha256": "209cd7fe4f7d9e6bf215a1a24781d7ee2f2f60ee715b60696a16090adea7fcb8"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": [],
+     "texts_changed_vs_hf": 0
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": true,
+     "add_eos": false,
+     "texts_changed_vs_hf": 0
+    }
+   }
+  }
+ ]
+}
