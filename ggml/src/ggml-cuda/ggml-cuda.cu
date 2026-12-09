@@ -2429,7 +2429,7 @@ static bool ggml_cuda_mul_mat_q_fusion_matches(const ggml_tensor * up, const ggm
     const ggml_tensor * x_up = up->src[0];
     const ggml_tensor * y    = up->src[1];
 
-    if (up->op != GGML_OP_MUL_MAT || !ggml_cuda_mmq_fusion_supported(x_up->type) || y->type != GGML_TYPE_F32) {
+    if ((up->op != GGML_OP_MUL_MAT && up->op != GGML_OP_MUL_MAT_ID) || !ggml_cuda_mmq_fusion_supported(x_up->type) || y->type != GGML_TYPE_F32) {
         return false;
     }
 
@@ -2471,6 +2471,23 @@ static bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_t
     const ggml_tensor * x_up = up->src[0];
     const ggml_tensor * y    = up->src[1];
     const int           cc   = ggml_cuda_info().devices[device].cc;
+    if (up->op == GGML_OP_MUL_MAT_ID) {
+        const ggml_tensor * ids = up->src[2];
+        if (!ids || ids->type != GGML_TYPE_I32 || ids->nb[0] != ggml_element_size(ids) ||
+                y->ne[3] != 1 || y->nb[2] % y->nb[1] != 0 || glu->nb[2] % glu->nb[1] != 0) {
+            return false;
+        }
+        const int64_t n_tokens = ids->ne[1];
+        if (n_tokens <= get_mmvq_mmid_max_batch(x_up->type, cc) ||
+                !ggml_cuda_should_use_mmq(x_up->type, cc, n_tokens, x_up->ne[2]) ||
+                ggml_cuda_should_use_mmq_few_id(x_up, y, ids, up, cc)) {
+            return false;
+        }
+        const int64_t n_experts     = x_up->ne[2];
+        const int64_t n_expert_used = ids->ne[0];
+        const int64_t ncols_opt     = (n_tokens * n_expert_used + n_experts - 1) / n_experts;
+        return ggml_cuda_mmq_fusion_is_efficient(x_up->type, x_up->ne[1], ncols_opt, n_experts, device);
+    }
     const bool kqf16_takes = cc == GGML_CUDA_CC_DGX_SPARK && ggml_cuda_kqf16_takes(up->src[0], up->src[1], up, cc) &&
         ggml_cuda_kqf16_takes(gate->src[0], gate->src[1], gate, cc);
     if (ggml_cuda_should_use_mmvq(x_up->type, cc, y->ne[1]) || !ggml_cuda_should_use_mmq(x_up->type, cc, y->ne[1], 0, kqf16_takes)) {
