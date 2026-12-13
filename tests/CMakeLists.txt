@@ -141,12 +141,12 @@ foreach (vocab falcon gemma-4 gpt-2)
     set_property(TEST test-tokenizer-0-${vocab}-native PROPERTY ENVIRONMENT ACI_TOKS=0)
 endforeach()
 
-# llama_tokenize against the frozen toks challenges (tests/toks-challenge-v1 and tests/toks-challenge-families); pinned roots
+# llama_tokenize against the frozen toks challenges (tests/toks-fixtures/v1 and tests/toks-fixtures/families); pinned roots
 if (TARGET toks)
     llama_build(test-tokenizer-toks.cpp)
 
-    set(TOKS_CHALLENGE      ${CMAKE_CURRENT_SOURCE_DIR}/toks-challenge-v1)
-    set(TOKS_CHALLENGE_ROOT 1ddd9b6a93eb45dccab0e027174754c7be73a8b998285b799d13dffa7e1488d6)
+    set(TOKS_CHALLENGE      ${CMAKE_CURRENT_SOURCE_DIR}/toks-fixtures/v1)
+    set(TOKS_CHALLENGE_ROOT d3d02618f83ce31afb0a9ceb48f8ad5f9bca9d8a5619413c08efd6bbf31eb37f)
 
     # an extra argument is a chunk size: the same expectations with every text over it encoded in parts
     function(llama_test_toks family vocab vocab_sha256 expect)
@@ -178,9 +178,9 @@ if (TARGET toks)
     llama_test_toks(gpt2   ggml-vocab-gpt-2.gguf   cedc56ca6e2e89f63e781696d1fd76b4b1d49e6720dee86463e915f6e90016ac toks 1024)
     llama_test_toks(falcon ggml-vocab-falcon.gguf  9f0bf8b0733680398b72e652e90f260f43782f326e75545fc0e49611a5ba35ad toks 1024)
 
-    # the families added after the v1 challenge was frozen (tests/toks-challenge-families/README.md)
-    set(TOKS_CHALLENGE_NEW   ${CMAKE_CURRENT_SOURCE_DIR}/toks-challenge-families)
-    set(TOKS_CHALLENGE_NEW_ROOT 8a4443d865d8c75fb6c8de6bd3896b2e7753704c50c00a0b1f9c68a9dcfeb783)
+    # the families added after the v1 challenge was frozen (tests/toks-fixtures/families/README.md)
+    set(TOKS_CHALLENGE_NEW   ${CMAKE_CURRENT_SOURCE_DIR}/toks-fixtures/families)
+    set(TOKS_CHALLENGE_NEW_ROOT e2afc263aaac5484ecd03179b07423924a948294c3a3929d5c73e1c5c7b6892c)
 
     # an extra argument is a mode other than toks (native-fails) or a chunk size: the same expectations with every text
     # over it encoded in parts
@@ -221,9 +221,9 @@ if (TARGET toks)
     llama_test_toks_new(mpt           ggml-vocab-mpt.gguf             59dc382612866d1fc6c11ea531318d327598f3412d9c8f8600607cdf3030898f native-fails)
     llama_test_toks_new(command-r     ggml-vocab-command-r.gguf       a2f8cfea952ef7c391a6d92a1c309d0bd32e36384d9b9230569a7425732f27d9 native-fails)
 
-    # the vocabs added by the families-2 challenge (tests/toks-challenge-families-2/README.md)
-    set(TOKS_CHALLENGE_NEW2      ${CMAKE_CURRENT_SOURCE_DIR}/toks-challenge-families-2)
-    set(TOKS_CHALLENGE_NEW2_ROOT 9162df95dfd7a9864e471ce6a9203deccde21868568cab2c23671fed2709b18d)
+    # the vocabs added by the families-2 challenge (tests/toks-fixtures/families-2/README.md)
+    set(TOKS_CHALLENGE_NEW2      ${CMAKE_CURRENT_SOURCE_DIR}/toks-fixtures/families-2)
+    set(TOKS_CHALLENGE_NEW2_ROOT 25de18959c3fe80ece018be5b215bbed3b1303c3cdfd96292a561c3c36a00611)
 
     function(llama_test_toks_new2 family vocab vocab_sha256)
         set(TEST_NAME test-tokenizer-toks-${family})
@@ -256,15 +256,15 @@ if (TARGET toks)
         llama_test_toks_new2(deepseek-v4        ggml-vocab-deepseek-v4-flash.gguf      dfe6c64c96fa64003876567f281960420d02447c6d8059560eb97e21ef283a3a ${mode})
     endforeach()
 
-    # Laya (modern-bert): its native tokenizer disagrees with hf, so its canary uses golden ids (tests/toks-challenge-laya)
-    set(TOKS_CHALLENGE_LAYA ${CMAKE_CURRENT_SOURCE_DIR}/toks-challenge-laya)
+    # Laya (modern-bert): its native tokenizer disagrees with hf, so its canary uses golden ids (tests/toks-fixtures/laya)
+    set(TOKS_CHALLENGE_LAYA ${CMAKE_CURRENT_SOURCE_DIR}/toks-fixtures/laya)
     foreach (expect toks chunked native-fails golden-rejects)
         set(LAYA_EXPECT ${expect})
         if (expect STREQUAL "chunked")
             set(LAYA_EXPECT toks)
         endif()
         add_test(NAME test-tokenizer-toks-laya-${expect} COMMAND ${CMAKE_COMMAND}
-            -DDIR=${TOKS_CHALLENGE_LAYA} -DROOT=c48b8b85585620bbfd7aa8ef583da3bffc834503f793da8f7e4f45427b619909
+            -DDIR=${TOKS_CHALLENGE_LAYA} -DROOT=22d5c6dd34dc1e0467af143e36f493253e25aeb0c9676ccfd0111131d4c0a9c6
             -DGGUF=${PROJECT_SOURCE_DIR}/models/ggml-vocab-laya-multilingual.gguf -DGGUF_SHA256=4ee171ade2cc590dfb6c8a65beec5f7c0a425a730568ac08a01e8300bdc22fab
             -DFAMILY=laya -DEXPECT=${LAYA_EXPECT} -DBIN=$<TARGET_FILE:test-tokenizer-toks>
             -P ${TOKS_CHALLENGE_LAYA}/check.cmake)

@@ -1,85 +1,51 @@
-# Contributors
+# Contributing to actual-cpp
 
-The project differentiates between 3 levels of contributors:
+actual-cpp is the public home of aci-cpp, the inference engine inside the Actual client. Development happens in an
+internal tree; this repository receives a release from it every week. That shapes how contributions work:
 
-- Contributors: people who have contributed before (no special privileges)
-- Collaborators (Triage): people with significant contributions, who may be responsible for some parts of the code, and are expected to maintain and review contributions for the code they own
-- Maintainers: responsible for reviewing and merging PRs, after approval from the code owners
+- **There is no review SLA.** Maintainers go through open pull requests once a week. A pull request that arrives with
+  the evidence below can be picked up quickly; one without it usually cannot.
+- **Accepted changes land through the weekly release.** We apply your commits to the internal tree with your
+  authorship intact, run our full hardware CI and accuracy checks there, and the change comes back here in the next
+  release with a `Salvaged-from: actual-computer/actual-cpp#<n>` trailer. Your pull request is then closed with a
+  link to the released commit. We may adjust the change while picking it up; when we do, you stay the author.
+- **Issues are off; Discussions are on.** Use Discussions for questions and proposals. Report security problems
+  privately (see [SECURITY.md](SECURITY.md)).
+- **General llama.cpp work belongs upstream.** If a change is not specific to this fork, send it to
+  [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp); we sync from upstream regularly.
 
-# AI Usage Policy
+## What a pull request needs
 
-> [!IMPORTANT]
->
-> AI-generated code is allowed. You are 100% responsible for every line, however it was produced.
->
-> Undisclosed AI usage may result in your account being permanently banned from contributing to the project.
->
-> Detailed information regarding permissible and restricted uses of AI can be found in the [AGENTS.md](AGENTS.md) file.
+The [pull request template](.github/pull_request_template.md) asks for these; empty sections get the
+`needs-evidence` label.
 
-If AI is used to generate any portion of the code, contributors must adhere to the following requirements:
+- **Hardware and OS** for every measurement: GPU or SoC, driver or OS version, CUDA or Xcode version, build flags.
+- **Exact commands**, so a maintainer can rerun them.
+- **Correctness:** `test-backend-ops` for every op you touched, naming the backend, before and after. For numerics
+  changes, perplexity or KL divergence against the unchanged build on the same model and text. For changes described
+  as bitwise identical, the sha256 of the full logits before and after.
+- **Performance:** `llama-bench` (or the server benchmark you used) on one machine, alternating the base and the
+  patched build, with the model, quantization, prompt and batch sizes. Report what got slower as well as what got
+  faster.
+- **A regression test** for bug fixes, which fails before the fix and passes after.
+- One change per pull request.
 
-1. Explicitly disclose the manner in which AI was employed.
-2. Check for an existing PR addressing the same change; if one exists, comment there to work with its author instead of opening a duplicate.
-3. Perform a comprehensive manual review prior to submitting the pull request.
-4. Be prepared to explain every line of code they submitted when asked about it by a maintainer.
-5. It is strictly prohibited to use AI to write your posts for you (bug reports, feature requests, pull request descriptions, Github discussions, responding to humans, ...).
+## Sign-off and license
 
-For more info, please refer to the [AGENTS.md](AGENTS.md) file.
+Contributions are accepted under the MIT license of this repository. Every commit needs a
+[Developer Certificate of Origin](https://developercertificate.org/) sign-off (`git commit -s`), which certifies
+that you have the right to submit it under that license. Commits without one get the `needs-dco` label and cannot be
+picked up.
 
-# Pull requests (for contributors & collaborators)
+## AI assistance
 
-### Before you start
+AI-assisted contributions are fine. Say how AI was used in the pull request, review every line yourself, and be
+ready to explain it. You are responsible for the change however it was produced.
 
-- Search for existing discussions and PRs first - duplicates will likely be closed without questions.
-- Features must begin with an issue, not a PR - let interest accumulate before writing code; niche features may only land as an example/tool, or on a private fork.
-- Bug-fix PRs must include a reproducible issue and a regression test that fails before your change and passes after. Fixes without a test may be closed without review.
-- New CLI or public API additions carry a **higher bar** than internal changes - justify why an existing mechanism doesn't suffice.
-- Meeting all of the above still doesn't guarantee a merge - see [Pull requests (for maintainers)](#pull-requests-for-maintainers).
-- If you are a new contributor
-    - Limit your open PRs to 1
-    - Do not submit trivial fixes (e.g. typos, formatting changes)
+## Stale pull requests
 
-### Preparing your PR
-
-- llama.cpp uses the ggml tensor library for model evaluation. If you are unfamiliar with ggml, consider taking a look at the [examples in the ggml repository](https://github.com/ggml-org/ggml/tree/master/examples/). [simple](https://github.com/ggml-org/ggml/tree/master/examples/simple) shows the bare minimum for using ggml. [gpt-2](https://github.com/ggml-org/ggml/tree/master/examples/gpt-2) has minimal implementations for language model inference using GPT-2. [mnist](https://github.com/ggml-org/ggml/tree/master/examples/mnist) demonstrates how to train and evaluate a simple image classifier
-- Test your changes:
-  - Execute [the full CI locally on your machine](ci/README.md) before publishing
-  - Verify that the perplexity and the performance are not affected negatively by your changes (use `llama-perplexity` and `llama-bench`)
-  - If you modified the `ggml` source, run the `test-backend-ops` tool to check whether different backend implementations of the `ggml` operators produce consistent results (this requires access to at least two different `ggml` backends)
-  - If you modified a `ggml` operator or added a new one, add the corresponding test cases to `test-backend-ops`
-- Create separate PRs for each feature or fix:
-  - Avoid combining unrelated changes in a single PR
-  - When adding support for a new model or feature, focus on **CPU support only** in the initial PR unless you have a good reason not to. Add support for other backends like CUDA in follow-up PRs
-  - In particular, adding new data types (extension of the `ggml_type` enum) carries with it a disproportionate maintenance burden. As such, to add a new quantization type you will need to meet the following *additional* criteria *at minimum*:
-    - convert a small model to GGUF using the new type and upload it to HuggingFace
-    - provide [perplexity](https://github.com/ggml-org/llama.cpp/tree/master/tools/perplexity) comparisons to FP16/BF16 (whichever is the native precision) as well as to types of similar size
-    - provide KL divergence data calculated vs. the FP16/BF16 (whichever is the native precision) version for both the new type as well as types of similar size
-    - provide [performance data](https://github.com/ggml-org/llama.cpp/tree/master/tools/llama-bench) for the new type in comparison to types of similar size on pure CPU
-- Consider allowing write access to your branch for faster reviews, as reviewers can push commits directly
-
-### After submitting your PR
-
-- Expect requests for modifications to ensure the code meets llama.cpp's standards for quality and long-term maintainability
-- Maintainers will rely on your insights and approval when making a final decision to approve and merge a PR
-- If your PR becomes stale, rebase it on top of latest `master` to get maintainers attention
-- Consider adding yourself to [CODEOWNERS](CODEOWNERS) to indicate your availability for fixing related issues and reviewing related PRs
-
-# Pull requests (for maintainers)
-
-- Squash-merge PRs
-- Use the following format for the squashed commit title: `<module> : <commit title> (#<issue_number>)`. For example: `utils : fix typo in utils.py (#1234)`
-- Optionally pick a `<module>` from here: https://github.com/ggml-org/llama.cpp/wiki/Modules
-- Let other maintainers merge their own PRs
-- When merging a PR, make sure you have a good understanding of the changes
-- If a PR does not warrant a new release, add `[no release]` in the squashed commit to spare CI resources
-- Be mindful of maintenance: most of the work going into a feature happens after the PR is merged. If the PR author is not committed to contribute long-term, someone else needs to take responsibility (you)
-- Add the ["merge ready"](https://github.com/ggml-org/llama.cpp/pulls?q=is%3Apr+is%3Aopen+draft%3Ano+sort%3Aupdated-desc+label%3A%22merge+ready%22+) label to a PR to indicate when a PR can be fast-merged without waiting for 2 independent reviews. [(more info)](https://github.com/ggml-org/llama.cpp/pull/26178)
-
-Maintainers reserve the right to decline review or close pull requests for any reason, without any questions, particularly under any of the following conditions:
-- The proposed change is already mentioned in the roadmap or an existing issue, and it has been assigned to someone.
-- The pull request duplicates an existing one.
-- The contributor fails to adhere to this contributing guide or the AI policy.
-- The change doesn't fit the existing architecture, or is too complex to justify its benefit.
+A pull request with no activity for 30 days is marked stale and closed 14 days later. Reopen it with updated
+evidence whenever you like.
 
 # Coding guidelines
 

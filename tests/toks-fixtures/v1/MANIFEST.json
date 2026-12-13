@@ -1,0 +1,209 @@
+{
+ "challenge": "aci-cpp-toks-v1-ci-subset",
+ "created_utc": "2026-10-07T18:15:03Z",
+ "derived_from": {
+  "challenge": "toks-hf-equivalence-v1",
+  "root": "0e0789a0380f581110cdd9e2a7222f15bedbe5fd183f2aa27cda16480d848cb0",
+  "texts_kept": 157,
+  "of": 8811,
+  "public_only": {
+   "source_revisions": {
+    "toks": "7bdb41a6dfa14961489ea8a188e949adcf1c877a",
+    "upstream": "8b8de44c287ae2390adbb7a6d7e251f514602c43"
+   },
+   "public_source_texts": 60,
+   "synthetic_texts": 97,
+   "dropped_unverified_source_texts": 37,
+   "dropped_forbidden_term_texts": 1,
+   "selection": "Exact byte matches in the named public revisions, plus existing seeded multi-script and synthetic probes. Other source excerpts and all flagged strings were dropped without changing any retained expected ids."
+  }
+ },
+ "reference": {
+  "engine": "huggingface tokenizers",
+  "version": "0.23.2"
+ },
+ "generator": {
+  "script": "make_aci_challenge.py",
+  "sha256": "b0b4e74652619751b6bd9c7d0d304a1752ff7d4ddc3bfea0fe0a76f27acf7159"
+ },
+ "modes": {
+  "plain": [
+   false,
+   true
+  ],
+  "nonspecial": [
+   false,
+   false
+  ],
+  "llama_default": [
+   true,
+   true
+  ]
+ },
+ "rules": {
+  "R2-gguf-special-labels": "llama_tokenize(parse_special=false) matches only USER_DEFINED added tokens; expected ids are hf tokenizers 0.23.2 with each added token's special flag set from the GGUF token type (CONTROL/UNKNOWN special, USER_DEFINED not), encode_special_tokens=True",
+  "R1-llama-bos-eos": "llama_tokenize(add_special=true) adds BOS/EOS per the GGUF's add_bos/add_eos instead of the hf post-processor; expected ids are the plain hf ids wrapped accordingly"
+ },
+ "allowlist": "the two rules above, each frozen as its own expected ids; any other difference fails",
+ "corpus": {
+  "file": "corpus.bin",
+  "sha256": "72d9a195b9ddffb7b25c2a7eb4f27accca1419264bddc8aca6b8effd88c061dd"
+ },
+ "families": [
+  {
+   "name": "qwen38",
+   "pre": "qwen35",
+   "gguf": "ggml-vocab-qwen38.gguf",
+   "gguf_sha256": "76ab603a179fb2851b3748fe822d3a999f862814b9790f653682806a480df667",
+   "hf_tokenizer_file": "qwen38",
+   "hf_tokenizer_sha256": "0997f410c57a1f4e53b09e4be8f4a172d90edd9564368fb0847030937229b9f3",
+   "expected": {
+    "plain": {
+     "file": "expected/qwen38_plain.bin",
+     "sha256": "18ab0c41ad03f4e1d8ff0e8fa2a8119125045acde4a4819c0d3076546dcfe181"
+    },
+    "nonspecial": {
+     "file": "expected/qwen38_nonspecial.bin",
+     "sha256": "55ac05d0f97a01149e03b9ef47944d021a9b0d414a8852c4a15142e1e9272018"
+    },
+    "llama_default": {
+     "file": "expected/qwen38_llama_default.bin",
+     "sha256": "18ab0c41ad03f4e1d8ff0e8fa2a8119125045acde4a4819c0d3076546dcfe181"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": [
+      "<|fim_prefix|>",
+      "<|fim_middle|>",
+      "<|fim_suffix|>",
+      "<|fim_pad|>",
+      "<|repo_name|>",
+      "<|file_sep|>"
+     ],
+     "texts_changed_vs_hf": 23
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": false,
+     "add_eos": false,
+     "texts_changed_vs_hf": 0
+    }
+   }
+  },
+  {
+   "name": "gemma4",
+   "pre": "gemma4",
+   "gguf": "ggml-vocab-gemma-4.gguf",
+   "gguf_sha256": "58b1ba0b57f3b4d7c468ba4ffd91ad85190346a3d7ad7e71d1cabaae8a14bb65",
+   "hf_tokenizer_file": "gemma4",
+   "hf_tokenizer_sha256": "cc8d3a0ce36466ccc1278bf987df5f71db1719b9ca6b4118264f45cb627bfe0f",
+   "expected": {
+    "plain": {
+     "file": "expected/gemma4_plain.bin",
+     "sha256": "cc8fb2b720a29b2cc22bbd4a54094a7a351399b8159ace2a9c0d65edfbc14031"
+    },
+    "nonspecial": {
+     "file": "expected/gemma4_nonspecial.bin",
+     "sha256": "6bcc082492bc23c264f39219e59b807ccf494baf1d552a263538e42d6753c879"
+    },
+    "llama_default": {
+     "file": "expected/gemma4_llama_default.bin",
+     "sha256": "128aeeff37d873b864878db151de970fbed9afe78bc04749e264c1fd26547fea"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": [
+      "<|tool_call>",
+      "<tool_call|>",
+      "<|tool_response>",
+      "<tool_response|>",
+      "<|\"|>",
+      "<|channel>",
+      "<channel|>"
+     ],
+     "texts_changed_vs_hf": 0
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": true,
+     "add_eos": false,
+     "texts_changed_vs_hf": 157
+    }
+   }
+  },
+  {
+   "name": "gpt2",
+   "pre": "gpt-2",
+   "gguf": "ggml-vocab-gpt-2.gguf",
+   "gguf_sha256": "cedc56ca6e2e89f63e781696d1fd76b4b1d49e6720dee86463e915f6e90016ac",
+   "hf_tokenizer_file": "gpt2",
+   "hf_tokenizer_sha256": "8414cab924d8b9b33013f0d221c5862f365ee9be39c5c2bfae8a5a9e970478a6",
+   "expected": {
+    "plain": {
+     "file": "expected/gpt2_plain.bin",
+     "sha256": "bcf1fce1ee5276e1d18c1b4c65e2ef2135ea77bdae861d970a3422155fe0f3c4"
+    },
+    "nonspecial": {
+     "file": "expected/gpt2_nonspecial.bin",
+     "sha256": "512ea92f80041c6238d1d90c415b808d0a617ccf17a342944aa30a3f0c16c2f6"
+    },
+    "llama_default": {
+     "file": "expected/gpt2_llama_default.bin",
+     "sha256": "bcf1fce1ee5276e1d18c1b4c65e2ef2135ea77bdae861d970a3422155fe0f3c4"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": [],
+     "texts_changed_vs_hf": 0
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": false,
+     "add_eos": false,
+     "texts_changed_vs_hf": 0
+    }
+   }
+  },
+  {
+   "name": "falcon",
+   "pre": "falcon",
+   "gguf": "ggml-vocab-falcon.gguf",
+   "gguf_sha256": "9f0bf8b0733680398b72e652e90f260f43782f326e75545fc0e49611a5ba35ad",
+   "hf_tokenizer_file": "gx-falcon7b",
+   "hf_tokenizer_sha256": "d6c5cdac1421ea998722aa88ea1cb630b2a9ec63bf8a85331bb3d9d321507186",
+   "expected": {
+    "plain": {
+     "file": "expected/falcon_plain.bin",
+     "sha256": "c60c35781cd72379f6166aaaa93e688d0c52005b6791beec5b8851babcc491c5"
+    },
+    "nonspecial": {
+     "file": "expected/falcon_nonspecial.bin",
+     "sha256": "76bacdc112d70b3bb47323029ac2af92065e2ce676bde7d5904ab3a094d1d363"
+    },
+    "llama_default": {
+     "file": "expected/falcon_llama_default.bin",
+     "sha256": "c60c35781cd72379f6166aaaa93e688d0c52005b6791beec5b8851babcc491c5"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": [],
+     "texts_changed_vs_hf": 0
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": false,
+     "add_eos": false,
+     "texts_changed_vs_hf": 0
+    }
+   }
+  }
+ ]
+}

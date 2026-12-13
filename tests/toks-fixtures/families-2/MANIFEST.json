@@ -1,0 +1,240 @@
+{
+ "challenge": "aci-cpp-toks-families-2",
+ "created_utc": "2026-10-16T15:34:16Z",
+ "derived_from": {
+  "corpora": {
+   "toks-challenge-v1": {
+    "corpus_sha256": "72d9a195b9ddffb7b25c2a7eb4f27accca1419264bddc8aca6b8effd88c061dd",
+    "root": "d3d02618f83ce31afb0a9ceb48f8ad5f9bca9d8a5619413c08efd6bbf31eb37f"
+   },
+   "toks-challenge-families": {
+    "corpus_sha256": "ea013d107fac0b026cd80e26ef35eabdd8431da511d20b4b51a2cb6de2e6f59b",
+    "root": "e2afc263aaac5484ecd03179b07423924a948294c3a3929d5c73e1c5c7b6892c"
+   }
+  },
+  "texts": 168,
+  "public_only": {
+   "source_revisions": {
+    "toks": "7bdb41a6dfa14961489ea8a188e949adcf1c877a",
+    "upstream": "8b8de44c287ae2390adbb7a6d7e251f514602c43"
+   },
+   "public_source_texts": 58,
+   "synthetic_texts": 110,
+   "dropped_unverified_source_texts": 38,
+   "dropped_forbidden_term_texts": 1,
+   "selection": "Exact byte matches in the named public revisions, plus existing seeded multi-script and synthetic probes. Other source excerpts and all flagged strings were dropped without changing any retained expected ids."
+  }
+ },
+ "reference": {
+  "engine": "huggingface tokenizers",
+  "version": "0.23.2"
+ },
+ "generator": {
+  "script": "make_aci_challenge.py",
+  "sha256": "5e5954673499b206963bc0ee808a552092c5a0d4645b2a2ebffbc861ba882c49"
+ },
+ "modes": {
+  "plain": [
+   false,
+   true
+  ],
+  "nonspecial": [
+   false,
+   false
+  ],
+  "llama_default": [
+   true,
+   true
+  ]
+ },
+ "rules": {
+  "R2-gguf-special-labels": "llama_tokenize(parse_special=false) matches only USER_DEFINED added tokens; expected ids are hf tokenizers 0.23.2 with each added token's special flag set from the GGUF token type as llama-vocab resolves it (CONTROL/UNKNOWN special, USER_DEFINED not, the gpt-oss tokens forced USER_DEFINED), encode_special_tokens=True",
+  "R1-llama-bos-eos": "llama_tokenize(add_special=true) adds BOS/EOS per the GGUF's add_bos/add_eos instead of the hf post-processor; expected ids are the plain hf ids wrapped accordingly"
+ },
+ "allowlist": "the two rules above, each frozen as its own expected ids; any other difference fails",
+ "corpus": {
+  "file": "corpus.bin",
+  "sha256": "ce393bdf0380d7963e45d23d71fecf53fcd563e7c85a4bee935c6f198a092e55"
+ },
+ "families": [
+  {
+   "name": "nemotron-super-vl",
+   "pre": "pixtral",
+   "gguf": "ggml-vocab-nemotron-3.5-super-vl.gguf",
+   "gguf_sha256": "bfd46c2a175e7d997350fce01e9071fb9a3836f3c9568c978e23dc4b3a8d806d",
+   "hf_tokenizer_sha256": "d0432ad8b1c2984a2e2dca82e1933e3fd5628df6e95c51fba4c3ee9950dce299",
+   "expected": {
+    "plain": {
+     "file": "expected/nemotron-super-vl_plain.bin",
+     "sha256": "db3b3fd3b9edc931a292dab6784934a79a0a32530e61da9ac4bf51e4b7a01b7f"
+    },
+    "nonspecial": {
+     "file": "expected/nemotron-super-vl_nonspecial.bin",
+     "sha256": "5d8125edace86b4340642f5cdd06e92fc1383bf035f491b3b10e46b18e1557e4"
+    },
+    "llama_default": {
+     "file": "expected/nemotron-super-vl_llama_default.bin",
+     "sha256": "db3b3fd3b9edc931a292dab6784934a79a0a32530e61da9ac4bf51e4b7a01b7f"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": []
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": false,
+     "add_eos": false
+    }
+   }
+  },
+  {
+   "name": "nemotron-lightning",
+   "pre": "pixtral",
+   "gguf": "ggml-vocab-nemotron-3.5-lightning.gguf",
+   "gguf_sha256": "ac28da3756f5efb793bbedbdf3570cf65ef2bab33a6d64712553be99fdf8ce58",
+   "hf_tokenizer_sha256": "623c34567aebb18582765289fbe23d901c62704d6518d71866e0e58db892b5b7",
+   "expected": {
+    "plain": {
+     "file": "expected/nemotron-lightning_plain.bin",
+     "sha256": "db3b3fd3b9edc931a292dab6784934a79a0a32530e61da9ac4bf51e4b7a01b7f"
+    },
+    "nonspecial": {
+     "file": "expected/nemotron-lightning_nonspecial.bin",
+     "sha256": "5d8125edace86b4340642f5cdd06e92fc1383bf035f491b3b10e46b18e1557e4"
+    },
+    "llama_default": {
+     "file": "expected/nemotron-lightning_llama_default.bin",
+     "sha256": "db3b3fd3b9edc931a292dab6784934a79a0a32530e61da9ac4bf51e4b7a01b7f"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": []
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": false,
+     "add_eos": false
+    }
+   }
+  },
+  {
+   "name": "muse-glimmer",
+   "pre": "llama4",
+   "gguf": "ggml-vocab-muse-glimmer.gguf",
+   "gguf_sha256": "e46ff7608ef5cdc374bd1d6a3bcda28cc45371f8996e2e89997c2d48a5194f4c",
+   "hf_tokenizer_sha256": "c9dbee66967b58f31a7c27f723c3760da3526ccd0427578e8905b0abb0031c4d",
+   "expected": {
+    "plain": {
+     "file": "expected/muse-glimmer_plain.bin",
+     "sha256": "7acd03bafbfbbae164eda9bed448839034f2b4321fd662b44b6a31176d64a5eb"
+    },
+    "nonspecial": {
+     "file": "expected/muse-glimmer_nonspecial.bin",
+     "sha256": "72dd113c7ad7e9dbbc1fa3e64b02d1c926d12d6a43a3b7cf6fc7c08573f7cdc4"
+    },
+    "llama_default": {
+     "file": "expected/muse-glimmer_llama_default.bin",
+     "sha256": "99a99ef6e8966a8c17dce6deec22472e3a07a7b069625a4bedf1dbceed973d7e"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": [
+      "<|start|>",
+      "<|message|>"
+     ]
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": true,
+     "add_eos": false
+    }
+   }
+  },
+  {
+   "name": "deepseek-v4",
+   "pre": "joyai-llm",
+   "gguf": "ggml-vocab-deepseek-v4-flash.gguf",
+   "gguf_sha256": "dfe6c64c96fa64003876567f281960420d02447c6d8059560eb97e21ef283a3a",
+   "hf_tokenizer_sha256": "8f9f37ca37fdc4f5fd36d5cf4d3b0e8392edb4e894fd10cc0d70b4957c8633cf",
+   "expected": {
+    "plain": {
+     "file": "expected/deepseek-v4_plain.bin",
+     "sha256": "01025bdf8dbfaa9028d26aa54b73c3fd67962494e9cab8ae1b896137805d0fb6"
+    },
+    "nonspecial": {
+     "file": "expected/deepseek-v4_nonspecial.bin",
+     "sha256": "01025bdf8dbfaa9028d26aa54b73c3fd67962494e9cab8ae1b896137805d0fb6"
+    },
+    "llama_default": {
+     "file": "expected/deepseek-v4_llama_default.bin",
+     "sha256": "01025bdf8dbfaa9028d26aa54b73c3fd67962494e9cab8ae1b896137805d0fb6"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": [
+      "<\uff5cfim\u2581hole\uff5c>",
+      "<\uff5cfim\u2581begin\uff5c>",
+      "<\uff5cfim\u2581end\uff5c>",
+      "<\uff5cUser\uff5c>",
+      "<\uff5cAssistant\uff5c>",
+      "<|EOT|>",
+      "<\uff5ctool\u2581calls\u2581begin\uff5c>",
+      "<\uff5ctool\u2581calls\u2581end\uff5c>",
+      "<\uff5ctool\u2581call\u2581begin\uff5c>",
+      "<\uff5ctool\u2581call\u2581end\uff5c>",
+      "<\uff5ctool\u2581outputs\u2581begin\uff5c>",
+      "<\uff5ctool\u2581outputs\u2581end\uff5c>",
+      "<\uff5ctool\u2581output\u2581begin\uff5c>",
+      "<\uff5ctool\u2581output\u2581end\uff5c>",
+      "<\uff5ctool\u2581sep\uff5c>",
+      "<\uff5cbegin\u2581of\u2581repo\u2581name\uff5c>",
+      "<\uff5cend\u2581of\u2581repo\u2581name\uff5c>",
+      "<\uff5cbegin\u2581of\u2581file\u2581name\uff5c>",
+      "<\uff5cend\u2581of\u2581file\u2581name\uff5c>",
+      "<\uff5cbegin\u2581of\u2581file\uff5c>",
+      "<\uff5cend\u2581of\u2581file\uff5c>",
+      "<\uff5cplace\u2581holder\u2581for\u2581copy\uff5c>",
+      "<\uff5cplace\u2581holder\u2581for\u2581pointer\u2581replace\uff5c>",
+      "<\uff5cbegin\u2581sys\uff5c>",
+      "<\uff5cend\u2581sys\uff5c>",
+      "<\uff5clatest_reminder\uff5c>",
+      "<\uff5caction\uff5c>",
+      "<\uff5cquery\uff5c>",
+      "<\uff5cauthority\uff5c>",
+      "<\uff5cdomain\uff5c>",
+      "<\uff5ctask\uff5c>",
+      "<\uff5cpolitical\uff5c>",
+      "<\uff5centity\uff5c>",
+      "<\uff5ctitle\uff5c>",
+      "<\uff5csafety\uff5c>",
+      "<\uff5canswer\uff5c>",
+      "<\uff5csearch\uff5c>",
+      "<\uff5csearch\u2581begin\uff5c>",
+      "<\uff5csearch\u2581end\uff5c>",
+      "<\uff5cextracted_url\uff5c>",
+      "<\uff5cread_url\uff5c>",
+      "<\uff5cimage2\uff5c>",
+      "<\uff5ctable\uff5c>",
+      "<\uff5c/td\uff5c>",
+      "<\uff5ctd\uff5c>",
+      "<\uff5c/tr\uff5c>",
+      "<\uff5ctr\uff5c>"
+     ]
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": false,
+     "add_eos": false
+    }
+   }
+  }
+ ]
+}
