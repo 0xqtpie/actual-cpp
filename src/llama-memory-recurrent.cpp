@@ -183,6 +183,11 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
 
             // partial rollback via per-token snapshot index (bounded by n_rs_seq)
             if (0 < p0 && p0 <= cell.pos && p1 > cell.pos) {
+                // an empty layer filter (e.g. an MTP draft) leaves only cache metadata to roll back
+                if (ctxs_bufs.empty()) {
+                    cell.pos = p0 - 1;
+                    return true;
+                }
                 const llama_pos rollback = cell.pos - (p0 - 1);
                 if (rollback >= 1 && rollback <= (llama_pos) n_rs_seq && rs_ok[seq_id]) {
                     set_rs_idx(seq_id, (uint32_t) rollback);

@@ -2190,6 +2190,36 @@ static int test_rs_keep(const size_t seed) {
         }
         check(llama_memory_seq_rm(mem, 0, 42, -1), "rollback inside a verify-wide ubatch");
     }
+
+    // A Qwen4 MTP draft has attention/indexer tensors but no recurrent layers. Its empty
+    // recurrent module still tracks sequence positions and must accept rejected-tail removal.
+    {
+        gguf_context_ptr gguf_ctx = get_gguf_ctx(LLM_ARCH_QWEN4EXP, true, /*mtp=*/ true);
+        auto model = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, {}, LLAMA_SPLIT_MODE_LAYER, false, true).first;
+        llama_context_params cparams = llama_context_default_params();
+        cparams.n_ctx       = 256;
+        cparams.n_batch     = 64;
+        cparams.n_ubatch    = 64;
+        cparams.n_seq_max   = 16;
+        cparams.kv_unified  = true;
+        cparams.ctx_type    = LLAMA_CONTEXT_TYPE_MTP;
+        llama_context_ptr ctx(llama_init_from_model(model.get(), cparams));
+        if (!ctx) {
+            throw std::runtime_error("failed to create Qwen4 MTP context");
+        }
+        const auto tokens = get_tokens(8, llama_vocab_n_tokens(llama_model_get_vocab(model.get())), seed);
+        llama_batch batch = llama_batch_init(tokens.size(), 0, 1);
+        for (size_t i = 0; i < tokens.size(); ++i) {
+            common_batch_add(batch, tokens[i], i, { 15 }, true);
+        }
+        if (llama_decode(ctx.get(), batch) != 0) {
+            throw std::runtime_error("Qwen4 MTP decode failed");
+        }
+        llama_batch_free(batch);
+        const bool ok = llama_memory_seq_rm(llama_get_memory(ctx.get()), 15, 4, -1);
+        printf("rs keep test: qwen4exp   empty MTP recurrent module accepts tail removal       %s\n", ok ? "OK" : "FAIL");
+        n_fail += !ok;
+    }
     return n_fail == 0 ? 0 : 1;
 }
 
