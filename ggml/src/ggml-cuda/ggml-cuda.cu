@@ -5845,6 +5845,27 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 break;
             }
 
+            if (op == GGML_OP_MUL_MAT_ID &&
+                    ggml_get_op_params_i32(up, 1) == GGML_HINT_NONE && ggml_get_op_params_i32(gate, 1) == GGML_HINT_NONE &&
+                    ggml_cuda_should_fuse_mul_mat(up, gate, glu) &&
+                    (ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU_OAI ||
+                        (ggml_get_op_params_f32(glu, 2) == 1.702f && ggml_get_op_params_f32(glu, 3) == 7.0f)) &&
+                    glu->type == GGML_TYPE_F32 && glu->nb[0] == sizeof(float) && glu->ne[1] == ids->ne[0] && glu->ne[3] == 1) {
+                const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+                if (ggml_cuda_should_use_mmq_few_id(src0, src1, ids, up, cc) &&
+                        ggml_cuda_should_use_mmq_few_id(gate->src[0], src1, ids, gate, cc)) {
+                    ggml_cuda_mm_fusion_args_host fusion_data{};
+                    fusion_data.gate      = gate->src[0];
+                    fusion_data.glu_op    = ggml_get_glu_op(glu);
+                    fusion_data.glu_limit = ggml_get_op_params_f32(glu, 3);
+
+                    ggml_cuda_mul_mat_q_few(*cuda_ctx, src0, src1, ids, glu, &fusion_data);
+                    fused_mul_mat_vec = true;
+                    fused_node_count  = 3;
+                    break;
+                }
+            }
+
             if (ggml_cuda_should_fuse_mul_mat_q(up, gate, glu) && ggml_cuda_soa_fusable(*cuda_ctx, src0, gate->src[0], ids)) {
                 ggml_cuda_mm_fusion_args_host fusion_data{};
                 fusion_data.gate      = gate->src[0];
