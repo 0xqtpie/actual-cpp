@@ -379,15 +379,28 @@ static bool recv_msg(socket_ptr sock, void * msg, size_t msg_size) {
     return sock->recv_data(msg, msg_size);
 }
 
+static constexpr uint64_t GGML_RPC_MAX_MSG_SIZE = 256ull * 1024ull * 1024ull;
+
 static bool recv_msg(socket_ptr sock, std::vector<uint8_t> & input) {
     uint64_t size;
     if (!sock->recv_data(&size, sizeof(size))) {
         return false;
     }
+    if (size > GGML_RPC_MAX_MSG_SIZE || size > input.max_size()) {
+        GGML_LOG_ERROR("RPC message size %" PRIu64 " exceeds maximum allowed (%" PRIu64 ")\n",
+                       size, GGML_RPC_MAX_MSG_SIZE);
+        return false;
+    }
     try {
         input.resize(size);
+    } catch (const std::length_error & e) {
+        GGML_LOG_ERROR("Invalid input buffer size %" PRIu64 ": %s\n", size, e.what());
+        return false;
     } catch (const std::bad_alloc & e) {
-        GGML_LOG_ERROR("Failed to allocate input buffer of size %" PRIu64 "\n", size);
+        GGML_LOG_ERROR("Failed to allocate input buffer of size %" PRIu64 ": %s\n", size, e.what());
+        return false;
+    } catch (const std::exception & e) {
+        GGML_LOG_ERROR("Exception allocating input buffer of size %" PRIu64 ": %s\n", size, e.what());
         return false;
     }
     return sock->recv_data(input.data(), size);
@@ -1118,10 +1131,32 @@ static enum ggml_status ggml_backend_rpc_graph_compute(ggml_backend_t backend, g
         LOG_DBG("[RPC Ring] Step 3: Received header, tensor_size=%zu, seq=%u\n",
                       (size_t)recv_header.tensor_size, recv_header.sequence_id);
 
-        std::vector<uint8_t> result_data(recv_header.tensor_size);
+        if (recv_header.sequence_id != sequence_id) {
+            GGML_LOG_ERROR("[RPC Ring] Sequence ID mismatch: got %u, expected %u\n",
+                           recv_header.sequence_id, sequence_id);
+            g_ring_state.compute_in_progress = false;
+            return GGML_STATUS_FAILED;
+        }
+        if (recv_header.tensor_size > GGML_RPC_MAX_MSG_SIZE) {
+            GGML_LOG_ERROR("[RPC Ring] Result tensor size %" PRIu64 " exceeds maximum allowed (%" PRIu64 ")\n",
+                           (uint64_t)recv_header.tensor_size, GGML_RPC_MAX_MSG_SIZE);
+            g_ring_state.compute_in_progress = false;
+            return GGML_STATUS_FAILED;
+        }
+
+        std::vector<uint8_t> result_data;
+        try {
+            result_data.resize(recv_header.tensor_size);
+        } catch (const std::exception & e) {
+            GGML_LOG_ERROR("[RPC Ring] Failed to allocate result buffer of size %" PRIu64 ": %s\n",
+                           (uint64_t)recv_header.tensor_size, e.what());
+            g_ring_state.compute_in_progress = false;
+            return GGML_STATUS_FAILED;
+        }
         LOG_DBG("[RPC Ring] Step 3: Receiving %zu bytes of tensor data...\n", (size_t)recv_header.tensor_size);
         if (!g_ring_state.ring_recv_sock->recv_data(result_data.data(), recv_header.tensor_size)) {
             GGML_LOG_ERROR("[RPC Ring] Failed to receive ring result data\n");
+            g_ring_state.compute_in_progress = false;
             return GGML_STATUS_FAILED;
         }
 
@@ -1333,43 +1368,43 @@ bool ggml_backend_rpc_init_ring(const char * endpoints, uint32_t n_layers) {
     LOG_DBG("[RPC Ring] Initializing ring with %zu workers, %u layers, %u world size\n",
             endpoint_list.size(), n_layers, n_world);
 
-    // === PHASE 1: Set up master's ring listen socket ===
-    // Master listens on port base_port + 1000 + 0 = base_port + 1000
-    // We use the first worker's base port as reference
+    // === PHASE 1: Determine master's local interface for workers to connect back ===
     std::string first_host;
     int base_port;
     if (!parse_endpoint(endpoint_list[0], first_host, base_port)) {
         GGML_LOG_ERROR("[RPC Ring] Failed to parse first endpoint: %s\n", endpoint_list[0].c_str());
         return false;
     }
-    g_ring_state.ring_listen_port = base_port + 1000;  // Master is rank 0, so port = base + 1000 + 0
-
-    // Create master's ring listen socket via the transport layer.
-    g_ring_state.ring_listener = socket_t::create_server("0.0.0.0", g_ring_state.ring_listen_port);
-    if (g_ring_state.ring_listener == nullptr) {
-        GGML_LOG_ERROR("[RPC Ring] Failed to create master ring listen socket on port %d\n",
-                       g_ring_state.ring_listen_port);
+    int64_t master_listen_port = (int64_t)base_port + 1000;  // Master is rank 0
+    if (master_listen_port <= 0 || master_listen_port > 65535) {
+        GGML_LOG_ERROR("[RPC Ring] Invalid master ring listen port: %" PRId64 "\n", master_listen_port);
         return false;
     }
-    GGML_LOG_INFO("[RPC Ring] Master listening for ring connections on port %d\n",
-                  g_ring_state.ring_listen_port);
+    g_ring_state.ring_listen_port = (int)master_listen_port;
 
-    // === PHASE 2: Get master's IP address for workers to connect back ===
     // Connect to first worker and ask the transport which local interface
-    // it dialed out on; that's the address workers can reach us on.
+    // it dialed out on; bind the ring listener to that interface instead of 0.0.0.0.
     auto first_sock = get_socket(endpoint_list[0]);
     if (first_sock == nullptr) {
         GGML_LOG_ERROR("[RPC Ring] Failed to connect to first endpoint: %s\n", endpoint_list[0].c_str());
-        g_ring_state.ring_listener.reset();
         return false;
     }
 
     char master_ip[INET_ADDRSTRLEN];
     if (!first_sock->get_local_ipv4_str(master_ip, sizeof(master_ip))) {
         GGML_LOG_ERROR("[RPC Ring] Failed to get local address\n");
-        g_ring_state.ring_listener.reset();
         return false;
     }
+
+    // === PHASE 2: Set up master's ring listen socket on master_ip ===
+    g_ring_state.ring_listener = socket_t::create_server(master_ip, g_ring_state.ring_listen_port);
+    if (g_ring_state.ring_listener == nullptr) {
+        GGML_LOG_ERROR("[RPC Ring] Failed to create master ring listen socket on %s:%d\n",
+                       master_ip, g_ring_state.ring_listen_port);
+        return false;
+    }
+    GGML_LOG_INFO("[RPC Ring] Master listening for ring connections on %s:%d\n",
+                  master_ip, g_ring_state.ring_listen_port);
 
     char master_ring_endpoint[256];  // Match rpc_ring_config peer buffer size
     snprintf(master_ring_endpoint, sizeof(master_ring_endpoint), "%s:%d", master_ip, g_ring_state.ring_listen_port);
@@ -1607,8 +1642,8 @@ static bool validate_tensor_bounds(const ggml_tensor* tensor,
 
 class rpc_server {
 public:
-    rpc_server(std::vector<ggml_backend_t> all_backends, const char * cache_dir)
-        : backends(std::move(all_backends)), cache_dir(cache_dir) {
+    rpc_server(std::vector<ggml_backend_t> all_backends, const char * cache_dir, std::string bind_host = "127.0.0.1")
+        : backends(std::move(all_backends)), cache_dir(cache_dir), bind_host(bind_host.empty() ? "127.0.0.1" : std::move(bind_host)) {
         stored_graphs.resize(backends.size());
     }
     ~rpc_server();
@@ -1673,6 +1708,7 @@ private:
 
     std::vector<ggml_backend_t> backends;
     const char * cache_dir;
+    std::string bind_host;
     std::unordered_set<ggml_backend_buffer_t> buffers;
     // store the last computed graph for each backend
     std::vector<stored_graph> stored_graphs;
@@ -2591,8 +2627,9 @@ bool rpc_server::graph_compute_ring(const std::vector<uint8_t> & input, uint32_t
         LOG_DBG("[Ring] Output forwarded to next peer\n");
     }
 
-    // Store graph for potential recompute
-    stored_graphs[device].graph = graph;
+    // Ring graphs use a temporary ring_buffer freed below; never retain them for graph_recompute.
+    stored_graphs[device].graph = nullptr;
+    stored_graphs[device].buffer.clear();
 
     ring_sequence_counter++;
     LOG_DBG("[Ring] graph_compute_ring completed: seq=%u, ring_counter=%u\n",
@@ -2647,18 +2684,25 @@ bool rpc_server::init_ring_listen_socket() {
     // Calculate ring listen port using the consistent base_port
     // ring_listen_port = base_port + 1000 + rank
     // This ensures each node listens on a unique port for ring traffic
-    int ring_listen_port = ring_config.base_port + 1000 + ring_config.rank;
+    int64_t ring_listen_port_64 = (int64_t)ring_config.base_port + 1000 + (int64_t)ring_config.rank;
+    if (ring_listen_port_64 <= 0 || ring_listen_port_64 > 65535) {
+        GGML_LOG_ERROR("[Ring] Invalid ring listen port: %" PRId64 " (base_port=%u, rank=%u)\n",
+                       ring_listen_port_64, ring_config.base_port, ring_config.rank);
+        return false;
+    }
+    int ring_listen_port = (int)ring_listen_port_64;
 
     // Create the listening socket for the incoming ring connection (from the
-    // previous peer) via the transport layer.
-    ring_recv_listener = socket_t::create_server("0.0.0.0", ring_listen_port);
+    // previous peer) bound to the configured RPC interface, not 0.0.0.0.
+    ring_recv_listener = socket_t::create_server(bind_host.c_str(), ring_listen_port);
     if (ring_recv_listener == nullptr) {
-        GGML_LOG_ERROR("[Ring] Failed to create ring listen socket on port %d\n", ring_listen_port);
+        GGML_LOG_ERROR("[Ring] Failed to create ring listen socket on %s:%d\n", bind_host.c_str(), ring_listen_port);
         return false;
     }
 
     ring_listen_initialized = true;
-    LOG_DBG("[Ring] Listening for ring connections on port %d (rank %u)\n", ring_listen_port, ring_config.rank);
+    LOG_DBG("[Ring] Listening for ring connections on %s:%d (rank %u)\n",
+            bind_host.c_str(), ring_listen_port, ring_config.rank);
 
     return true;
 }
@@ -2975,8 +3019,8 @@ static void rpc_ring_compute_layer_windows(
 #endif // ACI_RPC_RING
 
 static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const char * cache_dir,
-                             socket_ptr sock) {
-    rpc_server server(backends, cache_dir);
+                             socket_ptr sock, const std::string & bind_host = "127.0.0.1") {
+    rpc_server server(backends, cache_dir, bind_host);
     uint8_t cmd;
     if (!sock->recv_data(&cmd, 1)) {
         return;
@@ -3479,10 +3523,23 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
                     GGML_LOG_ERROR("[Ring] RING_INIT: recv_msg FAILED\n");
                     return;
                 }
+                if (memchr(ring_config.next_peer, '\0', sizeof(ring_config.next_peer)) == nullptr ||
+                    memchr(ring_config.prev_peer, '\0', sizeof(ring_config.prev_peer)) == nullptr) {
+                    GGML_LOG_ERROR("[Ring] RING_INIT: unterminated peer endpoint string\n");
+                    return;
+                }
+                if (ring_config.n_world < 2 || ring_config.rank == 0 || ring_config.rank >= ring_config.n_world) {
+                    GGML_LOG_ERROR("[Ring] RING_INIT: invalid rank=%u for n_world=%u\n",
+                                   ring_config.rank, ring_config.n_world);
+                    return;
+                }
                 LOG_DBG("[Ring] RING_INIT: rank=%u, n_world=%u, next_peer=%s\n",
                        ring_config.rank, ring_config.n_world, ring_config.next_peer);
 
-                server.enable_ring_mode(ring_config);
+                if (!server.enable_ring_mode(ring_config)) {
+                    GGML_LOG_ERROR("[Ring] RING_INIT: enable_ring_mode failed\n");
+                    return;
+                }
 
                 uint8_t ack = 1;
                 if (!send_msg(sock, &ack, sizeof(ack))) {
@@ -3640,7 +3697,7 @@ void ggml_backend_rpc_start_server(const char * endpoint, const char * cache_dir
         }
         printf("Accepted client connection\n");
         fflush(stdout);
-        rpc_serve_client(backends, cache_dir, client_socket);
+        rpc_serve_client(backends, cache_dir, client_socket, host);
         printf("Client connection closed\n");
         fflush(stdout);
     }
@@ -3779,7 +3836,7 @@ void ggml_backend_rpc_start_ring_server(
         }
         printf("Accepted client connection\n");
         fflush(stdout);
-        rpc_serve_client(backends, cache_dir, client_socket);
+        rpc_serve_client(backends, cache_dir, client_socket, host);
         printf("Client connection closed\n");
         fflush(stdout);
     }

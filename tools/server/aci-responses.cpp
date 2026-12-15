@@ -141,12 +141,76 @@ static json aci_responses_string_input(const std::string & text) {
     } });
 }
 
+static constexpr size_t ACI_RESPONSES_MAX_EXPANDED_BYTES    = 16ull << 20; // 16 MiB
+static constexpr size_t ACI_RESPONSES_MAX_EXPANDED_ITEMS    = 4096;
+static constexpr int    ACI_RESPONSES_MAX_COMPACTION_DEPTH  = 8;
+
+struct aci_responses_expand_budget {
+    size_t bytes_used = 0;
+    size_t items_used = 0;
+    size_t max_bytes  = ACI_RESPONSES_MAX_EXPANDED_BYTES;
+    size_t max_items  = ACI_RESPONSES_MAX_EXPANDED_ITEMS;
+};
+
+// Estimate serialized JSON byte size without allocating a dumped string; stops early once over limit.
+static size_t aci_responses_estimate_json_bytes(const json & value, size_t limit) {
+    if (value.is_string()) {
+        return value.get_ref<const std::string &>().size() + 2;
+    }
+    if (value.is_array()) {
+        size_t total = 2;
+        for (const auto & elem : value) {
+            total += aci_responses_estimate_json_bytes(elem, limit) + 1;
+            if (total > limit) {
+                return total;
+            }
+        }
+        return total;
+    }
+    if (value.is_object()) {
+        size_t total = 2;
+        for (auto it = value.begin(); it != value.end(); ++it) {
+            total += it.key().size() + 4 + aci_responses_estimate_json_bytes(it.value(), limit);
+            if (total > limit) {
+                return total;
+            }
+        }
+        return total;
+    }
+    return 16;
+}
+
+static bool aci_responses_charge_item(
+        const json & item,
+        aci_responses_expand_budget & budget,
+        std::string & error) {
+    if (budget.items_used >= budget.max_items) {
+        error = "Expanded input exceeds maximum item count";
+        return false;
+    }
+    const size_t remaining = budget.max_bytes - budget.bytes_used;
+    const size_t item_bytes = aci_responses_estimate_json_bytes(item, remaining);
+    if (item_bytes > remaining) {
+        error = "Expanded input exceeds maximum size limit";
+        return false;
+    }
+    budget.items_used += 1;
+    budget.bytes_used += item_bytes;
+    return true;
+}
+
 // Resolve item_reference and compaction items against the chain's item ids.
 static bool aci_responses_resolve_items(
         const json & items,
         const std::unordered_map<std::string, json> & ids,
         json & out,
+        aci_responses_expand_budget & budget,
+        int depth,
         std::string & error) {
+    if (depth > ACI_RESPONSES_MAX_COMPACTION_DEPTH) {
+        error = "Compaction nesting exceeds maximum depth";
+        return false;
+    }
     if (!items.is_array()) {
         error = "'input' must be a string or array of objects";
         return false;
@@ -160,6 +224,10 @@ static bool aci_responses_resolve_items(
                 return false;
             }
             const std::string & encrypted = item.at("encrypted_content").get_ref<const std::string &>();
+            if (encrypted.size() > budget.max_bytes - budget.bytes_used) {
+                error = "Expanded input exceeds maximum size limit";
+                return false;
+            }
             const json decoded = json::parse(encrypted, nullptr, false);
             if (decoded.is_discarded() || !decoded.is_object() ||
                     !decoded.contains("input") || !decoded.at("input").is_array()) {
@@ -167,7 +235,7 @@ static bool aci_responses_resolve_items(
                 return false;
             }
             json expanded;
-            if (!aci_responses_resolve_items(decoded.at("input"), ids, expanded, error)) {
+            if (!aci_responses_resolve_items(decoded.at("input"), ids, expanded, budget, depth + 1, error)) {
                 return false;
             }
             out.insert(out.end(), expanded.begin(), expanded.end());
@@ -184,10 +252,16 @@ static bool aci_responses_resolve_items(
                 error = "Unknown item reference: '" + item.at("id").get<std::string>() + "'";
                 return false;
             }
+            if (!aci_responses_charge_item(ref->second, budget, error)) {
+                return false;
+            }
             out.push_back(ref->second);
             continue;
         }
 
+        if (!aci_responses_charge_item(item, budget, error)) {
+            return false;
+        }
         out.push_back(item);
     }
     return true;
@@ -210,6 +284,8 @@ bool aci_responses_expand_request(
         store_response = body.at("store").get<bool>();
     }
 
+    aci_responses_expand_budget budget;
+
     // the previous response's chain provides the leading items and the ids
     // item_reference entries may resolve against
     std::unordered_map<std::string, json> ids;
@@ -227,6 +303,16 @@ bool aci_responses_expand_request(
                 error = "stored response '" + prev_id + "' is malformed";
                 return false;
             }
+            for (const auto & item : prev_input) {
+                if (!aci_responses_charge_item(item, budget, error)) {
+                    return false;
+                }
+            }
+            for (const auto & item : prev_output) {
+                if (!aci_responses_charge_item(item, budget, error)) {
+                    return false;
+                }
+            }
             aci_responses_collect_ids(prev_input, ids);
             aci_responses_collect_ids(prev_output, ids);
             chain = prev_input;
@@ -239,8 +325,13 @@ bool aci_responses_expand_request(
         new_items = json::array();
     } else if (body.at("input").is_string()) {
         new_items = aci_responses_string_input(body.at("input").get<std::string>());
+        for (const auto & item : new_items) {
+            if (!aci_responses_charge_item(item, budget, error)) {
+                return false;
+            }
+        }
     } else {
-        if (!aci_responses_resolve_items(body.at("input"), ids, new_items, error)) {
+        if (!aci_responses_resolve_items(body.at("input"), ids, new_items, budget, 0, error)) {
             return false;
         }
     }
