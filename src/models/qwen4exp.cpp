@@ -790,6 +790,28 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
         return ggml_reshape_4d(ctx0, selected, n_res, 1, 1, 1);
     }
 
+    if (cparams.flash_attn && n_stream == 1 && n_kv >= hparams.indexer_top_k + r - 1) {
+        ggml_tensor * pool_score = ggml_add(ctx0, score, inp->pool_bias);
+        ggml_tensor * top_pool = ggml_top_k(ctx0, pool_score, hparams.indexer_top_k/r);
+        cb(top_pool, "indexer_top_pools", il);
+
+        ggml_tensor * pool_cells = ggml_view_4d(ctx0, inp->blk_cells,
+                r, n_blocks, 1, n_stream, inp->blk_cells->nb[1]/n_blocks, 0, inp->blk_cells->nb[1], 0);
+        ggml_tensor * selected = ggml_get_rows(ctx0, pool_cells, top_pool);
+        selected = ggml_reshape_3d(ctx0, selected, width - (r - 1), n_tps, n_stream);
+        ggml_tensor * tail = ggml_reshape_3d(ctx0, inp->tail_cells, r - 1, n_tps, n_stream);
+        selected = ggml_concat(ctx0, selected, tail, 0);
+        selected = ggml_cont(ctx0, selected);
+        ggml_tensor * valid = ggml_fill(ctx0,
+                ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, width - (r - 1), n_tps, n_stream), 0.0f);
+        tail = ggml_reshape_3d(ctx0, inp->tail_mask, r - 1, n_tps, n_stream);
+        valid = ggml_concat(ctx0, valid, tail, 0);
+        *sel_mask = ggml_cast(ctx0, ggml_cont(ctx0, valid), GGML_TYPE_F16);
+        cb(selected, "indexer_selected_pools", il);
+        cb(*sel_mask, "indexer_selected_pools_mask", il);
+        return ggml_reshape_4d(ctx0, selected, width, n_tps, 1, n_stream);
+    }
+
     // give every token of a block the block score; the budget is a whole number of
     // blocks, so the top-k cut still lands on a block boundary
     ggml_tensor * expanded = ggml_get_rows(ctx0,

@@ -4882,7 +4882,7 @@ static void ggml_compute_forward_get_rows_q(
         GGML_ASSERT(i01 >= 0 && i01 < ne01);
 
         dequantize_row_q(
-                (const void *) ((char *) src0->data + i01*nb01 + i11*nb02 + i12*nb03),
+                (const void *) ((char *) src0->data + i01*nb01 + (ne02 == 1 ? 0 : i11*nb02) + (ne03 == 1 ? 0 : i12*nb03)),
                      (float *) ((char *)  dst->data + i10*nb1  + i11*nb2  + i12*nb3), nc);
     }
 }
@@ -4923,7 +4923,7 @@ static void ggml_compute_forward_get_rows_f16(
         GGML_ASSERT(i01 >= 0 && i01 < ne01);
 
         ggml_cpu_fp16_to_fp32(
-            (const ggml_fp16_t*) ((char *) src0->data + i01*nb01 + i11*nb02 + i12*nb03),
+            (const ggml_fp16_t*) ((char *) src0->data + i01*nb01 + (ne02 == 1 ? 0 : i11*nb02) + (ne03 == 1 ? 0 : i12*nb03)),
                        (float *) ((char *)  dst->data + i10*nb1  + i11*nb2  + i12*nb3), nc);
     }
 }
@@ -4964,7 +4964,7 @@ static void ggml_compute_forward_get_rows_bf16(
         GGML_ASSERT(i01 >= 0 && i01 < ne01);
 
         ggml_cpu_bf16_to_fp32(
-            (const ggml_bf16_t *) ((char *) src0->data + i01*nb01 + i11*nb02 + i12*nb03),
+            (const ggml_bf16_t *) ((char *) src0->data + i01*nb01 + (ne02 == 1 ? 0 : i11*nb02) + (ne03 == 1 ? 0 : i12*nb03)),
                         (float *) ((char *)  dst->data + i10*nb1  + i11*nb2  + i12*nb3), nc);
     }
 }
@@ -5006,7 +5006,7 @@ static void ggml_compute_forward_get_rows_f32(
 
         ggml_vec_cpy_f32(nc,
                 (float *) ((char *)  dst->data + i10*nb1  + i11*nb2  + i12*nb3),
-                (float *) ((char *) src0->data + i01*nb01 + i11*nb02 + i12*nb03));
+                (float *) ((char *) src0->data + i01*nb01 + (ne02 == 1 ? 0 : i11*nb02) + (ne03 == 1 ? 0 : i12*nb03)));
     }
 }
 
