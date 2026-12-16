@@ -19,7 +19,11 @@ concurrency:
 
 jobs:
   build:
-    if: github.repository == 'actual-computer/actual-cpp'
+    if: >-
+      github.repository == 'actual-computer/actual-cpp' &&
+      (github.event_name != 'pull_request' ||
+       github.event.pull_request.head.repo.full_name == 'actual-computer/actual-cpp' ||
+       contains(fromJSON('["OWNER","MEMBER"]'), github.event.pull_request.author_association))
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
@@ -68,7 +72,11 @@ jobs:
             -E '${{ matrix.ctest_exclude || '^test-tokenizers-ggml-vocabs$' }}'
 
   cuda-compile:
-    if: github.repository == 'actual-computer/actual-cpp'
+    if: >-
+      github.repository == 'actual-computer/actual-cpp' &&
+      (github.event_name != 'pull_request' ||
+       github.event.pull_request.head.repo.full_name == 'actual-computer/actual-cpp' ||
+       contains(fromJSON('["OWNER","MEMBER"]'), github.event.pull_request.author_association))
     name: linux-x64-cuda (compile only)
     runs-on: ubuntu-24.04
     timeout-minutes: 180
