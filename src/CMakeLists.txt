@@ -63,6 +63,11 @@ if (TARGET toks)
     target_sources(llama PRIVATE $<TARGET_OBJECTS:toks>)
     target_include_directories(llama PRIVATE $<TARGET_PROPERTY:toks,INTERFACE_INCLUDE_DIRECTORIES>)
     target_compile_definitions(llama PRIVATE LLAMA_USE_TOKS)
+    # toks' Makefile rule (PAR_LIBS): MinGW gets WaitOnAddress from libsynchronization; toks names the library itself
+    # only under MSVC-compatible compilers (#pragma comment)
+    if (MINGW)
+        target_link_libraries(llama PRIVATE synchronization)
+    endif()
 endif()
 
 if (BUILD_SHARED_LIBS)
