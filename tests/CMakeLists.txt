@@ -442,7 +442,7 @@ llama_build_and_test(test-chat-template.cpp)
 # drafters on tiny synthetic models (greedy losslessness vs plain decoding,
 # both DSpark anchor formats, backend sampling on and off)
 llama_build_and_test(test-dflash-e2e.cpp)
-llama_build_and_test(test-aci-reasoning-effort-clamp.cpp WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+llama_build_and_test(test-actual-reasoning-effort-clamp.cpp WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
 llama_build_and_test(test-kv-occupancy.cpp)
 llama_build_and_test(test-log.cpp)
 llama_build_and_test(test-common-state-alloc.cpp)
@@ -484,25 +484,25 @@ target_include_directories(test-cuda-gemm-ring-gate PRIVATE ${PROJECT_SOURCE_DIR
 
 # ACI fork: unit tests for the aci-server engine modules; synthetic
 # GGUFs and pure JSON, no model download
-llama_build_and_test(test-aci-policy.cpp)
-target_include_directories(test-aci-policy PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
-target_link_libraries(test-aci-policy PRIVATE server-context)
+llama_build_and_test(test-actual-policy.cpp)
+target_include_directories(test-actual-policy PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+target_link_libraries(test-actual-policy PRIVATE server-context)
 
-llama_build_and_test(test-aci-responses.cpp)
-target_include_directories(test-aci-responses PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
-target_link_libraries(test-aci-responses PRIVATE server-context)
+llama_build_and_test(test-actual-responses.cpp)
+target_include_directories(test-actual-responses PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+target_link_libraries(test-actual-responses PRIVATE server-context)
 
 # ACI fork: model-backed aci-server HTTP tests; the aci-server binary path and
 # the model files are passed explicitly (see the usage line in each file).
 # They spawn the server with fork/exec, so they build on POSIX hosts only.
 if (NOT WIN32)
-    llama_build(test-aci-server-dspark.cpp)
-    target_include_directories(test-aci-server-dspark PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
-    target_link_libraries(test-aci-server-dspark PRIVATE server-context cpp-httplib)
+    llama_build(test-actual-server-dspark.cpp)
+    target_include_directories(test-actual-server-dspark PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+    target_link_libraries(test-actual-server-dspark PRIVATE server-context cpp-httplib)
 
-    llama_build(test-aci-server-laya.cpp)
-    target_include_directories(test-aci-server-laya PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
-    target_link_libraries(test-aci-server-laya PRIVATE server-context cpp-httplib)
+    llama_build(test-actual-server-laya.cpp)
+    target_include_directories(test-actual-server-laya PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+    target_link_libraries(test-actual-server-laya PRIVATE server-context cpp-httplib)
 endif()
 
 llama_build(test-thread-safety.cpp)

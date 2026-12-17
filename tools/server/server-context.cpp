@@ -5524,7 +5524,7 @@ void server_routes::init_routes() {
             }
         }
 
-        // ACI fork: engine prompt-cache / KV-occupancy gauges (aci-engine.cpp)
+        // ACI fork: engine prompt-cache / KV-occupancy gauges (actual-engine.cpp)
         if (aci_metrics) {
             prometheus << aci_metrics();
         }
@@ -5661,7 +5661,7 @@ void server_routes::init_routes() {
             }
         }
 
-        // ACI fork: engine capabilities block (aci-engine.cpp)
+        // ACI fork: engine capabilities block (actual-engine.cpp)
         if (aci_props) {
             props["aci"] = aci_props();
         }
@@ -5857,7 +5857,7 @@ void server_routes::init_routes() {
         // ACI fork: previous_response_id chains, item_reference items and
         // compaction items are expanded against the bounded in-memory store
         // before the Responses -> Chat Completions conversion
-        // (tools/server/aci-responses.cpp)
+        // (tools/server/actual-responses.cpp)
         bool store_response = true;
         json expanded_input;
         if (aci_responses) {

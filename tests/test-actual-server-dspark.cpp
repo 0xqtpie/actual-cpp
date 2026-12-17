@@ -3,7 +3,7 @@
 // it, capabilities are read from /props, and greedy outputs must match the
 // no-drafter baseline.
 //
-// usage: test-aci-server-dspark ACI_SERVER TARGET_GGUF DSPARK_GGUF
+// usage: test-actual-server-dspark ACI_SERVER TARGET_GGUF DSPARK_GGUF
 
 #include <cpp-httplib/httplib.h>
 #include <nlohmann/json.hpp>

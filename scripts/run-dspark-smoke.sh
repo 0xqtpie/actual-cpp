@@ -14,4 +14,4 @@ draft_path=$3
 [[ -f "$target_path" ]] || { echo "target GGUF not found: $target_path" >&2; exit 2; }
 [[ -f "$draft_path" ]] || { echo "DSpark GGUF not found: $draft_path" >&2; exit 2; }
 
-"$build_dir/bin/test-aci-server-dspark" "$build_dir/bin/aci-server" "$target_path" "$draft_path"
+"$build_dir/bin/test-actual-server-dspark" "$build_dir/bin/aci-server" "$target_path" "$draft_path"

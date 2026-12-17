@@ -366,7 +366,7 @@ static bool common_params_speculative_is_default_unset(const common_params_specu
 static void common_params_apply_mtp_defaults(common_params & params) {
     if (!params.aci_spec_auto || !params.aci_dspark_draft.empty()) {
         // --spec-auto off, or a block drafter is configured explicitly; the
-        // engine-side startup policy (aci-policy.cpp) owns the same rule
+        // engine-side startup policy (actual-policy.cpp) owns the same rule
         return;
     }
     const bool model_has_mtp = common_params_model_has_mtp_head(params.model.path);
@@ -3399,7 +3399,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.rpc_serve_cache = true;
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
-    // ---- ACI fork: aci-server engine options (see tools/server/aci-policy.h) ----
+    // ---- ACI fork: aci-server engine options (see tools/server/actual-policy.h) ----
     add_opt(common_arg(
         {"--mtp-draft"}, "FNAME",
         "sidecar MTP draft model for speculative decoding (n_max 4, n_min 0)",

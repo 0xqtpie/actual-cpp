@@ -2,7 +2,7 @@
 // mode: the server is spawned as the Actual client spawns it, capabilities
 // come from /props, and every route is exercised over HTTP.
 //
-// usage: test-aci-server-laya ACI_SERVER LAYA_GGUF FIXTURE [--gpu]
+// usage: test-actual-server-laya ACI_SERVER LAYA_GGUF FIXTURE [--gpu]
 
 #include <cpp-httplib/httplib.h>
 #include <nlohmann/json.hpp>

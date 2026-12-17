@@ -61,19 +61,19 @@ with the per-spawn API key in `LLAMA_API_KEY`. Fork flags:
 ## Laya decision models
 
 A GGUF with `general.architecture = laya` is served without a llama model
-load (`aci-laya.*`, `aci_server_run_laya`).
+load (`actual-laya.*`, `aci_server_run_laya`).
 
 ## Code map
 
-- `aci-policy.*`: speculative policy (MTP auto rule, sidecar MTP, DSpark /
+- `actual-policy.*`: speculative policy (MTP auto rule, sidecar MTP, DSpark /
   DFlash qualification), RPC registration, speculative-mode reporting.
-- `aci-engine.*`: startup wiring, the `/props` `aci` object, `/metrics` lines.
-- `aci-http.*`: `/v1/responses/compact` and the laya serving mode.
-- `aci-parent.*`: the `--parent-pid` watcher (getppid polling on POSIX, a process handle on Windows).
-- `aci-responses.*`: the response store, `previous_response_id` /
+- `actual-engine.*`: startup wiring, the `/props` `aci` object, `/metrics` lines.
+- `actual-http.*`: `/v1/responses/compact` and the laya serving mode.
+- `actual-parent.*`: the `--parent-pid` watcher (getppid polling on POSIX, a process handle on Windows).
+- `actual-responses.*`: the response store, `previous_response_id` /
   `item_reference` / `compaction` expansion.
-- `aci-glibc-compat.c`: with `-DACI_PORTABLE_LINUX=ON` (static Linux builds),
+- `actual-glibc-compat.c`: with `-DACI_PORTABLE_LINUX=ON` (static Linux builds),
   the shim plus static libstdc++/libgcc that let a binary built on a newer
   distro run on glibc 2.35 (Ubuntu 22.04).
-- Tests: `tests/test-aci-policy.cpp`, `tests/test-aci-responses.cpp`,
-  `tests/test-aci-server-dspark.cpp`, `tests/test-aci-server-laya.cpp`.
+- Tests: `tests/test-actual-policy.cpp`, `tests/test-actual-responses.cpp`,
+  `tests/test-actual-server-dspark.cpp`, `tests/test-actual-server-laya.cpp`.

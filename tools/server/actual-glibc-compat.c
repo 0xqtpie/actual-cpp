@@ -27,7 +27,7 @@
 #include <unistd.h>
 
 #if defined(__GLIBC_USE_C2X_STRTOL) && __GLIBC_USE_C2X_STRTOL
-#error "aci-glibc-compat.c must be compiled without the C2X strtol redirects"
+#error "actual-glibc-compat.c must be compiled without the C2X strtol redirects"
 #endif
 
 __attribute__((weak)) int __isoc23_sscanf(const char * str, const char * format, ...) {

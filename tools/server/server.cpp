@@ -6,11 +6,11 @@
 #include "server-tools.h"
 #include "server-mem-guard.h"
 
-#include "aci-engine.h"
-#include "aci-parent.h"
-#include "aci-http.h"
-#include "aci-laya.h"
-#include "aci-policy.h"
+#include "actual-engine.h"
+#include "actual-parent.h"
+#include "actual-http.h"
+#include "actual-laya.h"
+#include "actual-policy.h"
 
 #include "arg.h"
 #include "build-info.h"
@@ -303,7 +303,7 @@ int llama_server(common_params & params, int argc, char ** argv) {
     }
 
     // ACI fork: laya decision models never load a llama context; they serve
-    // from a dedicated route table (tools/server/aci-engine.cpp)
+    // from a dedicated route table (tools/server/actual-engine.cpp)
     if (!is_router_server && aci_laya_model_file(params.model.path.c_str())) {
         return aci_server_run_laya(params, ctx_http);
     }
@@ -400,7 +400,7 @@ int llama_server(common_params & params, int argc, char ** argv) {
     ctx_http.post("/v1/chat/completions/control", ex_wrapper(lazy(&server_routes::post_control)));
     ctx_http.post("/v1/responses",             ex_wrapper(lazy(&server_routes::post_responses_oai)));
     ctx_http.post("/responses",                ex_wrapper(lazy(&server_routes::post_responses_oai)));
-    // ACI fork: Codex-style compaction endpoint (tools/server/aci-responses.cpp)
+    // ACI fork: Codex-style compaction endpoint (tools/server/actual-responses.cpp)
     ctx_http.post("/v1/responses/compact",     ex_wrapper(aci_server_compact_handler(responses_store)));
     ctx_http.post("/responses/compact",        ex_wrapper(aci_server_compact_handler(responses_store)));
     ctx_http.post("/v1/audio/transcriptions",  ex_wrapper(lazy(&server_routes::post_transcriptions_oai)));
@@ -609,7 +609,7 @@ int llama_server(common_params & params, int argc, char ** argv) {
 
         // ACI fork: engine-side speculative policy (embedded MTP-head auto,
         // DSpark/DFlash qualification) and the RPC ring topology, applied
-        // before the load (tools/server/aci-engine.cpp)
+        // before the load (tools/server/actual-engine.cpp)
         std::string aci_dspark_status = "not_configured";
         // everything but the block drafter, for the load-failure retry
         common_params aci_fallback_params;
@@ -655,7 +655,7 @@ int llama_server(common_params & params, int argc, char ** argv) {
         routes.emplace(params, *ctx_server);
 
         // ACI fork: wire the engine capabilities and stats into the routes
-        // (tools/server/aci-engine.cpp)
+        // (tools/server/actual-engine.cpp)
         {
             llama_context * ll_ctx = ctx_server->get_llama_context();
             const uint32_t aci_context_length = ll_ctx != nullptr ? llama_n_ctx(ll_ctx) : 0;

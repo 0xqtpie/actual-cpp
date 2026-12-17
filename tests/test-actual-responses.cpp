@@ -1,7 +1,7 @@
 // ACI fork: unit tests for the bounded /v1/responses store, chain expansion
-// and compaction (tools/server/aci-responses.cpp). Pure JSON, no model.
+// and compaction (tools/server/actual-responses.cpp). Pure JSON, no model.
 
-#include "aci-responses.h"
+#include "actual-responses.h"
 
 #include <cstdio>
 #include <iostream>
@@ -337,9 +337,9 @@ int main() {
     test_final_response_extraction();
 
     if (failures > 0) {
-        std::fprintf(stderr, "test-aci-responses: %d failure(s)\n", failures);
+        std::fprintf(stderr, "test-actual-responses: %d failure(s)\n", failures);
         return 1;
     }
-    std::cout << "test-aci-responses: all tests passed\n";
+    std::cout << "test-actual-responses: all tests passed\n";
     return 0;
 }
