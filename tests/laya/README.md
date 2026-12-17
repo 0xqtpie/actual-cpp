@@ -19,11 +19,11 @@ uv pip install --python .laya-venv/bin/python -r tests/laya/requirements.txt
 .laya-venv/bin/python -c 'from huggingface_hub import snapshot_download; snapshot_download("convaiinnovations/laya-multilingual", revision="e4e9ddf21a7b1903b7acffd8814ad4307bf63a67", local_dir=".laya-model")'
 .laya-venv/bin/python convert_hf_to_gguf.py .laya-model --outfile .laya-model/laya-f16.gguf --outtype f16
 cmake -S . -B build-laya -DCMAKE_BUILD_TYPE=Release -DLLAMA_BUILD_TESTS=ON -DLLAMA_BUILD_SERVER=ON -DLLAMA_BUILD_UI=OFF -DLLAMA_BUILD_APP=OFF
-cmake --build build-laya --target llama-laya-cli test-aci-laya -j 4
+cmake --build build-laya --target llama-laya-cli actual-server test-actual-server-laya -j 4
 LAYA_MODEL_DIR="$PWD/.laya-model" .laya-venv/bin/python tests/laya/gen_fixtures.py
 .laya-venv/bin/python tests/laya/check_parity.py build-laya/bin/llama-laya-cli .laya-model/laya-f16.gguf
 .laya-venv/bin/python tests/laya/check_parity.py build-laya/bin/llama-laya-cli .laya-model/laya-f16.gguf --device gpu
-build-laya/bin/test-aci-laya .laya-model/laya-f16.gguf tests/laya/golden/mixed_unicode.json
+build-laya/bin/test-actual-server-laya build-laya/bin/actual-server .laya-model/laya-f16.gguf tests/laya/golden/mixed_unicode.json
 ```
 
 Use F16. The initial Q8_0 experiment (F16 embeddings and scorer/action weights)
@@ -81,11 +81,11 @@ CUDACXX=/usr/local/cuda/bin/nvcc cmake -S . -B build-cuda \
   -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=121 \
   -DLLAMA_BUILD_TESTS=ON -DLLAMA_BUILD_SERVER=ON \
   -DLLAMA_BUILD_UI=OFF -DLLAMA_BUILD_APP=OFF -DCMAKE_BUILD_TYPE=Release
-cmake --build build-cuda --target llama-laya-cli test-aci-laya -j4
+cmake --build build-cuda --target llama-laya-cli actual-server test-actual-server-laya -j4
 uv run --no-project --python 3.13 python tests/laya/check_parity.py \
   build-cuda/bin/llama-laya-cli .laya-model/laya-f16.gguf \
   --device gpu --require-backend CUDA0
-build-cuda/bin/test-aci-laya .laya-model/laya-f16.gguf \
+build-cuda/bin/test-actual-server-laya build-cuda/bin/actual-server .laya-model/laya-f16.gguf \
   tests/laya/golden/mixed_unicode.json --gpu
 ```
 

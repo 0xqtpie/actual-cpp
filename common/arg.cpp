@@ -3379,7 +3379,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg(
         {"--rpc-serve"}, "PORT",
         "Run as RPC worker server on PORT instead of HTTP server.\n"
-        "This makes actual-server act like actual-rpc.",
+        "This makes actual-server act like ggml-rpc-server.",
         [](common_params & params, int value) {
             params.rpc_serve_port = value;
         }
