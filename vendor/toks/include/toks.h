@@ -31,8 +31,8 @@ extern "C" {
  * compatibility is TOKS_ABI_*: a release that changes the abi bumps both. */
 #define TOKS_VERSION_MAJOR 0
 #define TOKS_VERSION_MINOR 3
-#define TOKS_VERSION_PATCH 2
-#define TOKS_VERSION       "0.3.2"
+#define TOKS_VERSION_PATCH 4
+#define TOKS_VERSION       "0.3.4"
 
 #if defined(_WIN32)
 #  if defined(TOKS_BUILD_SHARED)
@@ -301,7 +301,9 @@ typedef struct toks_info {
     uint32_t paths;                 /* bitset of TOKS_PATH_*: stages running on compiled fast paths */
     uint64_t cpu_features;          /* the platform layer's feature bits */
     uint64_t max_text;              /* TOKS_MAX_TEXT */
-    uint32_t control_isolation;     /* 1 when SPEC §3.6 is certified for this tokenizer */
+    uint32_t control_isolation;     /* 1 when SPEC §3.6 is certified for this tokenizer: no added token's id comes
+                                       out of a TOKS_ADDED_NONE encode of any bytes (proven at load, byte-level bpe;
+                                       0: not proven, docs/algorithms/reach.md) */
     uint32_t rsv;
     uint8_t  source_sha256[32];
     uint8_t  image_sha256[32];
