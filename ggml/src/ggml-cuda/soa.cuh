@@ -105,7 +105,7 @@ static __device__ __forceinline__ int soa_x_quant_block_sum(int8_t q) {
     int sum = q;
 #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
-        sum += __shfl_xor_sync(0xFFFFFFFFu, sum, offset, 32);
+        sum += ggml_cuda_shfl_xor(sum, offset, 32);
     }
     return sum;
 }

@@ -417,7 +417,7 @@ static __global__ void rms_norm_silu_gate_128(const float * x, const float * wei
         float amax = fmaxf(0.0f, fabsf(v));
 #pragma unroll
         for (int mask = 16; mask > 0; mask >>= 1) {
-            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, mask, 32));
+            amax = fmaxf(amax, ggml_cuda_shfl_xor(amax, mask, 32));
         }
         const int64_t i = int64_t(offset) + col;
         const int8_t q = soa_x_quant_value(v, amax);
@@ -585,7 +585,7 @@ static __global__ void add_rms_norm_mul_f32(const float * a, const float * b, fl
             float amax = fmaxf(0.0f, fabsf(v));
 #pragma unroll
             for (int offset = 16; offset > 0; offset >>= 1) {
-                amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, offset, 32));
+                amax = fmaxf(amax, ggml_cuda_shfl_xor(amax, offset, 32));
             }
             const int8_t q = soa_x_quant_value(v, amax);
             emit.xq[int64_t(row)*ncols + col] = q;
@@ -1209,33 +1209,6 @@ void ggml_cuda_op_rms_norm_scale_fused(ggml_backend_cuda_context & ctx, ggml_ten
     const int64_t s03 = nb03 / ts0;
 
     rms_norm_f32_cuda<true>(src0, dst_d, ne00, ne01, ne02, ne03, s01, s02, s03, eps, stream, scale);
-}
-
-void ggml_cuda_op_rms_norm_scale_fused(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * scale_tensor) {
-    const ggml_tensor * src0   = dst->src[0];
-    const float *       src0_d = (const float *) src0->data;
-    float *             dst_d  = (float *) scale_tensor->data;
-    cudaStream_t        stream = ctx.stream();
-
-    GGML_ASSERT(src0->type == GGML_TYPE_F32);
-    GGML_ASSERT(scale_tensor->type == GGML_TYPE_F32);
-
-    GGML_TENSOR_UNARY_OP_LOCALS;
-
-    float eps;
-    memcpy(&eps, dst->op_params, sizeof(float));
-    GGML_ASSERT(eps >= 0.0f);
-
-    float scale;
-    memcpy(&scale, (const float *) scale_tensor->op_params + 0, sizeof(float));
-
-    const size_t ts0 = ggml_type_size(src0->type);
-    GGML_ASSERT(nb00 == ts0);
-    const int64_t s01 = nb01 / ts0;
-    const int64_t s02 = nb02 / ts0;
-    const int64_t s03 = nb03 / ts0;
-
-    rms_norm_f32_cuda<true>(src0_d, dst_d, ne00, ne01, ne02, ne03, s01, s02, s03, eps, stream, scale);
 }
 
 void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * mul_tensor) {
