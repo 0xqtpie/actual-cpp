@@ -80,7 +80,7 @@ install(TARGETS ${TARGET} RUNTIME)
 target_link_libraries(${TARGET} PRIVATE llama-server-impl)
 target_compile_features(${TARGET} PRIVATE cxx_std_17)
 
-# ACI fork: portable Linux engine bundles (set by the Actual client's SDK
+# Actual fork: portable Linux engine bundles (set by the Actual client's SDK
 # build). The bundle is built on a newer distro than the
 # oldest one the Actual client supports (Ubuntu 22.04, glibc 2.35), so the
 # executable carries its own libstdc++/libgcc and the glibc compatibility

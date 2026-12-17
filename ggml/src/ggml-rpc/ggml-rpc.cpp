@@ -3194,7 +3194,7 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
                 break;
             }
             case RPC_CMD_SET_TENSOR: {
-                // SET_TENSOR uses ACI's chunked transfer path so that very large
+                // SET_TENSOR uses Actual's chunked transfer path so that very large
                 // tensors don't have to fit in a single recv_msg buffer; we
                 // stream them in fixed-size chunks while computing the cache
                 // hash incrementally.

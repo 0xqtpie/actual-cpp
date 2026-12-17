@@ -1,4 +1,4 @@
-// ACI fork: model-backed parity test for --dspark-draft through the real
+// Actual fork: model-backed parity test for --dspark-draft through the real
 // actual-server HTTP surface: the server is spawned as the Actual client spawns
 // it, capabilities are read from /props, and greedy outputs must match the
 // no-drafter baseline.

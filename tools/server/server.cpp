@@ -135,7 +135,7 @@ int llama_server(int argc, char ** argv) {
         return 1;
     }
 
-    // ACI fork: a managed engine exits with its manager (--parent-pid) in every
+    // Actual fork: a managed engine exits with its manager (--parent-pid) in every
     // mode below, so a crashed manager never leaves it holding model memory
     aci_watch_parent(params.aci_parent_pid);
 
@@ -199,7 +199,7 @@ int llama_server(int argc, char ** argv) {
         const char * cache_dir = nullptr;
         std::string cache_dir_str;
         if (params.rpc_serve_cache) {
-            // ACI fork: --rpc-serve-cache-dir overrides the default cache
+            // Actual fork: --rpc-serve-cache-dir overrides the default cache
             // directory and implies the cache is on. Keep the trailing slash:
             // fs_create_directory_with_parents creates the path prefixes, and
             // the final component is only covered with a trailing separator
@@ -291,7 +291,7 @@ int llama_server(common_params & params, int argc, char ** argv) {
     // note: this is guaranteed to out-live ctx_http and tools
     server_mcp mcp_mgr;
 
-    // ACI fork: ctx_server may be recreated by the DSpark load-failure
+    // Actual fork: ctx_server may be recreated by the DSpark load-failure
     // fallback, so it lives behind a unique_ptr and server_routes is
     // constructed only after a successful load
     auto ctx_server = std::make_unique<server_context>();
@@ -302,13 +302,13 @@ int llama_server(common_params & params, int argc, char ** argv) {
         return 1;
     }
 
-    // ACI fork: laya decision models never load a llama context; they serve
+    // Actual fork: laya decision models never load a llama context; they serve
     // from a dedicated route table (tools/server/actual-engine.cpp)
     if (!is_router_server && aci_laya_model_file(params.model.path.c_str())) {
         return aci_server_run_laya(params, ctx_http);
     }
 
-    // ACI fork: bounded /v1/responses store backing previous_response_id;
+    // Actual fork: bounded /v1/responses store backing previous_response_id;
     // shared by the /v1/responses route wiring and the compact endpoint
     std::shared_ptr<aci_responses_store> responses_store;
     if (params.aci_responses_store_mib > 0) {
@@ -325,7 +325,7 @@ int llama_server(common_params & params, int argc, char ** argv) {
     server_child child; // only used in non-router mode
     std::optional<server_routes> routes;
 
-    // ACI fork: in single-model mode `routes` is constructed only after the
+    // Actual fork: in single-model mode `routes` is constructed only after the
     // model loads, so the registered handlers dispatch through the optional
     // lazily (they are never called before is_ready flips)
     auto lazy = [&routes](auto member) {
@@ -400,7 +400,7 @@ int llama_server(common_params & params, int argc, char ** argv) {
     ctx_http.post("/v1/chat/completions/control", ex_wrapper(lazy(&server_routes::post_control)));
     ctx_http.post("/v1/responses",             ex_wrapper(lazy(&server_routes::post_responses_oai)));
     ctx_http.post("/responses",                ex_wrapper(lazy(&server_routes::post_responses_oai)));
-    // ACI fork: Codex-style compaction endpoint (tools/server/actual-responses.cpp)
+    // Actual fork: Codex-style compaction endpoint (tools/server/actual-responses.cpp)
     ctx_http.post("/v1/responses/compact",     ex_wrapper(aci_server_compact_handler(responses_store)));
     ctx_http.post("/responses/compact",        ex_wrapper(aci_server_compact_handler(responses_store)));
     ctx_http.post("/v1/audio/transcriptions",  ex_wrapper(lazy(&server_routes::post_transcriptions_oai)));
@@ -607,7 +607,7 @@ int llama_server(common_params & params, int argc, char ** argv) {
         };
         set_child_callback();
 
-        // ACI fork: engine-side speculative policy (embedded MTP-head auto,
+        // Actual fork: engine-side speculative policy (embedded MTP-head auto,
         // DSpark/DFlash qualification) and the RPC ring topology, applied
         // before the load (tools/server/actual-engine.cpp)
         std::string aci_dspark_status = "not_configured";
@@ -654,7 +654,7 @@ int llama_server(common_params & params, int argc, char ** argv) {
 
         routes.emplace(params, *ctx_server);
 
-        // ACI fork: wire the engine capabilities and stats into the routes
+        // Actual fork: wire the engine capabilities and stats into the routes
         // (tools/server/actual-engine.cpp)
         {
             llama_context * ll_ctx = ctx_server->get_llama_context();

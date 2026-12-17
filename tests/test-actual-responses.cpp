@@ -1,4 +1,4 @@
-// ACI fork: unit tests for the bounded /v1/responses store, chain expansion
+// Actual fork: unit tests for the bounded /v1/responses store, chain expansion
 // and compaction (tools/server/actual-responses.cpp). Pure JSON, no model.
 
 #include "actual-responses.h"

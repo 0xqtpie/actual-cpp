@@ -482,7 +482,7 @@ llama_build_and_test(
 llama_build_and_test(test-cuda-gemm-ring-gate.cpp)
 target_include_directories(test-cuda-gemm-ring-gate PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda)
 
-# ACI fork: unit tests for the actual-server engine modules; synthetic
+# Actual fork: unit tests for the actual-server engine modules; synthetic
 # GGUFs and pure JSON, no model download
 llama_build_and_test(test-actual-policy.cpp)
 target_include_directories(test-actual-policy PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
@@ -492,7 +492,7 @@ llama_build_and_test(test-actual-responses.cpp)
 target_include_directories(test-actual-responses PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
 target_link_libraries(test-actual-responses PRIVATE server-context)
 
-# ACI fork: model-backed actual-server HTTP tests; the actual-server binary path and
+# Actual fork: model-backed actual-server HTTP tests; the actual-server binary path and
 # the model files are passed explicitly (see the usage line in each file).
 # They spawn the server with fork/exec, so they build on POSIX hosts only.
 if (NOT WIN32)

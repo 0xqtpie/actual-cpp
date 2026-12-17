@@ -2,7 +2,7 @@
 
 #include <cstdint>
 
-// ACI fork: tie the engine's lifetime to its manager (--parent-pid). When
+// Actual fork: tie the engine's lifetime to its manager (--parent-pid). When
 // parent_pid exits, actual-server logs and exits at once, so a crashed or
 // SIGKILLed manager never leaves an engine holding model memory.
 // No-op for parent_pid <= 0.

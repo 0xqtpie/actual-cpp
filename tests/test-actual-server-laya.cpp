@@ -1,4 +1,4 @@
-// ACI fork: model-backed test for the actual-server laya decision-model serving
+// Actual fork: model-backed test for the actual-server laya decision-model serving
 // mode: the server is spawned as the Actual client spawns it, capabilities
 // come from /props, and every route is exercised over HTTP.
 //

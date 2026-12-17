@@ -1,4 +1,4 @@
-// ACI fork: actual-server engine wiring. Owns the fork-specific startup policy
+// Actual fork: actual-server engine wiring. Owns the fork-specific startup policy
 // (speculative decoding, RPC ring), the laya decision-model serving mode, the
 // /props "aci" object, the /metrics extension and the /v1/responses/compact
 // route. See tools/server/README-actual.md (managed-engines contract).

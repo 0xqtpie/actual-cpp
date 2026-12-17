@@ -329,7 +329,7 @@ llama_context_params server_speculative_fit_context_params(
     if (spec_mtp) {
         cparams.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
     }
-    // ACI fork: like common_speculative_init_result, every draft context sees
+    // Actual fork: like common_speculative_init_result, every draft context sees
     // the target context. MTP heads and block drafters (DFlash, DSpark) cannot
     // be created without it, so measuring them standalone failed the fit.
     cparams.ctx_other = ctx_tgt;
@@ -5116,7 +5116,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
     auto & rd = res->rd;
     auto & params = this->params;
 
-    // ACI fork: /v1/responses completion hook (response store); never fails
+    // Actual fork: /v1/responses completion hook (response store); never fails
     // the response it observes
     auto emit_final = [&on_final](const json & final_json) {
         if (!on_final) {
@@ -5371,7 +5371,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                         output = format_oai_sse(res_json);
                     }
                     if (dynamic_cast<server_task_result_cmpl_final*>(result.get()) != nullptr && on_final) {
-                        // ACI fork: the response-store observer sees the final
+                        // Actual fork: the response-store observer sees the final
                         // result (for OAI_RESP: the terminal-event array)
                         try {
                             on_final(res_json);
@@ -5524,7 +5524,7 @@ void server_routes::init_routes() {
             }
         }
 
-        // ACI fork: engine prompt-cache / KV-occupancy gauges (actual-engine.cpp)
+        // Actual fork: engine prompt-cache / KV-occupancy gauges (actual-engine.cpp)
         if (aci_metrics) {
             prometheus << aci_metrics();
         }
@@ -5661,7 +5661,7 @@ void server_routes::init_routes() {
             }
         }
 
-        // ACI fork: engine capabilities block (actual-engine.cpp)
+        // Actual fork: engine capabilities block (actual-engine.cpp)
         if (aci_props) {
             props["aci"] = aci_props();
         }
@@ -5846,7 +5846,7 @@ void server_routes::init_routes() {
         std::vector<raw_buffer> files;
         json body = json::parse(req.body);
 
-        // ACI fork: background mode needs a job queue and response retrieval,
+        // Actual fork: background mode needs a job queue and response retrieval,
         // which this server does not have. Refuse it rather than answer
         // synchronously a client that expects to poll.
         if (json_value(body, "background", false)) {
@@ -5854,7 +5854,7 @@ void server_routes::init_routes() {
             return res;
         }
 
-        // ACI fork: previous_response_id chains, item_reference items and
+        // Actual fork: previous_response_id chains, item_reference items and
         // compaction items are expanded against the bounded in-memory store
         // before the Responses -> Chat Completions conversion
         // (tools/server/actual-responses.cpp)
@@ -5916,7 +5916,7 @@ void server_routes::init_routes() {
 
     this->post_responses_tok_oai = [this](const server_http_req & req) {
         if (aci_responses) {
-            // ACI fork: count tokens over the expanded chain as well
+            // Actual fork: count tokens over the expanded chain as well
             auto res = create_response();
             try {
                 const json body0 = json::parse(req.body);
