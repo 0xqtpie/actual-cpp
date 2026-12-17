@@ -2448,7 +2448,7 @@ static int test_multi_seq_weight_mm(const std::string & arch_filter, const size_
         if (!arch_matches(arch_filter, arch) || !fixture_arch(arch)) {
             continue;
         }
-        if (!llm_arch_is_recurrent(arch) && !llm_arch_is_hybrid(arch)) {
+        if (!llama_arch_is_recurrent(arch) && !llama_arch_is_hybrid(arch)) {
             continue; // only recurrent memory splits a ubatch into equal per-sequence slices
         }
         const multi_seq_mm_exemption * whole = multi_seq_mm_find_exemption(arch, nullptr);
@@ -2693,7 +2693,7 @@ static int test_scattered_seq(const std::string & arch_filter, const size_t seed
             if (!arch_matches(arch_filter, arch) || !fixture_arch(arch)) {
                 continue;
             }
-            if (!llm_arch_is_recurrent(arch) && !llm_arch_is_hybrid(arch)) {
+            if (!llama_arch_is_recurrent(arch) && !llama_arch_is_hybrid(arch)) {
                 continue; // the memories that join scattered sequences
             }
             if (arch == LLM_ARCH_LFM2 || arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP ||
@@ -2709,7 +2709,7 @@ static int test_scattered_seq(const std::string & arch_filter, const size_t seed
             llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, {});
             for (const bool flash_attn : { true, false }) {
                 check(model.get(), llama_arch_name(arch), 0, flash_attn, 9, 64,
-                    flash_attn || llm_arch_is_recurrent(arch) ? SCATTERED_SEQ_JOINS : SCATTERED_SEQ_SPLITS);
+                    flash_attn || llama_arch_is_recurrent(arch) ? SCATTERED_SEQ_JOINS : SCATTERED_SEQ_SPLITS);
             }
         }
 
@@ -2772,7 +2772,7 @@ static int test_layer_inp_extraction(const std::string & arch_filter, const size
             continue;
         }
 
-        const bool extracts = llm_arch_extracts_layer_inp(arch);
+        const bool extracts = llama_arch_extracts_layer_inp(arch);
 
         if (!extracts) {
             // an arch outside the list must be reported as non-extracting, spot-check a few
@@ -2807,7 +2807,7 @@ static int test_layer_inp_extraction(const std::string & arch_filter, const size
         const uint32_t n_layer = llama_model_n_layer(model_and_ctx.first.get());
 
         // request every tap: 0..n_layer-1 always, n_layer only where the arch claims it
-        const bool final_ok = llm_arch_extracts_layer_inp_final(arch);
+        const bool final_ok = llama_arch_extracts_layer_inp_final(arch);
         for (uint32_t lid = 0; lid <= n_layer; ++lid) {
             if (lid < n_layer || final_ok) {
                 llama_set_embeddings_layer_inp(lctx, lid, true);

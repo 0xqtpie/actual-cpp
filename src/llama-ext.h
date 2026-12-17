@@ -33,6 +33,13 @@ LLAMA_API bool llama_arch_supports_sm_tensor(llm_arch arch);
 
 LLAMA_API bool llama_arch_supports_mixed_batch(llm_arch arch);
 
+LLAMA_API bool llama_arch_is_recurrent(llm_arch arch);
+LLAMA_API bool llama_arch_is_hybrid(llm_arch arch);
+
+// the arch publishes layer inputs (and the final one) for llama_set_embeddings_layer_inp()
+LLAMA_API bool llama_arch_extracts_layer_inp(llm_arch arch);
+LLAMA_API bool llama_arch_extracts_layer_inp_final(llm_arch arch);
+
 // FIXME temporary function for better error messages
 LLAMA_API bool llama_arch_supports_save(llm_arch arch);
 

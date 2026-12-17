@@ -1799,6 +1799,22 @@ bool llama_arch_supports_sm_tensor(llm_arch arch) {
     return llm_arch_supports_sm_tensor(arch);
 }
 
+bool llama_arch_is_recurrent(llm_arch arch) {
+    return llm_arch_is_recurrent(arch);
+}
+
+bool llama_arch_is_hybrid(llm_arch arch) {
+    return llm_arch_is_hybrid(arch);
+}
+
+bool llama_arch_extracts_layer_inp(llm_arch arch) {
+    return llm_arch_extracts_layer_inp(arch);
+}
+
+bool llama_arch_extracts_layer_inp_final(llm_arch arch) {
+    return llm_arch_extracts_layer_inp_final(arch);
+}
+
 bool llama_arch_supports_mixed_batch(llm_arch arch) {
     return llm_arch_supports_mixed_batch(arch);
 }
