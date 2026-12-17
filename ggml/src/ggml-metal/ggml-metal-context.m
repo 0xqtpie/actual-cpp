@@ -480,22 +480,32 @@ bool ggml_metal_cpy_tensor_async(ggml_metal_t ctx_src, ggml_metal_t ctx_dst, con
         }
 
         id<MTLCommandQueue> dst_queue = ggml_metal_device_get_queue(ctx_dst->dev);
-        id<MTLCommandBuffer> sync_cmd_buf = [dst_queue commandBuffer];
+        id<MTLCommandQueue> queue     = ggml_metal_device_get_queue(ctx_src->dev);
 
-        ggml_metal_event_encode_signal(ctx_dst->ev_sync, sync_cmd_buf);
+        // the copy must run after the work that ctx_dst has in flight. on one queue the commit order
+        // already gives that. a copy that waits for an event there is failed by the driver with a GPU timeout
+        // when the work ahead of it takes more than about 5 s
+        const bool same_queue = dst_queue == queue;
 
-        [sync_cmd_buf commit];
+        if (!same_queue) {
+            id<MTLCommandBuffer> sync_cmd_buf = [dst_queue commandBuffer];
 
-        [ctx_dst->cmd_bufs_ext addObject:sync_cmd_buf];
-        ctx_dst->cmd_buf_last = sync_cmd_buf;
+            ggml_metal_event_encode_signal(ctx_dst->ev_sync, sync_cmd_buf);
 
-        [sync_cmd_buf retain];
+            [sync_cmd_buf commit];
+
+            [ctx_dst->cmd_bufs_ext addObject:sync_cmd_buf];
+            ctx_dst->cmd_buf_last = sync_cmd_buf;
+
+            [sync_cmd_buf retain];
+        }
 
         // queue the copy operation into the Metal context
         // this will be queued at the end, after any currently ongoing GPU operations
-        id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx_src->dev);
         id<MTLCommandBuffer> cmd_buf = [queue commandBuffer];
-        ggml_metal_event_encode_wait(ctx_dst->ev_sync, cmd_buf);
+        if (!same_queue) {
+            ggml_metal_event_encode_wait(ctx_dst->ev_sync, cmd_buf);
+        }
         id<MTLBlitCommandEncoder> encoder = [cmd_buf blitCommandEncoder];
 
         [encoder copyFromBuffer:bid_src.metal
@@ -520,7 +530,7 @@ bool ggml_metal_cpy_tensor_async(ggml_metal_t ctx_src, ggml_metal_t ctx_dst, con
 
         [cmd_buf retain];
 
-        if (ggml_metal_device_get_queue(ctx_dst->dev) == queue) {
+        if (same_queue) {
             // Both contexts commit to the same serial queue, so whatever ctx_dst commits from here on already runs
             // after the copy. A wait-for-event buffer would add nothing and is unsafe: it stays blocked behind all
             // the work ctx_src still has in flight, and the driver fails a command buffer that is blocked for about
