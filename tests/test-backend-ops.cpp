@@ -2745,12 +2745,13 @@ struct test_get_rows : public test_case {
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
             if (t->type == GGML_TYPE_I32) {
                 if (ggml_is_view_op(t->op)) { continue; }
-                // rows
-                std::vector<int> data(r*be1*be2);
-                for (int i = 0; i < r*be1*be2; i++) {
+                // rows: fill the whole tensor, which is larger than r*be1*be2 when broadcasting
+                const size_t n_rows = (size_t) ggml_nelements(t);
+                std::vector<int> data(n_rows);
+                for (size_t i = 0; i < n_rows; i++) {
                     data[i] = rand() % m;
                 }
-                ggml_backend_tensor_set(t, data.data(), 0, r * be1 * be2 * sizeof(int));
+                ggml_backend_tensor_set(t, data.data(), 0, n_rows * sizeof(int));
             } else {
                 init_tensor_uniform(t);
             }
