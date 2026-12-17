@@ -20,7 +20,7 @@
 #include <vector>
 
 // ---------------------------------------------------------------------------
-// speculative policy + RPC ring
+// speculative policy
 // ---------------------------------------------------------------------------
 
 bool aci_server_configure_speculative(
@@ -45,19 +45,6 @@ bool aci_server_configure_speculative(
         LOG_WRN("%s: DSpark disabled: %s\n", __func__, dspark_status.c_str());
     }
     return configured;
-}
-
-bool aci_server_register_rpc_ring(const common_params & params, std::string & error) {
-    if (params.rpc_servers.empty() || params.rpc_topology != RPC_TOPOLOGY_RING) {
-        return true;
-    }
-
-    uint32_t n_layers = 0;
-    if (!aci_model_path_layer_count(params.model.path, n_layers)) {
-        error = "failed to read model layer count for RPC ring topology";
-        return false;
-    }
-    return aci_register_rpc_ring(params, n_layers, error);
 }
 
 // ---------------------------------------------------------------------------

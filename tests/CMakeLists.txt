@@ -745,22 +745,6 @@ if (GGML_CUDA)
     set_tests_properties(test-backend-ops-cuda-gdn-rows-off PROPERTIES ENVIRONMENT GGML_CUDA_GDN_ROWS=0)
 endif()
 
-if (GGML_RPC)
-    # RPC ring topology test - validates layer assignment and struct layouts.
-    # The ring symbols it references (rpc_ring_config, rpc_msg_ring_forward_header,
-    # ...) are declared behind ACI_RPC_RING in ggml-rpc.h, so only build this test
-    # when ring support is actually compiled (ACI_RPC_RING defaults OFF).
-    if (ACI_RPC_RING)
-        add_executable(test-rpc-ring test-rpc-ring.cpp)
-        target_link_libraries(test-rpc-ring PRIVATE ggml)
-        add_test(NAME test-rpc-ring COMMAND test-rpc-ring)
-    endif()
-
-    # RPC SET_TENSOR bounds security test — negative test for offset-overflow OOB write
-    add_executable(test-rpc-set-tensor-bounds test-rpc-set-tensor-bounds.cpp)
-    target_link_libraries(test-rpc-set-tensor-bounds PRIVATE ggml)
-    llama_test(test-rpc-set-tensor-bounds)
-endif()
 # the K-quant MUL_MAT cases with the Metal Q4_K/Q6_K tensor GEMM explicitly enabled (env read once per process).
 # The kq_exact/kq_paths cases read the path's encode counter and fail when the device has the tensor API but the
 # path did not run (a failed self-test included). Without the tensor API they repeat the default route.

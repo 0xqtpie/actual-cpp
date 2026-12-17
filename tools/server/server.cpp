@@ -947,23 +947,13 @@ static int server_run_instance(common_params & params, server_role & role, commo
     notify_status(SERVER_MODEL_STATUS_LOADING);
 
     // Actual fork: engine-side speculative policy (embedded MTP-head auto,
-    // DSpark/DFlash qualification) and the RPC ring topology, applied
+    // DSpark/DFlash qualification), applied
     // before the load (tools/server/actual-engine.cpp)
     std::string aci_dspark_status = "not_configured";
     // everything but the block drafter, for the load-failure retry
     common_params aci_fallback_params;
     const bool aci_dspark_configured =
         aci_server_configure_speculative(params, aci_dspark_status, aci_fallback_params);
-    {
-        std::string aci_error;
-        if (!aci_server_register_rpc_ring(params, aci_error)) {
-            notify_status(SERVER_MODEL_STATUS_UNLOADED, {{"exit_code", 1}});
-            clean_up();
-            ctx_http.join();
-            SRV_ERR("%s\n", aci_error.c_str());
-            return 1;
-        }
-    }
 
     if (!ctx_server->load_model(params)) {
         bool retry = aci_dspark_configured;
