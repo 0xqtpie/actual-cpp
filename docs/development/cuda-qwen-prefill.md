@@ -1,6 +1,6 @@
 # Qwen prefill on RTX Blackwell
 
-The CUDA path combines chunked gated delta net, transposed concatenation,
+The CUDA path combines upstream's gated delta net kernels with transposed concatenation,
 Q8 activation reuse, RMS/SiLU fusion, and Q8 tile/scaling improvements. It
 preserves the GGUF quantization and KV type selected by the caller. No benchmark
 environment variables are required.
@@ -49,15 +49,6 @@ lengths, and independent counterbalanced processes for throughput comparisons.
 Measure native throughput separately from profiling. Retain both cold and warm
 request measurements and check actual prompt-token reuse. Operator/lifecycle
 tests do not replace full-model quality or repeated serving verification.
-
-## Provenance
-
-The chunked GDN work adapts the MIT-licensed proof of concept by Jesus Gulfo
-(jesdga95) in https://github.com/ggml-org/llama.cpp/discussions/28514 . The source
-attachment is `01-cuda-chunked-gdn-and-graph-fusions.patch`, SHA256
-`eca4af17d82d4cb82ae8660017fbf8190ec3385fe0fad94ec230e07d3fe5e2b6`.
-The adaptation narrows dispatch and adds alignment, retained-state, extreme-gate,
-and graph fusion regressions.
 
 This fork's CI builds and tests changes. Merging does not update the Actual
 Client dependency pin or deploy a service. Downstream adoption requires a

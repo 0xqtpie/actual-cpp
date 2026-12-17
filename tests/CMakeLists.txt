@@ -715,34 +715,15 @@ if (GGML_CUDA)
     llama_test(test-backend-ops NAME test-backend-ops-cuda-q8soa-min-ne11
                ARGS test -b CUDA0 -o MUL_MAT -p "^n=5120,k=5120,t=(64|300)$")
     set_tests_properties(test-backend-ops-cuda-q8soa-min-ne11 PROPERTIES ENVIRONMENT GGML_CUDA_Q8_0_SOA_GEMM_MIN_NE11=1)
-    # the multi-sequence GDN state gather cases with the GDN launched one sequence at a time, ascending and
-    # descending: every (writer, reader) sequence pair runs writer-first in one of the two, so a write-back row
-    # the gather fails to protect is caught on every run instead of when the scheduler happens to order it
-    llama_test(test-backend-ops NAME test-backend-ops-cuda-gdn-seq-asc
-               ARGS test -b CUDA0 -o GDN_STATE_GATHER)
-    set_tests_properties(test-backend-ops-cuda-gdn-seq-asc PROPERTIES ENVIRONMENT GGML_CUDA_GDN_SEQ_ORDER=asc)
-    llama_test(test-backend-ops NAME test-backend-ops-cuda-gdn-seq-desc
-               ARGS test -b CUDA0 -o GDN_STATE_GATHER)
-    set_tests_properties(test-backend-ops-cuda-gdn-seq-desc PROPERTIES ENVIRONMENT GGML_CUDA_GDN_SEQ_ORDER=desc)
-    # the GDN, conv-state and gated-norm cases at the default environment, where GB10 runs the tensor-core GDN kernels
-    # (gdn_rows), the conv-state prefill fusion and the fused RMS norm + SiLU gate projection; the plain
-    # test-backend-ops ctest is excluded there
+    # the GDN and conv-state cases; the plain test-backend-ops ctest is excluded on GB10
     llama_test(test-backend-ops NAME test-backend-ops-cuda-gdn
-               ARGS test -b CUDA0 -o GATED_DELTA_NET,GDN_LAYOUT_EXACT,SSM_CONV_STATE,CONV_CHAIN_EXACT,SSM_CONV)
+               ARGS test -b CUDA0 -o GATED_DELTA_NET,SSM_CONV_STATE,CONV_CHAIN_EXACT,SSM_CONV)
     set_tests_properties(test-backend-ops-cuda-gdn PROPERTIES ENVIRONMENT_MODIFICATION
-        "GGML_CUDA_GDN_MMA=unset:;GGML_CUDA_GDN_ROWS=unset:;GGML_CUDA_DISABLE_FUSION=unset:")
+        "GGML_CUDA_DISABLE_FUSION=unset:")
     llama_test(test-backend-ops NAME test-backend-ops-cuda-rms-silu
                ARGS test -b CUDA0 -o MUL,ADD -p "^rms_silu_projection,")
     set_tests_properties(test-backend-ops-cuda-rms-silu PROPERTIES ENVIRONMENT_MODIFICATION
         "GGML_CUDA_DISABLE_FUSION=unset:")
-    # the fp32 chunked/recurrent GDN kernels, the reference twin GB10 no longer runs by default
-    llama_test(test-backend-ops NAME test-backend-ops-cuda-gdn-mma-off
-               ARGS test -b CUDA0 -o GATED_DELTA_NET)
-    set_tests_properties(test-backend-ops-cuda-gdn-mma-off PROPERTIES ENVIRONMENT GGML_CUDA_GDN_MMA=0)
-    # gdn_single<16, 128> on aligned rows, where gdn_rows otherwise runs
-    llama_test(test-backend-ops NAME test-backend-ops-cuda-gdn-rows-off
-               ARGS test -b CUDA0 -o GATED_DELTA_NET,GDN_LAYOUT_EXACT)
-    set_tests_properties(test-backend-ops-cuda-gdn-rows-off PROPERTIES ENVIRONMENT GGML_CUDA_GDN_ROWS=0)
 endif()
 
 # the K-quant MUL_MAT cases with the Metal Q4_K/Q6_K tensor GEMM explicitly enabled (env read once per process).

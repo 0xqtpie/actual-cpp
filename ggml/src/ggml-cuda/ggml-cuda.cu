@@ -5012,21 +5012,13 @@ static int64_t ggml_backend_cuda_kq_route_counter(ggml_backend_t backend, const 
     return -1;
 }
 
-// Test hook (test-backend-ops): how often a CUDA graph fusion `name` ran on this backend ("ssm_conv_state": the
-// conv-state SSM_CONV kernel), or 1/0 for whether the tensor-core GDN kernels are enabled ("gdn_mma_enabled"); -1 when
-// the backend is not CUDA or the name is unknown.
+// Test hook (test-backend-ops): how often a CUDA graph fusion `name` ran on this backend; -1 when the backend is not
+// CUDA or the name is unknown.
 static int64_t ggml_backend_cuda_fusion_counter(ggml_backend_t backend, const char * name) {
     if (!ggml_backend_is_cuda(backend)) {
         return -1;
     }
     const ggml_backend_cuda_context * ctx = (const ggml_backend_cuda_context *) backend->context;
-    if (strcmp(name, "ssm_conv_state") == 0) {
-        return ctx->ssm_conv_state_fusions;
-    }
-    if (strcmp(name, "gdn_mma_enabled") == 0) {
-        // the chunked GDN kernel has no switch of its own, see ggml_cuda_gdn_mma_supported
-        return 0;
-    }
     if (strcmp(name, "mmq_few") == 0) {
         return ctx->mmq_few_launches;
     }

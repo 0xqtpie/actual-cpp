@@ -1306,8 +1306,8 @@ static bool q4k_takes_batch(ggml_backend_t backend, int64_t t) {
     return (t % 2048 == 0 ? 2048 : t % 2048) >= min_slice;
 }
 
-// How often the CUDA graph fusion `name` ran on backend (ggml_backend_cuda_fusion_counter: "ssm_conv_state"; or
-// "gdn_mma_enabled", 1 when the tensor-core GDN kernels are on), or -1 when the backend is not CUDA.
+// How often the CUDA graph fusion `name` ran on backend (ggml_backend_cuda_fusion_counter), or -1 when the backend is
+// not CUDA.
 static int64_t cuda_fusion_counter(ggml_backend_t backend, const char * name) {
     ggml_backend_dev_t dev = ggml_backend_get_device(backend);
     ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
@@ -7441,219 +7441,6 @@ struct test_gdn_extreme_gate : public test_gated_delta_net {
     }
 };
 
-// GDN_STATE_GATHER: whole-graph reproduction of the Qwen3.8 decode op chain around the
-// gated_delta_net, so the decode-stack CUDA fusions actually see the model-shaped graph:
-//
-//   GET_ROWS(ssm_cache) -> reshape_4d -> gdn(q,k,v,g,b, state)   (state gather, elided copy)
-//   GET_ROWS(ssm_cache) -> extra rows -> CPY into cache view      (build_rs "extra" copy)
-//   CPY(view(gdn tail) -> view(ssm_cache))                        (state write-back)
-//
-// Mirrors src/llama-graph.cpp build_rs (3360-3378) and src/models/delta-net-base.cpp
-// build_recurrent_attn (555-603). The written-back ssm_cache contents are compared as a
-// test output in addition to the attention output. The build_rs state-zero clear and the
-// zero-sized extra copy of plain decode are omitted (the matcher ignores them).
-//
-// row_map picks the row ids (s_copy) the sequences gather; sequence s writes back row rs_head + s.
-// The recurrent cache permutes and shares cells between ubatches, so with several sequences a
-// gathered row can be another sequence's write-back row: those maps catch a kernel that lets one
-// sequence's write-back land before another sequence has read its state.
-//
-// K > 1 is the MTP rollback layout (n_rs_seq = K - 1): the cache holds K planes of mem_size rows
-// (llama-memory-recurrent.cpp:99), the gdn writes its newest min(T, K) snapshots and sequence s's
-// slot k goes to row k*mem_size + rs_head + s (delta-net-base.cpp:640-655). plane offsets the
-// gathered rows by plane*mem_size, as after a rollback that reads another plane.
-//
-// Which sequence's blocks run first is up to the scheduler, so an unprotected row may still pass.
-// GGML_CUDA_GDN_SEQ_ORDER=asc|desc makes the CUDA GDN run one sequence per launch in that order;
-// tests/CMakeLists.txt runs these cases in both orders, so every (writer, reader) pair runs
-// writer-first in one of them.
-enum gdn_row_map {
-    GDN_ROWS_IDENTITY,  // s -> rs_head + s
-    GDN_ROWS_REVERSED,  // s -> rs_head + n_seqs-1-s
-    GDN_ROWS_ROTATED,   // s -> rs_head + (s+1) % n_seqs
-    GDN_ROWS_SHARED,    // s -> rs_head + (s & ~1): pairs share the even sequence's row
-    GDN_ROWS_MIXED,     // even s read rows below rs_head, odd s the reversed rows
-};
-
-struct test_gdn_state_gather : public test_case {
-    const int64_t head_count;
-    const int64_t head_size;
-    const int64_t n_seq_tokens;
-    const int64_t n_seqs;
-    const int64_t n_rs_extra; // rollback rows build_rs moves with a second GET_ROWS+CPY
-    const int     row_map;
-    const int64_t rs_head;    // first written cache row
-    const int64_t K;          // snapshot slots (1 + n_rs_seq)
-    const int64_t plane;      // rollback plane the gathered rows sit in
-
-    std::string vars() override {
-        return VARS_TO_STR9(head_count, head_size, n_seq_tokens, n_seqs, n_rs_extra, row_map, rs_head, K, plane);
-    }
-
-    std::string op_desc(ggml_tensor * t) override {
-        GGML_UNUSED(t);
-        return "GDN_STATE_GATHER";
-    }
-
-    bool run_whole_graph() override { return true; }
-
-    test_gdn_state_gather(int64_t head_count = 4, int64_t head_size = 128, int64_t n_seq_tokens = 1,
-            int64_t n_seqs = 1, int64_t n_rs_extra = 0, int row_map = GDN_ROWS_IDENTITY, int64_t rs_head = 0,
-            int64_t K = 1, int64_t plane = 0)
-        : head_count(head_count), head_size(head_size), n_seq_tokens(n_seq_tokens),
-          n_seqs(n_seqs), n_rs_extra(n_rs_extra), row_map(row_map), rs_head(rs_head), K(K), plane(plane) {}
-
-    ggml_tensor * build_graph(ggml_context * ctx) override {
-        const int64_t S_v = head_size;
-        const int64_t H   = head_count;
-        const int64_t T   = n_seq_tokens;
-        const int64_t B   = n_seqs;
-        const int64_t D   = S_v * S_v * H; // per-sequence state row size (n_embd_s)
-
-        // the recurrent-state cache: one row per (rollback slot, sequence), like
-        // llama_memory_recurrent's s_l tensor (src/llama-memory-recurrent.cpp:101)
-        const int64_t mem_size = rs_head + B + n_rs_extra;
-        const int64_t n_rs     = mem_size * K;
-        ssm_cache = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D, n_rs);
-        ggml_set_name(ssm_cache, "ssm_cache");
-
-        // build_rs (src/llama-graph.cpp:3360-3378)
-        ggml_tensor * states = ggml_reshape_2d(ctx, ssm_cache, D, n_rs);
-        ggml_tensor * s_copy_main  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, B);
-        ggml_set_name(s_copy_main, "s_copy_main");
-
-        // the state rows the gdn consumes (GET_ROWS at llama-graph.cpp:3370, then the
-        // reshape_4d qwen35.cpp:392 applies) — expanded first so the extra-row copy below
-        // lands between the GET_ROWS and the gdn, exactly as build_rs orders it
-        ggml_tensor * state = ggml_reshape_4d(ctx,
-            ggml_get_rows(ctx, states, s_copy_main), S_v, S_v, H, B);
-        if (gf != nullptr) {
-            ggml_build_forward_expand(gf, state);
-        }
-
-        // the extra rows build_rs copies into the cache tail (llama-graph.cpp:3374-3378): real rows
-        // only when the ubatch's cell range is wider than its sequences (n_rs > n_seqs), with or
-        // without rollback; zero-sized (and omitted) when the cells are contiguous, which is the
-        // steady state of -np N decode, MTP included. The copy writes the cache between the
-        // GET_ROWS and the gdn, which is what makes the matcher refuse the gather
-        if (n_rs_extra > 0) {
-            ggml_tensor * s_copy_extra = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_rs_extra);
-            ggml_set_name(s_copy_extra, "s_copy_extra");
-            ggml_tensor * states_extra = ggml_get_rows(ctx, states, s_copy_extra);
-            if (gf != nullptr) {
-                ggml_build_forward_expand(gf, ggml_cpy(ctx, states_extra,
-                    ggml_view_2d(ctx, ssm_cache, D, n_rs_extra, ssm_cache->nb[1], (rs_head + B) * ssm_cache->nb[1])));
-            }
-        }
-
-        // the delta-net inputs (qwen35.cpp build_layer_attn_linear shapes)
-        ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S_v, H, T, B);
-        ggml_tensor * k = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S_v, H, T, B);
-        ggml_tensor * v = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S_v, H, T, B);
-        ggml_tensor * g = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1,  H, T, B);
-        ggml_tensor * b = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1,  H, T, B);
-        ggml_set_name(q, "q");
-        ggml_set_name(k, "k");
-        ggml_set_name(v, "v");
-        ggml_set_name(g, "g");
-        ggml_set_name(b, "beta");
-        // q/k are L2-normalised in qwen35 before delta_net
-        q = ggml_l2_norm(ctx, q, 1e-6f);
-        k = ggml_l2_norm(ctx, k, 1e-6f);
-
-        // the gdn (delta-net-base.cpp:449 for K=1, :620 with rollback snapshots)
-        ggml_tensor * gdn_out = ggml_gated_delta_net(ctx, q, k, v, g, b, state, K);
-
-        // the attention output view (delta-net-base.cpp:577-582)
-        out_attn = ggml_view_4d(ctx, gdn_out, S_v, H, T, B,
-            ggml_row_size(gdn_out->type, S_v),
-            ggml_row_size(gdn_out->type, S_v * H),
-            ggml_row_size(gdn_out->type, S_v * H * T), 0);
-        ggml_set_name(out_attn, "attn_out");
-        // expand the gdn itself before the write-back, so the snapshot CPY is a node
-        // after it (the cache-write matcher requires the cpy to follow the gdn)
-        if (gf != nullptr) {
-            ggml_build_forward_expand(gf, out_attn);
-        }
-
-        // the state write-back (delta-net-base.cpp:640-655): the gdn snapshot tail is copied
-        // into the cache rows the next decode step gathers (slot k: rows k*mem_size + rs_head + s)
-        const size_t  row_size  = ssm_cache->nb[1];
-        const int64_t n_written = std::min(T, K);
-        ggml_tensor * src = ggml_view_3d(ctx, gdn_out,
-            D, B, n_written,
-            ggml_row_size(gdn_out->type, D),
-            ggml_row_size(gdn_out->type, D * B),
-            ggml_row_size(gdn_out->type, S_v * H * T * B));
-        ggml_tensor * dst = ggml_view_3d(ctx, ssm_cache,
-            D, B, n_written, row_size, mem_size * row_size, rs_head * row_size);
-        if (gf != nullptr) {
-            ggml_build_forward_expand(gf, ggml_cpy(ctx, src, dst));
-        }
-
-        // the whole cache is compared as an output: the write-back rows, the extra rows and
-        // the untouched rows (a fused kernel writing outside its slot would be caught)
-        cache_check = ggml_view_2d(ctx, ssm_cache, D, n_rs, row_size, 0);
-        ggml_set_name(cache_check, "ssm_state");
-        if (gf != nullptr) {
-            ggml_build_forward_expand(gf, cache_check);
-        }
-
-        // final reshape as the model's output projection input would see ([S_v*H, T*B])
-        return ggml_reshape_2d(ctx, out_attn, S_v * H, T * B);
-    }
-
-    // verify the final output and the written-back state/cache tensors
-    std::vector<ggml_tensor *> fusion_test_nodes() override {
-        return { out_attn, cache_check };
-    }
-
-    void initialize_tensors(ggml_context * ctx) override {
-        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
-            if (strcmp(t->name, "s_copy_main") == 0 || strcmp(t->name, "s_copy_extra") == 0) {
-                // row indices: sequence i reads the row row_map gives it, extra rows sit at the tail
-                std::vector<int32_t> data(ggml_nelements(t));
-                const bool    extra = strcmp(t->name, "s_copy_extra") == 0;
-                const int32_t h0    = (int32_t) rs_head;
-                const int32_t B     = (int32_t) n_seqs;
-                const int32_t p0    = (int32_t) (plane * (rs_head + n_seqs + n_rs_extra));
-                for (int32_t i = 0; i < (int32_t) ggml_nelements(t); i++) {
-                    if (extra) {
-                        data[i] = h0 + B + i;
-                        continue;
-                    }
-                    switch (row_map) {
-                        case GDN_ROWS_REVERSED: data[i] = h0 + B - 1 - i;                          break;
-                        case GDN_ROWS_ROTATED:  data[i] = h0 + (i + 1) % B;                        break;
-                        case GDN_ROWS_SHARED:   data[i] = h0 + (i & ~1);                           break;
-                        case GDN_ROWS_MIXED:    data[i] = i % 2 == 0 ? (i / 2) % std::max(h0, 1) : h0 + B - 1 - i; break;
-                        default:                data[i] = h0 + i;                                  break;
-                    }
-                    data[i] += p0;
-                }
-                if (!data.empty()) {
-                    ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(int32_t));
-                }
-            } else if (strcmp(t->name, "g") == 0) {
-                // mild decay: the initial state stays a large part of every output, so a sequence that
-                // starts from another sequence's state misses the tolerance by a wide margin
-                init_tensor_uniform(t, -1.0f, -1e-4f);
-            } else if (strcmp(t->name, "beta") == 0) {
-                init_tensor_uniform(t, 0.0f, 1.0f);
-            } else if (strcmp(t->name, "v") == 0) {
-                init_tensor_uniform(t, -0.3f, 5.0f);
-            } else {
-                init_tensor_uniform(t);
-            }
-        }
-    }
-
-  private:
-    ggml_tensor * out_attn    = nullptr;
-    ggml_tensor * cache_check = nullptr;
-    ggml_tensor * ssm_cache   = nullptr;
-};
-
 // SSM_CONV_STATE: whole-graph reproduction of the Qwen3.8 conv-state op chain, as
 // llm_build_delta_net_base::build_conv_state (src/models/delta-net-base.cpp:449-525) builds it:
 //
@@ -7675,15 +7462,10 @@ struct test_ssm_conv_state_chain : public test_case {
     // the conv output is placed on qkv_mixed's memory, as an allocator that reuses x's buffer would place it; the
     // fused kernel reads x while it writes, so the CUDA fusion must refuse and the unfused chain run
     const bool    alias_out;
-    const int64_t expect_fused; // conv-state fusions the CUDA backend must run for this case; -1 unchecked
 
     std::string vars() override {
         return VARS_TO_STR6(d_conv, channels, n_tokens, n_seqs, n_snap, fuse_bias) +
-               (alias_out ? ",alias_out=1" : "") + (expect_fused >= 0 ? "," + VAR_TO_STR(expect_fused) : "");
-    }
-
-    std::pair<const char *, int64_t> cuda_fusion_runs() override {
-        return { expect_fused >= 0 ? "ssm_conv_state" : nullptr, expect_fused };
+               (alias_out ? ",alias_out=1" : "");
     }
 
     std::string op_desc(ggml_tensor * t) override {
@@ -7694,10 +7476,9 @@ struct test_ssm_conv_state_chain : public test_case {
     bool run_whole_graph() override { return true; }
 
     test_ssm_conv_state_chain(int64_t d_conv = 4, int64_t channels = 1024, int64_t n_tokens = 1,
-            int64_t n_seqs = 1, int64_t n_snap = 1, bool fuse_bias = false, bool alias_out = false,
-            int64_t expect_fused = -1)
+            int64_t n_seqs = 1, int64_t n_snap = 1, bool fuse_bias = false, bool alias_out = false)
         : d_conv(d_conv), channels(channels), n_tokens(n_tokens), n_seqs(n_seqs),
-          n_snap(n_snap), fuse_bias(fuse_bias), alias_out(alias_out), expect_fused(expect_fused) {}
+          n_snap(n_snap), fuse_bias(fuse_bias), alias_out(alias_out) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         const int64_t d_state   = d_conv - 1;
@@ -7801,96 +7582,6 @@ struct test_ssm_conv_state_chain : public test_case {
     ggml_tensor * out_conv     = nullptr;
     ggml_tensor * cache_check  = nullptr;
     ggml_tensor * conv_cache   = nullptr;
-};
-
-// GDN_LAYOUT_EXACT: one gated delta net computed twice on identical inputs, the second with v copied to rows 4 bytes
-// past a 16-byte boundary. Where a backend picks its kernel by operand alignment (CUDA's whole-head MMA kernel stages
-// rows with 16-byte copies; misaligned rows keep the shared-memory-state kernel), the two kernels must agree bit for
-// bit. The compared node is the difference, so any nonzero value fails (an NMSE gate cannot see a dropped 2^-11
-// cross term).
-struct test_gdn_layout_exact : public test_case {
-    const int64_t head_count, n_tokens, n_seqs, v_repeat;
-
-    std::string vars() override { return VARS_TO_STR4(head_count, n_tokens, n_seqs, v_repeat); }
-
-    std::string op_desc(ggml_tensor * t) override {
-        GGML_UNUSED(t);
-        return "GDN_LAYOUT_EXACT";
-    }
-
-    bool run_whole_graph() override { return true; }
-
-    std::vector<ggml_tensor *> fusion_test_nodes() override { return { diff }; }
-
-    // CUDA's fp32 GDN path is not layout-exact by design: on sm_120 and GB10 aligned rows from 128 tokens take the
-    // chunked kernel and misaligned rows the recurrent one
-    const char * unsupported_reason(ggml_backend_t backend) override {
-        return cuda_fusion_counter(backend, "gdn_mma_enabled") == 0 ?
-            "CUDA GDN MMA kernels off (GGML_CUDA_GDN_MMA): only they promise layout-exact results" : nullptr;
-    }
-
-    double max_nmse_err() override { return 0.0; }
-
-    double err(const float * a, const float * b, size_t n) override {
-        double e = 0.0;
-        for (size_t i = 0; i < n; ++i) {
-            if (std::isnan(a[i]) || std::isnan(b[i])) {
-                return INFINITY;
-            }
-            e = std::max(e, (double) std::fabs(a[i] - b[i]));
-        }
-        return e;
-    }
-
-    test_gdn_layout_exact(int64_t head_count = 16, int64_t n_tokens = 130, int64_t n_seqs = 1, int64_t v_repeat = 3)
-        : head_count(head_count), n_tokens(n_tokens), n_seqs(n_seqs), v_repeat(v_repeat) {}
-
-    ggml_tensor * build_graph(ggml_context * ctx) override {
-        const int64_t d = 128, hv = head_count * v_repeat;
-        ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, d, head_count, n_tokens, n_seqs);
-        ggml_tensor * k = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, d, head_count, n_tokens, n_seqs);
-        ggml_tensor * v = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, d, hv, n_tokens, n_seqs);
-        ggml_tensor * g = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, hv, n_tokens, n_seqs);
-        ggml_tensor * beta  = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, hv, n_tokens, n_seqs);
-        ggml_tensor * state = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, d, d, hv, n_seqs);
-        ggml_set_name(q, "q");
-        ggml_set_name(k, "k");
-        ggml_set_name(v, "v");
-        ggml_set_name(g, "g");
-        ggml_set_name(beta, "beta");
-        ggml_set_name(state, "state");
-        q = ggml_l2_norm(ctx, q, 1e-6f);
-        k = ggml_l2_norm(ctx, k, 1e-6f);
-
-        ggml_tensor * storage = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ggml_nelements(v) + 1);
-        ggml_set_name(storage, "v_storage");
-        ggml_tensor * v_mis = ggml_view_4d(ctx, storage, d, hv, n_tokens, n_seqs, v->nb[1], v->nb[2], v->nb[3], sizeof(float));
-        v_mis = ggml_cpy(ctx, v, v_mis);
-
-        ggml_tensor * a = ggml_gated_delta_net_ext(ctx, q, k, v, g, beta, state, nullptr, nullptr, nullptr, nullptr, false);
-        ggml_tensor * b = ggml_gated_delta_net_ext(ctx, q, k, v_mis, g, beta, state, nullptr, nullptr, nullptr, nullptr, false);
-        diff = ggml_sub(ctx, a, b);
-        ggml_set_name(diff, "out");
-        return diff;
-    }
-
-    void initialize_tensors(ggml_context * ctx) override {
-        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
-            if (ggml_is_view_op(t->op)) { continue; }
-            if (strcmp(t->name, "g") == 0) {
-                init_tensor_uniform(t, -20.0f, -1e-4f);
-            } else if (strcmp(t->name, "beta") == 0) {
-                init_tensor_uniform(t, 0.0f, 1.0f);
-            } else if (strcmp(t->name, "v") == 0) {
-                init_tensor_uniform(t, -0.3f, 5.0f);
-            } else {
-                init_tensor_uniform(t);
-            }
-        }
-    }
-
-  private:
-    ggml_tensor * diff = nullptr;
 };
 
 // CONV_CHAIN_EXACT: the GDN conv chain of test_ssm_conv_state_chain (concat(state, qkv^T) -> SSM_CONV -> SILU plus the
@@ -23430,11 +23121,6 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, 4100, 1, 3));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128,  130, 1, 3, false, false, false, false, false, false, -20.0f, GGML_TYPE_F32, false, /*misaligned_v=*/true));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128,  130, 2, 3, false, false, false, false, false, false, -20.0f, GGML_TYPE_F32, true,  true));
-    for (int64_t n_tokens : { 64, 130, 2048 }) {
-        test_cases.emplace_back(new test_gdn_layout_exact(16, n_tokens, 1, 3));
-    }
-    test_cases.emplace_back(new test_gdn_layout_exact(16, 77, 2, 2));
-    test_cases.emplace_back(new test_gdn_layout_exact(16, 130, 4, 3)); // 384 head blocks: whole heads on 5090-class sm_120 too
 
     // conv state + store + ssm_conv + silu fusion; with 40 tokens it is not fused
     for (bool keep : { true, false }) {
@@ -23486,9 +23172,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 128, 128, 1, 1, false, false, false, false, false, false, -20.0f, GGML_TYPE_F32, /*misaligned_state=*/true));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 128, 200, 2, 2, false, false, false, false, false, false, -20.0f, GGML_TYPE_F32, /*misaligned_state=*/true));
-    // decode-stack: bracket the GGML_CUDA_GDN_CHUNKED_MIN_TOKENS=128 chunked-prefill refusal
-    // boundary (127/128/129) and decode sizes (1/5) with the decode-side state gather, in
-    // both single- and multi-sequence modes (commit 015628fa5)
+    // the 128-token chunk boundary (127/128/129) and decode sizes (1/5), single- and multi-sequence
     for (int64_t n_tokens : {1, 5, 127, 128, 129}) {
         test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 128, n_tokens, 1));
         test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 128, n_tokens, 2));
@@ -23499,30 +23183,6 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // ADD->SOFTPLUS->MUL) so the PR's CUDA fusion matchers fire in CI. The written-back
     // state/cache tensors are compared as outputs. Multi-sequence conv-state variants exercise
     // that matcher's refusal (the conv-state fusion is single-sequence only).
-    // GDN state gather: decode sizes and the chunked-prefill refusal at 128 tokens
-    test_cases.emplace_back(new test_gdn_state_gather(4, 128, 1, 1));
-    test_cases.emplace_back(new test_gdn_state_gather(4, 128, 4, 1));
-    test_cases.emplace_back(new test_gdn_state_gather(4, 128, 1, 2));
-    // several sequences whose gathered rows are other sequences' write-back rows (permuted and shared cells)
-    for (int map : { GDN_ROWS_IDENTITY, GDN_ROWS_REVERSED, GDN_ROWS_ROTATED, GDN_ROWS_SHARED }) {
-        test_cases.emplace_back(new test_gdn_state_gather(4, 128, 1, 4,  0, map));
-        test_cases.emplace_back(new test_gdn_state_gather(4, 128, 1, 16, 0, map));
-    }
-    test_cases.emplace_back(new test_gdn_state_gather(4, 128, 1, 16, 0, GDN_ROWS_REVERSED, 3));
-    test_cases.emplace_back(new test_gdn_state_gather(4, 128, 1, 16, 0, GDN_ROWS_MIXED,    8));
-    test_cases.emplace_back(new test_gdn_state_gather(4, 128, 4, 16, 0, GDN_ROWS_ROTATED));
-    test_cases.emplace_back(new test_gdn_state_gather(4, 128, 1, 16, 2, GDN_ROWS_REVERSED)); // refusal: extra rows
-    // MTP rollback layout (K = 5 planes): steady state, and rows in another sequence's plane 1 and plane K-1.
-    // T=1 writes plane 0 only, so other planes gather in place; T=K writes every plane; T=3 is a 3-row verify.
-    for (int64_t T : { 1, 3, 5 }) {
-        test_cases.emplace_back(new test_gdn_state_gather(4, 128, T, 16, 0, GDN_ROWS_IDENTITY, 0, 5, 0));
-        test_cases.emplace_back(new test_gdn_state_gather(4, 128, T, 16, 0, GDN_ROWS_ROTATED,  0, 5, 1));
-        test_cases.emplace_back(new test_gdn_state_gather(4, 128, T, 16, 0, GDN_ROWS_REVERSED, 0, 5, 4));
-        test_cases.emplace_back(new test_gdn_state_gather(4, 128, T, 4,  0, GDN_ROWS_SHARED,   2, 5, 1));
-    }
-    test_cases.emplace_back(new test_gdn_state_gather(4, 128, 128, 1)); // refusal: n_tokens>=128
-    // with the build_rs extra-row copy between the GET_ROWS and the gdn
-    test_cases.emplace_back(new test_gdn_state_gather(4, 128, 1, 1, /*n_rs_extra=*/2));
     // conv-state: snapshot window starts (n_t=1) and full window (n_t=4 == d_conv)
     test_cases.emplace_back(new test_ssm_conv_state_chain(4, 1024, 1, 1));
     test_cases.emplace_back(new test_ssm_conv_state_chain(4, 1024, 4, 1));
@@ -23540,10 +23200,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // prefill conv-state kernel: one partial token tile, many tiles with a ragged tail and rollback snapshots
     test_cases.emplace_back(new test_ssm_conv_state_chain(4, 1024,   31, 1));
     test_cases.emplace_back(new test_ssm_conv_state_chain(4, 10240, 2050, 1, /*n_snap=*/3));
-    // output on x's memory, and the twins without the alias: this chain (GET_ROWS copy + snapshot CPYs) has no fusion now (0 runs), build_rs graphs take the SSM_CONV_STATE fusion of test_ssm_conv_state
+    // output on x's memory, and the twins without the alias
     for (bool fuse_bias : { false, true }) {
-        test_cases.emplace_back(new test_ssm_conv_state_chain(4, 1024, 100, 1, 1, fuse_bias, /*alias_out=*/false, 0));
-        test_cases.emplace_back(new test_ssm_conv_state_chain(4, 1024, 100, 1, 1, fuse_bias, /*alias_out=*/true, 0));
+        test_cases.emplace_back(new test_ssm_conv_state_chain(4, 1024, 100, 1, 1, fuse_bias, /*alias_out=*/false));
+        test_cases.emplace_back(new test_ssm_conv_state_chain(4, 1024, 100, 1, 1, fuse_bias, /*alias_out=*/true));
     }
     // the same chain compared bitwise against the backend's own unfused path (prefill, token tails, odd channel
     // tiles, multiple sequences, snapshots), with qkv rewritten after the concat, and per-node graphs
