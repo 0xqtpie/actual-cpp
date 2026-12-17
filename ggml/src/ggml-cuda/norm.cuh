@@ -49,7 +49,8 @@ void ggml_cuda_op_rms_norm_sigmoid_gate(ggml_backend_cuda_context & ctx,
                                      const ggml_tensor * weighted,
                                      const ggml_tensor * gate,
                                      ggml_tensor * dst);
-void ggml_cuda_op_rms_norm_silu_gate(ggml_backend_cuda_context & ctx, const ggml_tensor * norm,
+// weighted: the MUL node of RMS_NORM * weight, not written
+void ggml_cuda_op_rms_norm_silu_gate(ggml_backend_cuda_context & ctx, const ggml_tensor * norm, const ggml_tensor * weighted,
                                     const ggml_tensor * weight, const ggml_tensor * gate, ggml_tensor * dst,
                                     const ggml_cuda_norm_emit & emit = {});
 // [MUL by w ->] L2_NORM -> SCALE [-> MUL by f], w broadcasts over the rows, f is one value per channel/sample

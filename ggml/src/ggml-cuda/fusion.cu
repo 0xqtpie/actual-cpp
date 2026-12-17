@@ -2297,7 +2297,7 @@ static int ggml_cuda_try_fuse_prefill(ggml_backend_cuda_context * cuda_ctx, ggml
             } else if (ggml_cuda_soa_x_emit_target(*cuda_ctx, out, 0, &emit.xq, &emit.xd, &emit.xs, &emit.mp, &emit.k)) {
                 emit.kind = NORM_EMIT_SOA_Q8;
             }
-            ggml_cuda_op_rms_norm_silu_gate(*cuda_ctx, node, weight, gate, out, emit);
+            ggml_cuda_op_rms_norm_silu_gate(*cuda_ctx, node, weighted, weight, gate, out, emit);
             return 5;
         }
     }

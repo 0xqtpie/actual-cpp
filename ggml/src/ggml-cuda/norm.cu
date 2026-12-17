@@ -395,7 +395,10 @@ static __global__ void rms_norm_sigmoid_gate_f32(
 
 // EMIT: also write the output as a MUL_MAT input image (ggml_cuda_norm_emit); for NORM_EMIT_SOA_Q8 each warp holds
 // one 32-element block (emit.k % 32 == 0 and every row starts at a multiple of 128)
-template <int EMIT = NORM_EMIT_NONE>
+// VEC: the sum of squares is added in the order of the float4 variant of rms_norm_f32 for 128 columns (32 lanes with
+// 4 elements each, one warp reduction), else in the order of its scalar variant. The unfused RMS_NORM takes one of the
+// two by the alignment of its tensors, the result must have the same bits.
+template <int EMIT = NORM_EMIT_NONE, bool VEC = false>
 static __global__ void rms_norm_silu_gate_128(const float * x, const float * weight, const float * gate,
                                              float * dst, float eps, const ggml_cuda_norm_emit emit) {
     ggml_cuda_pdl_lc();
@@ -404,9 +407,16 @@ static __global__ void rms_norm_silu_gate_128(const float * x, const float * wei
     ggml_cuda_pdl_sync();
     const float value = x[offset + col];
     float sum = 0.0f;
-    sum += value*value;
     extern __shared__ float sums[];
-    sum = block_reduce<block_reduce_method::SUM, 128>(sum, sums);
+    if constexpr (VEC) {
+        // every warp adds the whole row: lane i has elements 4*i to 4*i + 3
+        const float4 xs = ((const float4 *) (x + offset))[col % WARP_SIZE];
+        sum += xs.x*xs.x + xs.y*xs.y + xs.z*xs.z + xs.w*xs.w;
+        sum = block_reduce<block_reduce_method::SUM, WARP_SIZE>(sum, sums);
+    } else {
+        sum += value*value;
+        sum = block_reduce<block_reduce_method::SUM, 128>(sum, sums);
+    }
     const float scale = rsqrtf(sum/128 + eps);
     const float normalized = scale*value*weight[col];
     const float v = ggml_cuda_op_silu_single(gate[offset + col])*normalized;
@@ -433,9 +443,12 @@ static __global__ void rms_norm_silu_gate_128(const float * x, const float * wei
     }
 }
 
-void ggml_cuda_op_rms_norm_silu_gate(ggml_backend_cuda_context & ctx, const ggml_tensor * norm,
+void ggml_cuda_op_rms_norm_silu_gate(ggml_backend_cuda_context & ctx, const ggml_tensor * norm, const ggml_tensor * weighted,
                                     const ggml_tensor * weight, const ggml_tensor * gate, ggml_tensor * dst,
                                     const ggml_cuda_norm_emit & emit) {
+    // the float4 condition of rms_norm_f32_dispatch for the unfused RMS_NORM -> MUL that writes weighted
+    const bool vec = (uintptr_t) weighted->data % 16 == 0 && ggml_cuda_is_aligned(norm->src[0], 16) &&
+        weight->ne[0] == 128 && ggml_cuda_is_aligned(weight, 16);
     const auto rows = static_cast<unsigned int>(ggml_nelements(dst)/128);
     const ggml_cuda_kernel_launch_params params = {dim3(rows), dim3(128), 32*sizeof(float), ctx.stream()};
     const auto launch = [&](auto kernel) {
@@ -446,9 +459,27 @@ void ggml_cuda_op_rms_norm_silu_gate(ggml_backend_cuda_context & ctx, const ggml
     };
     GGML_ASSERT(emit.kind != NORM_EMIT_SOA_Q8 || (emit.k > 0 && emit.k % 32 == 0));
     switch (emit.kind) {
-        case NORM_EMIT_F16:    launch(rms_norm_silu_gate_128<NORM_EMIT_F16>);    break;
-        case NORM_EMIT_SOA_Q8: launch(rms_norm_silu_gate_128<NORM_EMIT_SOA_Q8>); break;
-        default:               launch(rms_norm_silu_gate_128<>);                 break;
+        case NORM_EMIT_F16:
+            if (vec) {
+                launch(rms_norm_silu_gate_128<NORM_EMIT_F16, true>);
+            } else {
+                launch(rms_norm_silu_gate_128<NORM_EMIT_F16, false>);
+            }
+            break;
+        case NORM_EMIT_SOA_Q8:
+            if (vec) {
+                launch(rms_norm_silu_gate_128<NORM_EMIT_SOA_Q8, true>);
+            } else {
+                launch(rms_norm_silu_gate_128<NORM_EMIT_SOA_Q8, false>);
+            }
+            break;
+        default:
+            if (vec) {
+                launch(rms_norm_silu_gate_128<NORM_EMIT_NONE, true>);
+            } else {
+                launch(rms_norm_silu_gate_128<NORM_EMIT_NONE, false>);
+            }
+            break;
     }
 }
 

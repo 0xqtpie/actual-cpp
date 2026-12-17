@@ -23537,9 +23537,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // prefill conv-state kernel: one partial token tile, many tiles with a ragged tail and rollback snapshots
     test_cases.emplace_back(new test_ssm_conv_state_chain(4, 1024,   31, 1));
     test_cases.emplace_back(new test_ssm_conv_state_chain(4, 10240, 2050, 1, /*n_snap=*/3));
-    // output on x's memory: the fusion must refuse (0 runs); the twins without the alias show it runs (1)
+    // output on x's memory, and the twins without the alias: this chain (GET_ROWS copy + snapshot CPYs) has no fusion now (0 runs), build_rs graphs take the SSM_CONV_STATE fusion of test_ssm_conv_state
     for (bool fuse_bias : { false, true }) {
-        test_cases.emplace_back(new test_ssm_conv_state_chain(4, 1024, 100, 1, 1, fuse_bias, /*alias_out=*/false, 1));
+        test_cases.emplace_back(new test_ssm_conv_state_chain(4, 1024, 100, 1, 1, fuse_bias, /*alias_out=*/false, 0));
         test_cases.emplace_back(new test_ssm_conv_state_chain(4, 1024, 100, 1, 1, fuse_bias, /*alias_out=*/true, 0));
     }
     // the same chain compared bitwise against the backend's own unfused path (prefill, token tails, odd channel
