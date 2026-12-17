@@ -142,7 +142,7 @@ flake.lock
 /run-spec.sh
 /.ccache/
 /.continuation.md
-/aci-cpp-*.tar.gz/
+/actual-cpp-*.tar.gz/
 
 # IDE
 

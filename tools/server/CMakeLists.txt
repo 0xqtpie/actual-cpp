@@ -5,14 +5,14 @@ include_directories(${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_BINARY_DIR})
 set(TARGET server-context)
 
 add_library(${TARGET} STATIC
-    aci-engine.cpp
-    aci-engine.h
-    aci-laya.cpp
-    aci-laya.h
-    aci-policy.cpp
-    aci-policy.h
-    aci-responses.cpp
-    aci-responses.h
+    actual-engine.cpp
+    actual-engine.h
+    actual-laya.cpp
+    actual-laya.h
+    actual-policy.cpp
+    actual-policy.h
+    actual-responses.cpp
+    actual-responses.h
     ../laya/laya.cpp
     ../laya/laya-decision.cpp
     server-chat.cpp
@@ -57,10 +57,10 @@ target_link_libraries(${TARGET} PRIVATE vendor::hash)
 set(TARGET llama-server-impl)
 
 add_library(${TARGET}
-    aci-http.cpp
-    aci-http.h
-    aci-parent.cpp
-    aci-parent.h
+    actual-http.cpp
+    actual-http.h
+    actual-parent.cpp
+    actual-parent.h
     server.cpp
     server-connect.cpp
     server-connect.h
@@ -85,9 +85,9 @@ if(LLAMA_TOOLS_INSTALL)
     install(TARGETS ${TARGET} LIBRARY)
 endif()
 
-# aci-server executable (fork-renamed from llama-server)
+# actual-server executable (fork-renamed from llama-server)
 
-set(TARGET aci-server)
+set(TARGET actual-server)
 
 add_executable(${TARGET} main.cpp)
 install(TARGETS ${TARGET} RUNTIME)
@@ -95,13 +95,13 @@ install(TARGETS ${TARGET} RUNTIME)
 target_link_libraries(${TARGET} PRIVATE llama-server-impl)
 target_compile_features(${TARGET} PRIVATE cxx_std_17)
 
-# ACI fork: portable Linux engine bundles (set by the Actual client's SDK
+# Actual fork: portable Linux engine bundles (set by the Actual client's SDK
 # build). The bundle is built on a newer distro than the
 # oldest one the Actual client supports (Ubuntu 22.04, glibc 2.35), so the
 # executable carries its own libstdc++/libgcc and the glibc compatibility
-# shim (aci-glibc-compat.c). Static builds only: a shared-library build would
+# shim (actual-glibc-compat.c). Static builds only: a shared-library build would
 # need the shim and a private libstdc++ in every library.
-option(ACI_PORTABLE_LINUX "aci-server: run on an older glibc than the build host (static Linux builds)" OFF)
+option(ACI_PORTABLE_LINUX "actual-server: run on an older glibc than the build host (static Linux builds)" OFF)
 if (ACI_PORTABLE_LINUX)
     if (NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
         message(FATAL_ERROR "ACI_PORTABLE_LINUX applies to Linux builds only")
@@ -109,10 +109,10 @@ if (ACI_PORTABLE_LINUX)
     if (BUILD_SHARED_LIBS)
         message(FATAL_ERROR "ACI_PORTABLE_LINUX requires BUILD_SHARED_LIBS=OFF")
     endif()
-    target_sources(aci-server PRIVATE aci-glibc-compat.c)
-    set_source_files_properties(aci-glibc-compat.c PROPERTIES COMPILE_OPTIONS "-std=gnu17;-U_GNU_SOURCE")
-    target_link_options(aci-server PRIVATE -static-libstdc++ -static-libgcc)
+    target_sources(actual-server PRIVATE actual-glibc-compat.c)
+    set_source_files_properties(actual-glibc-compat.c PROPERTIES COMPILE_OPTIONS "-std=gnu17;-U_GNU_SOURCE")
+    target_link_options(actual-server PRIVATE -static-libstdc++ -static-libgcc)
     if (CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|aarch64|arm64)$")
-        target_link_options(aci-server PRIVATE "LINKER:--wrap=fmod" "LINKER:--wrap=fmodf")
+        target_link_options(actual-server PRIVATE "LINKER:--wrap=fmod" "LINKER:--wrap=fmodf")
     endif()
 endif()

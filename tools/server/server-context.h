@@ -1,6 +1,6 @@
 #pragma once
 
-#include "aci-responses.h"
+#include "actual-responses.h"
 #include "server-http.h"
 #include "server-queue.h"
 #include "server-task.h"
@@ -274,15 +274,15 @@ struct server_routes {
     // to be used in router mode
     json get_model_info() const;
 
-    // ACI fork: engine extensions wired by server.cpp (tools/server/aci-engine.cpp).
+    // Actual fork: engine extensions wired by server.cpp (tools/server/actual-engine.cpp).
     // aci_props is merged into GET /props as the "aci" object and aci_metrics
     // appends llamacpp: lines to GET /metrics; both are set once, after the
     // model loads and before is_ready flips, so handlers never race them.
     std::function<json()> aci_props;
     std::function<std::string()> aci_metrics;
 
-    // ACI fork: bounded /v1/responses store backing previous_response_id
-    // (tools/server/aci-responses.h); null when storing is disabled
+    // Actual fork: bounded /v1/responses store backing previous_response_id
+    // (tools/server/actual-responses.h); null when storing is disabled
     std::shared_ptr<aci_responses_store> aci_responses;
 
 private:

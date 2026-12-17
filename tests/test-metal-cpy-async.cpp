@@ -1,11 +1,11 @@
 // Async tensor copies and event waits on Metal must survive a long-running graph ahead of them on the device queue.
 // A command buffer that waits for a shared event is failed by the driver with a GPU timeout once it has been blocked
 // for about 5 s, and the backend that committed it stays in its error state. The async copy used to commit such a
-// buffer for the destination, behind whatever the source still had in flight (aci-server with the MTP drafter: the
+// buffer for the destination, behind whatever the source still had in flight (actual-server with the MTP drafter: the
 // target context copies its hidden rows to a device buffer behind every batch), and ggml_backend_event_wait commits
 // one for an event recorded behind in-flight work (the target waiting for the draft context's read of those rows).
 //
-//   case 1: copy within one backend (the aci-server flow)
+//   case 1: copy within one backend (the actual-server flow)
 //   case 2: copy between two backends of the device
 //   case 3: one backend records an event behind its long graph, a second backend waits for it
 //

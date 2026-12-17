@@ -153,7 +153,7 @@ DSpark drafts exported in the [speculators](https://github.com/vllm-project/spec
 (for example [`RedHatAI/gemma-4-31B-it-speculator.dspark`](https://huggingface.co/RedHatAI/gemma-4-31B-it-speculator.dspark))
 convert the same way.
 
-#### Inkling 2 DSpark in aci-server
+#### Inkling 2 DSpark in actual-server
 
 The server keeps drafts on a checkpointed target (KV-cache targets, and Qwen 3.5/3.6 hybrids run
 without `n_rs_seq`) one token inside the request's `n_predict`, so a replayed partial draft is never

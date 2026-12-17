@@ -1,7 +1,7 @@
-// ACI fork: unit tests for the bounded /v1/responses store, chain expansion
-// and compaction (tools/server/aci-responses.cpp). Pure JSON, no model.
+// Actual fork: unit tests for the bounded /v1/responses store, chain expansion
+// and compaction (tools/server/actual-responses.cpp). Pure JSON, no model.
 
-#include "aci-responses.h"
+#include "actual-responses.h"
 
 #include <cstdio>
 #include <iostream>
@@ -257,7 +257,7 @@ static void test_compaction_endpoint_shape() {
     check(item.at("type") == "compaction", "the output item type matches");
     check(item.at("id").get<std::string>().rfind("comp_", 0) == 0, "the item id is prefixed");
     check(item.at("id").get<std::string>().size() == 5 + 32, "the item id is 32 hex chars");
-    check(item.at("created_by") == "aci-server", "the item records its creator");
+    check(item.at("created_by") == "actual-server", "the item records its creator");
     const json decoded = json::parse(item.at("encrypted_content").get<std::string>());
     check(decoded.at("model") == "gpt-5.2-codex", "the encrypted model round-trips");
     check(decoded.at("input") == body.at("input"), "the encrypted input round-trips");
@@ -337,9 +337,9 @@ int main() {
     test_final_response_extraction();
 
     if (failures > 0) {
-        std::fprintf(stderr, "test-aci-responses: %d failure(s)\n", failures);
+        std::fprintf(stderr, "test-actual-responses: %d failure(s)\n", failures);
         return 1;
     }
-    std::cout << "test-aci-responses: all tests passed\n";
+    std::cout << "test-actual-responses: all tests passed\n";
     return 0;
 }

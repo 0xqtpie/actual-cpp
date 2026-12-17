@@ -791,7 +791,7 @@ bool ggml_cuda_soa_gemm_shape_ok(const ggml_tensor * src0, int64_t ne11) {
         return false;
     }
     const int64_t ne00 = src0->ne[0], ne01 = src0->ne[1];
-    // GB10 pads a ragged token count to the next SOA_GEMM_BM (aci-server's prompt chunks are e.g. 2044 tokens);
+    // GB10 pads a ragged token count to the next SOA_GEMM_BM (actual-server's prompt chunks are e.g. 2044 tokens);
     // sm_120 keeps whole token tiles.
     if (ne00 % 512 != 0 || ne01 % 256 != 0 || (cc != GGML_CUDA_CC_DGX_SPARK && ne11 % SOA_GEMM_BM != 0)) {
         return false;

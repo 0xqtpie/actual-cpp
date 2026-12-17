@@ -11,7 +11,7 @@
 
 struct common_params;
 
-// Laya decision-model adapter for aci-server. Loads the GGUF without a llama
+// Laya decision-model adapter for actual-server. Loads the GGUF without a llama
 // model load and answers chat / responses requests from laya_decide.
 struct aci_laya {
     std::unique_ptr<laya_model, decltype(&laya_model_free)> model;

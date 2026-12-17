@@ -2,7 +2,7 @@
 
 # actual-cpp
 
-**aci-cpp, the inference engine inside the [Actual](https://actual.inc) client: a fork of llama.cpp**
+**The inference engine inside the [Actual](https://actual.inc) client: a fork of llama.cpp**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
@@ -12,36 +12,44 @@
 
 ---
 
-aci-cpp is Actual Computer's fork of [llama.cpp](https://github.com/ggml-org/llama.cpp). It is the engine the Actual
-client runs on Macs, on machines like the DGX Spark, on consumer NVIDIA cards and on other hardware. This repository,
-actual-cpp, is its public home. llama.cpp is one of the best pieces of open-source software ever created, and we build
+actual-cpp is Actual Computer's fork of [llama.cpp](https://github.com/ggml-org/llama.cpp). It is the engine the Actual
+client runs on Macs, on machines like the DGX Spark, on consumer NVIDIA cards and on other hardware, and this
+repository is its public home. llama.cpp is one of the best pieces of open-source software ever created, and we build
 on it rather than around it: where upstream ships a better kernel we take it, and where our users' workloads need
 something upstream does not do yet, we write it.
 
-The history here keeps every upstream llama.cpp commit with its original hash, so upstream merges and cherry-picks
-work in both directions. We sync with upstream regularly.
+The history here keeps every upstream llama.cpp commit with its original hash, so merges and cherry-picks work in
+both directions, and anything here that upstream wants, upstream can take.
 
-## What is different from upstream
+## What is upstream's, and what we add
 
-How aci-cpp compares with llama.cpp v1.0.0 on the same models and hardware, and the conditions for every number, are in
-[In Search of Perfection: aci-cpp vs. llama.cpp v1.0.0](https://actual.inc/blog/in-search-of-perfection). In short:
+Most of what makes this engine fast is llama.cpp's work, not ours. The int8 tensor-core matrix multiplies that run
+quantized weights straight from GGUF blocks, the chunked Gated DeltaNet kernels for Qwen3.8's linear attention, MTP and
+the DFlash/DSpark drafters, and the few-row multiplies that verify several draft tokens at once are all upstream's. We
+carry them and keep them current.
 
-- **Prefill on NVIDIA.** int8 tensor-core matrix multiplies that read GGUF weights in place, on the DGX Spark (GB10)
-  and RTX Blackwell cards.
-- **Gated DeltaNet (Qwen3.8 linear attention).** Fused, chunked kernels on CUDA and Metal, for prefill and decode.
-- **Speculative decoding.** A faster MTP drafter, DFlash/DSpark block drafters, and few-row matrix multiplies that
-  verify several draft tokens for about the cost of one.
+What this fork adds on top:
+
+- **Prefill on the DGX Spark and RTX Blackwell.** Asynchronously pipelined int8 GEMMs specialized for Q4_K, read in
+  place, and for Q8_0, after a one-time repack (`ggml/src/ggml-cuda/mmq-q4k-gemm.cu`, `mmq-soa-gemm.cu`).
+- **Serving many streams.** Sampling runs in parallel across slots and returns the same tokens; prefill is scheduled by
+  token budget across slots; the MTP draft length follows load.
+- **Apple GPUs.** The few-row multiply extended to 17 to 64 rows on pre-M5 chips, and tensor-API GEMMs on M5-class
+  GPUs (`mul_mm_q4kt.metal`, `mul_mm_q8i.metal`), each gated by an on-device self-test.
 - **Long context.** Flash attention that skips masked blocks, per-sequence KV blocks in shared caches, and a row-list
-  KV read path for very long contexts on Apple GPUs.
-- **Metal.** Tensor-API GEMMs and flash attention on M5-class GPUs, each gated by an on-device self-test.
-- **Serving.** `aci-server` (the fork's llama-server, see [tools/server/README-aci.md](tools/server/README-aci.md)):
-  prefill scheduled by token budget across slots, parallel sampling, faster prompt-cache saves, a bounded
-  `/v1/responses` store, and strict memory fitting (`--fit-strict`).
-- **Tokenization.** [toks](https://github.com/actual-computer/toks) is vendored under `vendor/toks` (Apache-2.0) and
-  serves the vocabularies it reproduces exactly; everything else uses the native tokenizer.
+  KV read path on Apple GPUs. Upstream solves the same problem a different way, with per-row KV indexing.
+- **Tokenization.** [toks](https://github.com/actual-computer/toks) is vendored under `vendor/toks` (Apache-2.0). It
+  serves the vocabularies it reproduces exactly against Hugging Face tokenizers, checked at load, and everything else
+  uses the native tokenizer.
+- **`actual-server`**, the fork's llama-server (see [tools/server/README-actual.md](tools/server/README-actual.md)): a
+  bounded `/v1/responses` store and strict memory fitting (`--fit-strict`).
 
-Faster paths are on by default where they are at least as accurate as upstream's; each has an environment kill switch,
-listed in [docs/build.md](docs/build.md).
+Measurements against upstream, with the conditions for every number, are in
+[In Search of Perfection](https://actual.inc/blog/in-search-of-perfection). `scripts/fork-delta.sh <upstream-ref>` lists
+exactly how this tree differs from any upstream commit.
+
+The fork's paths are on by default where `test-backend-ops` holds them to the same tolerance as upstream's against the
+CPU reference. The environment switches that turn them off are in [docs/build.md](docs/build.md).
 
 ## Quick start
 
@@ -50,7 +58,7 @@ cmake -B build -DGGML_METAL=ON      # Apple silicon; use -DGGML_CUDA=ON for NVID
 cmake --build build --config Release -j
 
 ./build/bin/llama-cli -hf ggml-org/gemma-3-1b-it-GGUF
-./build/bin/aci-server -hf ggml-org/gemma-3-1b-it-GGUF --port 8080
+./build/bin/actual-server -hf ggml-org/gemma-3-1b-it-GGUF --port 8080
 ```
 
 See [docs/build.md](docs/build.md) for every backend and option.

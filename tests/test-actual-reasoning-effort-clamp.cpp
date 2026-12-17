@@ -164,6 +164,6 @@ int main() {
         assert(kwargs.at("reasoning_effort") == common_json("low").dump());
     }
 
-    std::cout << "test-aci-reasoning-effort-clamp: all tests passed\n";
+    std::cout << "test-actual-reasoning-effort-clamp: all tests passed\n";
     return 0;
 }

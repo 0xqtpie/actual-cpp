@@ -1,4 +1,4 @@
-#include "aci-parent.h"
+#include "actual-parent.h"
 
 #include <chrono>
 #include <cstdio>
@@ -18,7 +18,7 @@
 
 [[noreturn]] static void aci_parent_gone(int64_t parent_pid) {
     // stderr directly: the async common log may not flush before _Exit
-    std::fprintf(stderr, "aci-server: parent process %lld exited; exiting with it\n", (long long) parent_pid);
+    std::fprintf(stderr, "actual-server: parent process %lld exited; exiting with it\n", (long long) parent_pid);
     std::fflush(nullptr);
     // Nothing to drain: the manager was the only client. Exiting at once
     // releases the model's host and device memory.

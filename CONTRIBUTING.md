@@ -1,7 +1,7 @@
 # Contributing to actual-cpp
 
-actual-cpp is the public home of aci-cpp, the inference engine inside the Actual client. Development happens in an
-internal tree; this repository receives a release from it every week. That shapes how contributions work:
+actual-cpp is the inference engine inside the Actual client, and this repository is its public home. Development
+happens in an internal tree; this repository receives a release from it every week. That shapes how contributions work:
 
 - **There is no review SLA.** Maintainers go through open pull requests once a week. A pull request that arrives with
   the evidence below can be picked up quickly; one without it usually cannot.

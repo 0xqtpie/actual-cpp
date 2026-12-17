@@ -4,7 +4,7 @@ toks is Actual Computer's tokenizer: given a model's Hugging Face `tokenizer.jso
 Hugging Face tokenizers returns, from a C library with hand-written NEON and AVX2 kernels.
 
 - Upstream: https://github.com/actual-computer/toks
-- Version: 0.3.2, commit `55a5230b08a75916a2b36f92c320f057376833ea` (tag `v0.3.2`)
+- Version: 0.3.4, commit `9bdb818c347e66854645cc233f165c3e53d028f2` (tag `v0.3.4`)
 - Copied: `include/`, `src/`, `LICENSE` and `THIRD_PARTY_NOTICES.md` (Unicode License v3 for the `src/gen` tables),
   unmodified. The upstream tree's tests, tools and docs are not vendored.
 - License: Apache License 2.0 (`LICENSE`), Actual Computer Inc.

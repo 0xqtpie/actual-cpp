@@ -564,8 +564,8 @@ struct common_params {
     bool rpc_serve_cache = false; // enable local cache for RPC server mode
     std::string rpc_serve_cache_dir; // override cache dir for RPC server mode (implies the cache is on)
 
-    // ACI fork (aci-server): engine-side speculative / responses-store
-    // options, see tools/server/aci-policy.h and aci-responses.h
+    // Actual fork (actual-server): engine-side speculative / responses-store
+    // options, see tools/server/actual-policy.h and actual-responses.h
     std::string aci_dspark_draft;   // --dspark-draft block drafter, qualified at startup
     bool aci_spec_auto = true;      // --spec-auto: embedded MTP-head auto rule
     int32_t aci_responses_store_mib = 64; // --responses-store-mib: 0 disables storing

@@ -1,10 +1,10 @@
-// ACI fork: aci-server pieces that depend on the HTTP layer
+// Actual fork: actual-server pieces that depend on the HTTP layer
 // (llama-server-impl): the /v1/responses/compact route and the laya
-// decision-model serving mode. See tools/server/README-aci.md.
+// decision-model serving mode. See tools/server/README-actual.md.
 
 #pragma once
 
-#include "aci-responses.h"
+#include "actual-responses.h"
 #include "server-http.h"
 
 struct common_params;

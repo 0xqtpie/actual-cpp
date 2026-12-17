@@ -29,7 +29,7 @@ struct socket_t {
     static socket_ptr create_server(const char * host, int port);
     static socket_ptr connect(const char * host, int port);
 
-    // ACI ring topology and other consumers that previously poked at the raw
+    // Actual ring topology and other consumers that previously poked at the raw
     // socket fd go through these transport-agnostic helpers instead, so the
     // pimpl can transparently use a different transport (RDMA, ...).
 

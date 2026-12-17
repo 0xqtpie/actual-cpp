@@ -6,7 +6,7 @@ ggml_add_backend_library(ggml-rpc
                          transport.cpp
                         )
 
-# ACI ring topology extension (pipeline parallelism across ring of workers)
+# Actual ring topology extension (pipeline parallelism across ring of workers)
 # PUBLIC so that consumers of ggml-rpc (server, rpc-server, tests) also get the define
 # and can see the ring API declarations in ggml-rpc.h
 option(ACI_RPC_RING "Enable ACI RPC ring topology support (EXPERIMENTAL - see docs/RING_TOPOLOGY_IMPLEMENTATION.md)" OFF)
