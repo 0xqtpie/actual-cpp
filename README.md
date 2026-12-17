@@ -2,7 +2,7 @@
 
 # actual-cpp
 
-**aci-cpp, the inference engine inside the [Actual](https://actual.inc) client: a fork of llama.cpp**
+**The inference engine inside the [Actual](https://actual.inc) client: a fork of llama.cpp**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
@@ -12,9 +12,9 @@
 
 ---
 
-aci-cpp is Actual Computer's fork of [llama.cpp](https://github.com/ggml-org/llama.cpp). It is the engine the Actual
-client runs on Macs, on machines like the DGX Spark, on consumer NVIDIA cards and on other hardware. This repository,
-actual-cpp, is its public home. llama.cpp is one of the best pieces of open-source software ever created, and we build
+actual-cpp is Actual Computer's fork of [llama.cpp](https://github.com/ggml-org/llama.cpp). It is the engine the Actual
+client runs on Macs, on machines like the DGX Spark, on consumer NVIDIA cards and on other hardware, and this
+repository is its public home. llama.cpp is one of the best pieces of open-source software ever created, and we build
 on it rather than around it: where upstream ships a better kernel we take it, and where our users' workloads need
 something upstream does not do yet, we write it.
 
@@ -23,8 +23,8 @@ work in both directions. We sync with upstream regularly.
 
 ## What is different from upstream
 
-How aci-cpp compares with llama.cpp v1.0.0 on the same models and hardware, and the conditions for every number, are in
-[In Search of Perfection: aci-cpp vs. llama.cpp v1.0.0](https://actual.inc/blog/in-search-of-perfection). In short:
+How actual-cpp compares with llama.cpp v1.0.0 on the same models and hardware, and the conditions for every number, are in
+[In Search of Perfection: actual-cpp vs. llama.cpp v1.0.0](https://actual.inc/blog/in-search-of-perfection). In short:
 
 - **Prefill on NVIDIA.** int8 tensor-core matrix multiplies that read GGUF weights in place, on the DGX Spark (GB10)
   and RTX Blackwell cards.

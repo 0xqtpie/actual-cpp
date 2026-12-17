@@ -812,7 +812,7 @@ void common_models_handler_apply(common_models_handler & handler, common_params 
         }
     }
 
-    // aci-cpp: auto-detect an MTP head in the resolved model and enable draft-mtp defaults
+    // actual-cpp: auto-detect an MTP head in the resolved model and enable draft-mtp defaults
     common_params_apply_mtp_defaults(params);
 }
 

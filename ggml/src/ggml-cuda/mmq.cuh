@@ -5,7 +5,7 @@
 #include "unary.cuh"
 
 
-// aci-cpp's ggml_prec lacks the Q8/Q4 members upstream added for MMQ; they are only used to
+// actual-cpp's ggml_prec lacks the Q8/Q4 members upstream added for MMQ; they are only used to
 // select the src1 quantization format inside the MMQ templates.
 #include <climits>
 #include <cstdint>
@@ -1632,7 +1632,7 @@ void mul_mat_q_switch_J(ggml_backend_cuda_context & ctx, const mmq_args & args, 
     mmq_args launch_args = args;
     if (!has_fusion && small_q8) {
         J_best = 0;
-        // Same loop as aci-cpp master: J <= J_limit, so J=128 is reachable.
+        // Same loop as actual-cpp master: J <= J_limit, so J=128 is reachable.
         for (int J = 8; J <= J_limit && ntiles_J_best > 1; J += 8) {
             const ggml_cuda_mmq_config config = ggml_cuda_mmq_get_config(type, J, fallback, cc, prec_src1);
             if (config.type == GGML_TYPE_COUNT) {
