@@ -74,10 +74,51 @@ static void set_tensor_data(struct ggml_tensor * tensor, void * userdata) {
     }
 }
 
+// writes arch-resolved GGUF keys into the fixture context, the test-side equivalent of llama_model_saver
+struct kv_writer {
+    struct gguf_context * gguf_ctx;
+    const llm_arch        arch;
+
+    kv_writer(enum llm_arch arch, struct gguf_context * gguf_ctx) : gguf_ctx(gguf_ctx), arch(arch) {}
+
+    void add_kv(enum llm_kv key, uint32_t     value) { gguf_set_val_u32 (gguf_ctx, llama_arch_kv_name(arch, key).c_str(), value); }
+    void add_kv(enum llm_kv key, int32_t      value) { gguf_set_val_i32 (gguf_ctx, llama_arch_kv_name(arch, key).c_str(), value); }
+    void add_kv(enum llm_kv key, uint64_t     value) { gguf_set_val_u64 (gguf_ctx, llama_arch_kv_name(arch, key).c_str(), value); }
+    void add_kv(enum llm_kv key, float        value) { gguf_set_val_f32 (gguf_ctx, llama_arch_kv_name(arch, key).c_str(), value); }
+    void add_kv(enum llm_kv key, bool         value) { gguf_set_val_bool(gguf_ctx, llama_arch_kv_name(arch, key).c_str(), value); }
+    void add_kv(enum llm_kv key, const char * value) { gguf_set_val_str (gguf_ctx, llama_arch_kv_name(arch, key).c_str(), value); }
+
+    template <typename T>
+    void add_kv(enum llm_kv key, const std::vector<T> & value) {
+        if (value.empty()) {
+            return;
+        }
+        if (std::is_same<T, uint32_t>::value) {
+            gguf_set_arr_data(gguf_ctx, llama_arch_kv_name(arch, key).c_str(), GGUF_TYPE_UINT32, value.data(), value.size());
+        } else if (std::is_same<T, int32_t>::value) {
+            gguf_set_arr_data(gguf_ctx, llama_arch_kv_name(arch, key).c_str(), GGUF_TYPE_INT32, value.data(), value.size());
+        } else if (std::is_same<T, uint64_t>::value) {
+            gguf_set_arr_data(gguf_ctx, llama_arch_kv_name(arch, key).c_str(), GGUF_TYPE_UINT64, value.data(), value.size());
+        } else if (std::is_same<T, float>::value) {
+            gguf_set_arr_data(gguf_ctx, llama_arch_kv_name(arch, key).c_str(), GGUF_TYPE_FLOAT32, value.data(), value.size());
+        } else {
+            GGML_ABORT("fatal error");
+        }
+    }
+
+    void add_kv(enum llm_kv key, const std::vector<std::string> & value) {
+        std::vector<const char *> tmp(value.size());
+        for (size_t i = 0; i < value.size(); ++i) {
+            tmp[i] = value[i].c_str();
+        }
+        gguf_set_arr_str(gguf_ctx, llama_arch_kv_name(arch, key).c_str(), tmp.data(), tmp.size());
+    }
+};
+
 // Same fixture hyperparameters test-llama-archs / test-rs-rollback-exact use.
 static gguf_context_ptr get_gguf_ctx(llm_arch arch) {
     gguf_context_ptr ret(gguf_init_empty());
-    llama_model_saver ms(arch, ret.get());
+    kv_writer ms(arch, ret.get());
 
     const uint32_t n_ctx   = 128;
     const uint32_t n_vocab = 128;
@@ -192,12 +233,11 @@ static std::vector<llama_token> get_tokens(const uint32_t n_tokens, const uint32
 }
 
 static void decode_batch(llama_context * ctx, const std::vector<llama_token> & toks, const uint32_t n) {
-    llama_batch batch = llama_batch_init(n, 0, 1);
+    common_batch batch(ctx);
     for (uint32_t k = 0; k < n; ++k) {
-        common_batch_add(batch, toks[k], (llama_pos) k, { 0 }, false);
+        batch.add(toks[k], (llama_pos) k, 0, false);
     }
-    const bool ok = llama_decode(ctx, batch) == 0;
-    llama_batch_free(batch);
+    const bool ok = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0;
     if (!ok) {
         throw std::runtime_error("decode failed");
     }
@@ -360,13 +400,11 @@ static bool test_arch(llm_arch arch, size_t seed) {
         // logits, matching the victim's final decode)
         decode_batch(ctx_ref.get(), toks, n_prompt);
         {
-            llama_batch batch = llama_batch_init(1, 0, 1);
-            common_batch_add(batch, toks[n_prompt], (llama_pos) n_prompt, { 0 }, true);
-            if (llama_decode(ctx_ref.get(), batch) != 0) {
-                llama_batch_free(batch);
+            common_batch batch(ctx_ref.get());
+            batch.add(toks[n_prompt], (llama_pos) n_prompt, 0, true);
+            if (llama_process(ctx_ref.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
                 throw std::runtime_error("reference final decode failed");
             }
-            llama_batch_free(batch);
         }
         const int n_vocab = 128; // fixture-declared vocab size (no_vocab model)
 
@@ -398,13 +436,11 @@ static bool test_arch(llm_arch arch, size_t seed) {
         }
 
         {
-            llama_batch batch = llama_batch_init(1, 0, 1);
-            common_batch_add(batch, toks[n_prompt], (llama_pos) n_prompt, { 0 }, true);
-            if (llama_decode(ctx_vic.get(), batch) != 0) {
-                llama_batch_free(batch);
+            common_batch batch(ctx_vic.get());
+            batch.add(toks[n_prompt], (llama_pos) n_prompt, 0, true);
+            if (llama_process(ctx_vic.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
                 throw std::runtime_error("post-restore decode failed");
             }
-            llama_batch_free(batch);
         }
 
         // bit-identical logits on the next decode after the round trip

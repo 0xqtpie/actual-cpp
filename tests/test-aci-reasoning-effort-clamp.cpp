@@ -14,7 +14,7 @@
 #include <cassert>
 
 #include "chat.h"
-#include "nlohmann/json.hpp"
+#include "json.h"
 
 static std::string read_file(const std::string & path) {
     std::ifstream fs(path, std::ios_base::binary);
@@ -150,18 +150,18 @@ int main() {
             "{% if effort not in ['low', 'high'] %}{{ raise_exception('unsupported') }}{% endif %}{{ effort }}");
         std::map<std::string, std::string> kwargs;
         common_chat_templates_normalize_reasoning_effort(
-            tmpls.get(), nlohmann::ordered_json{{"reasoning", {{"effort", "max"}}}}, kwargs);
-        assert(kwargs.at("reasoning_effort") == nlohmann::ordered_json("high").dump());
+            tmpls.get(), common_json{{"reasoning", {{"effort", "max"}}}}, kwargs);
+        assert(kwargs.at("reasoning_effort") == common_json("high").dump());
 
-        kwargs["reasoning_effort"] = nlohmann::ordered_json("low").dump();
+        kwargs["reasoning_effort"] = common_json("low").dump();
         common_chat_templates_normalize_reasoning_effort(
             tmpls.get(),
-            nlohmann::ordered_json{
+            common_json{
                 {"reasoning_effort", "high"},
                 {"chat_template_kwargs", {{"reasoning_effort", "low"}}},
             },
             kwargs);
-        assert(kwargs.at("reasoning_effort") == nlohmann::ordered_json("low").dump());
+        assert(kwargs.at("reasoning_effort") == common_json("low").dump());
     }
 
     std::cout << "test-aci-reasoning-effort-clamp: all tests passed\n";

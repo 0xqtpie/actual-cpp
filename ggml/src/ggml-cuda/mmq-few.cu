@@ -1,7 +1,12 @@
+#include "common-arch.cuh"
+#include "common-context.cuh"
+#include "common-launch.cuh"
+#include "common-float.cuh"
+#include "common-math.cuh"
 #include "mmq-few.cuh"
+#include "convert.cuh"
 #include "cp-async.cuh"
 #include "mma.cuh"
-#include "mmq.cuh"
 #include "mmvq.cuh"
 #include "quantize.cuh"
 #include "soa.cuh"
@@ -640,7 +645,7 @@ static __global__ void mul_mat_q_few(
             ggml_cuda_pdl_sync();
         }
 
-#if __CUDA_ARCH__ == GGML_CUDA_CC_DGX_SPARK
+#if __CUDA_ARCH__ == GGML_CUDA_CC_GB10
         // DGX Spark DRAM serves the short row pieces of the stage copies slowly, so the rows of the block are first prefetched into L2 in address order.
         {
             const int     tid       = threadIdx.y*warp_size + threadIdx.x;
@@ -655,7 +660,7 @@ static __global__ void mul_mat_q_few(
                 }
             }
         }
-#endif // __CUDA_ARCH__ == GGML_CUDA_CC_DGX_SPARK
+#endif // __CUDA_ARCH__ == GGML_CUDA_CC_GB10
 
 #pragma unroll
         for (int stage = 0; stage < nstages - 1; ++stage) {
@@ -906,6 +911,11 @@ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor 
         const ggml_cuda_mm_fusion_args_host * fusion) {
     GGML_TENSOR_BINARY_OP_LOCALS;
 
+    // a fusion without a gate holds only a weight scale (NVFP4, F8_E4M3), this kernel does not take those types
+    if (fusion && !fusion->gate) {
+        GGML_ASSERT(!fusion->x_scale && !fusion->x_bias);
+        fusion = nullptr;
+    }
     if (fusion) {
         GGML_ASSERT(ids && fusion->gate && !fusion->x_bias && !fusion->gate_bias && !fusion->x_scale && !fusion->gate_scale);
         GGML_ASSERT(fusion->gate->type == src0->type && ggml_are_same_shape(fusion->gate, src0) && ggml_are_same_stride(fusion->gate, src0));
@@ -941,13 +951,17 @@ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor 
         const int64_t n_tokens      = ids->ne[1];
         const int64_t nentries      = n_tokens*n_expert_used;
         const int64_t nused         = std::min(ne02, nentries);
-        // an expert with c > 0 entries (at most one per token) has ceil(c/MMQ_FEW_NCOLS) pairs
-        npairs_max = (int) std::min(nused + (nentries - nused)/MMQ_FEW_NCOLS, ne02*((n_tokens + MMQ_FEW_NCOLS - 1) / MMQ_FEW_NCOLS));
+        // an expert with c > 0 entries has ceil(c/MMQ_FEW_NCOLS) pairs, c <= n_tokens holds only without the hash kernel (it allows repeated ids in a token)
+        npairs_max = (int) (nused + (nentries - nused)/MMQ_FEW_NCOLS);
+        if (!quantize_mmq_few_id_use_hash(ne02, n_expert_used, n_tokens)) {
+            npairs_max = (int) std::min<int64_t>(npairs_max, ne02*((n_tokens + MMQ_FEW_NCOLS - 1) / MMQ_FEW_NCOLS));
+        }
 
         pairs.alloc(int64_t(npairs_max)*MMQ_FEW_PAIR_INTS);
         src1_q = src1_q_id.alloc(int64_t(npairs_max)*nunits*MMQ_FEW_Q8_1_INT4);
-        quantize_mmq_few_id_q8_1_cuda((const float *) src1->data, (const int32_t *) ids->data, (void *) src1_q, pairs.get(), mmq_few_ds_layout(src0->type),
-            ne00, nb11/sizeof(float), nb12/sizeof(float), ne11, ne02, n_expert_used, n_tokens, ids->nb[1]/sizeof(int32_t), npairs_max, stream);
+        quantize_mmq_few_id_q8_1_cuda(src1->data, src1->type, (const int32_t *) ids->data, (void *) src1_q, pairs.get(), mmq_few_ds_layout(src0->type),
+            ne00, nb11/sizeof(float), nb12/sizeof(float), ne11, ne02, n_expert_used, n_tokens, ids->nb[1]/sizeof(int32_t), npairs_max,
+            dst->data, ne0, nb1/nb0, nb2/nb0, dst->type, stream);
         ctx.mmq_few_launches++;
     } else {
     // One src1 image per graph evaluation, input and layout, as for MMVQ and MMQ (common.cuh): the image is a pure
@@ -994,7 +1008,7 @@ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor 
         } else {
             src1_q = src1_q_own.alloc(nbytes_y/sizeof(int4));
         }
-        quantize_mmq_few_q8_1_cuda((const float *) src1->data, (void *) src1_q, ds_layout, ne10, nb11/sizeof(float), nb12/sizeof(float), nb13/sizeof(float),
+        quantize_mmq_few_q8_1_cuda(src1->data, src1->type, (void *) src1_q, ds_layout, /*nvfp4_order =*/ false, ne10, nb11/sizeof(float), nb12/sizeof(float), nb13/sizeof(float),
             ne11, ne12, ne13, stream);
     }
 
@@ -1094,7 +1108,7 @@ bool ggml_cuda_mmq_few_device_supported(const int cc) {
         return false;
     }
     // on DGX Spark the kernel needs its L2 prefetch, which is only in the DGX Spark device code
-    return cc != GGML_CUDA_CC_DGX_SPARK || ggml_cuda_highest_compiled_arch(cc) == GGML_CUDA_CC_DGX_SPARK;
+    return cc != GGML_CUDA_CC_GB10 || ggml_cuda_highest_compiled_arch(cc) == GGML_CUDA_CC_GB10;
 #endif // GGML_CUDA_FORCE_CUBLAS
 }
 
@@ -1198,7 +1212,7 @@ bool ggml_cuda_mmq_few_route_table(const int mode, const int cc, const ggml_type
             return mmq_few_table_routes(mmq_few_routes_upstream, type, ne00, ne01, ncols);
         case MMQ_FEW_MODE_ROUTES:
             // only DGX Spark has measured routes: every other device keeps MMVQ and MMQ for every mat-mul
-            return cc == GGML_CUDA_CC_DGX_SPARK && mmq_few_table_routes(mmq_few_routes_gb10, type, ne00, ne01, ncols);
+            return cc == GGML_CUDA_CC_GB10 && mmq_few_table_routes(mmq_few_routes_gb10, type, ne00, ne01, ncols);
         default:
             return false;
     }
@@ -1231,7 +1245,7 @@ bool ggml_cuda_should_use_mmq_few_id(const ggml_tensor * src0, const ggml_tensor
             break;
         case MMQ_FEW_MODE_UPSTREAM:
         case MMQ_FEW_MODE_ROUTES:
-            if (cc == GGML_CUDA_CC_DGX_SPARK) {
+            if (cc == GGML_CUDA_CC_GB10) {
                 min_tokens = src0->type == GGML_TYPE_IQ4_XS || src0->type == GGML_TYPE_IQ4_NL ? 8 : 2;
             } else {
                 min_tokens = get_mmvq_mmid_max_batch(src0->type, cc) + 1;
@@ -1244,6 +1258,18 @@ bool ggml_cuda_should_use_mmq_few_id(const ggml_tensor * src0, const ggml_tensor
         return false;
     }
     return ggml_cuda_mmq_few_supported(src0, src1, dst, cc);
+}
+
+// ids != nullptr: MUL_MAT_ID. This kernel takes F32 src1 and dst only.
+bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, const ggml_tensor * dst, const int cc) {
+    if (src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
+        return false;
+    }
+    // the src1 quantizer launches ne12*ne13 CUDA blocks in z, the limit is 65535
+    if (!ids && src1->ne[2]*src1->ne[3] > 65535) {
+        return false;
+    }
+    return ids ? ggml_cuda_should_use_mmq_few_id(src0, src1, ids, dst, cc) : ggml_cuda_should_use_mmq_few(src0, src1, dst, cc);
 }
 
 #else // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
@@ -1291,6 +1317,11 @@ bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor * 
 
 bool ggml_cuda_should_use_mmq_few_id(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids,
         const ggml_tensor * dst, const int cc) {
+    GGML_UNUSED_VARS(src0, src1, ids, dst, cc);
+    return false;
+}
+
+bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, const ggml_tensor * dst, const int cc) {
     GGML_UNUSED_VARS(src0, src1, ids, dst, cc);
     return false;
 }

@@ -501,9 +501,9 @@ static void test_ring_topology_constants() {
     assert(RPC_TOPOLOGY_RING == 1);
 
     // Verify ring commands
-    assert(RPC_CMD_RING_INIT == 20);
-    assert(RPC_CMD_RING_FORWARD == 21);
-    assert(RPC_CMD_RING_SYNC == 22);
+    assert(RPC_CMD_RING_INIT == 120);
+    assert(RPC_CMD_RING_FORWARD == 121);
+    assert(RPC_CMD_RING_SYNC == 122);
 
     printf("  PASSED\n");
 }

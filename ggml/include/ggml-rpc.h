@@ -6,7 +6,7 @@
 extern "C" {
 #endif
 
-#define RPC_PROTO_MAJOR_VERSION    5
+#define RPC_PROTO_MAJOR_VERSION    12
 #define RPC_PROTO_MINOR_VERSION    0
 #define RPC_PROTO_PATCH_VERSION    0
 
@@ -47,11 +47,12 @@ struct rpc_ring_config {
 };
 
 // New RPC commands for ring topology
+// the values stay clear of the standard commands (enum rpc_cmd in ggml-rpc.cpp)
 enum rpc_ring_cmd {
-    RPC_CMD_RING_INIT    = 20,  // Server -> Worker: initialize ring mode
-    RPC_CMD_RING_FORWARD = 21,  // Worker -> Worker: forward activations
-    RPC_CMD_RING_SYNC    = 22,  // Barrier synchronization
-    RPC_CMD_RING_COMPUTE = 23,  // Ring compute: compute graph with activation pipeline
+    RPC_CMD_RING_INIT    = 120,  // Server -> Worker: initialize ring mode
+    RPC_CMD_RING_FORWARD = 121,  // Worker -> Worker: forward activations
+    RPC_CMD_RING_SYNC    = 122,  // Barrier synchronization
+    RPC_CMD_RING_COMPUTE = 123,  // Ring compute: compute graph with activation pipeline
 };
 
 // Ring forward message - for passing activations between nodes
@@ -86,14 +87,19 @@ struct rpc_msg_ring_compute_req {
 
 // backend API
 GGML_BACKEND_API ggml_backend_t ggml_backend_rpc_init(const char * endpoint, uint32_t device);
+
 GGML_BACKEND_API bool ggml_backend_is_rpc(ggml_backend_t backend);
 
 GGML_BACKEND_API ggml_backend_buffer_type_t ggml_backend_rpc_buffer_type(const char * endpoint, uint32_t device);
 
 GGML_BACKEND_API void ggml_backend_rpc_get_device_memory(const char * endpoint, uint32_t device, size_t * free, size_t * total);
 
-GGML_BACKEND_API void ggml_backend_rpc_start_server(const char * endpoint, const char * cache_dir,
-                                                    size_t n_threads, size_t n_devices, ggml_backend_dev_t * devices);
+GGML_BACKEND_API void ggml_backend_rpc_start_server(
+        const char * endpoint,
+        const char * cache_dir,
+        size_t n_threads,
+        size_t n_devices,
+        ggml_backend_dev_t * devices);
 
 #ifdef ACI_RPC_RING // ring server start function
 GGML_BACKEND_API void ggml_backend_rpc_start_ring_server(

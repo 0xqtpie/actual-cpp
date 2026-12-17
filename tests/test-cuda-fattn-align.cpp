@@ -65,7 +65,7 @@ struct fa_graph {
         ggml_tensor * m = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, c.n_kv, n_rows);
         gf  = ggml_new_graph(ctx);
         out = ggml_flash_attn_ext(ctx, q, k, v, m, 1.0f/16.0f, 0.0f, 0.0f);
-        ggml_flash_attn_ext_set_prec(out, GGML_PREC_F32);
+        ggml_prec_set_acc(out, GGML_PREC_F32);
         ggml_build_forward_expand(gf, out);
         buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
         GGML_ASSERT(buffer);

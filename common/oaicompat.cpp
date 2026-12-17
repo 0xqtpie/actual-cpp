@@ -13,10 +13,9 @@ template <typename T>
 T common_oaicompat_json_value(const json & body, const std::string & key, const T & default_value) {
     if (body.contains(key) && !body.at(key).is_null()) {
         try {
-            return body.at(key);
-        } catch (NLOHMANN_JSON_NAMESPACE::detail::type_error const & err) {
-            LOG_WRN("Wrong type supplied for parameter '%s'. Expected '%s', using default value: %s\n",
-                    key.c_str(), json(default_value).type_name(), err.what());
+            return body.at(key).get<T>();
+        } catch (const common_json_error & err) {
+            LOG_WRN("Wrong type supplied for parameter '%s', using default value: %s\n", key.c_str(), err.what());
             return default_value;
         }
     }
@@ -197,7 +196,9 @@ json common_oaicompat_responses_to_chat_completions(const json & response_body) 
                         prev_msg["content"] = json::array();
                     }
                     auto & prev_content = prev_msg["content"];
-                    prev_content.insert(prev_content.end(), chatcmpl_content.begin(), chatcmpl_content.end());
+                    for (const auto & part : chatcmpl_content) {
+                        prev_content.push_back(part);
+                    }
                 } else {
                     item.erase("status");
                     item.erase("type");
@@ -640,7 +641,7 @@ std::vector<json> common_oaicompat_build_response_final_events(
     const bool emit_text_output = common_oaicompat_response_should_emit_text_output(msg);
     bool malformed_tool_call = false;
     for (const common_chat_tool_call & tool_call : msg.tool_calls) {
-        const json arguments = json::parse(tool_call.arguments, nullptr, false);
+        const json arguments = json::parse_no_throw(tool_call.arguments);
         if (tool_call.name.empty() || arguments.is_discarded() || !arguments.is_object()) {
             malformed_tool_call = true;
             break;

@@ -7,6 +7,7 @@
 #include "server-common.h"
 #include "server-context.h"
 #include "server-task.h"
+#include "server-slot-sched.h"
 #include "speculative.h"
 #include "testing.h"
 
@@ -198,13 +199,13 @@ static void test_prompt_cache_accounts_all_retained_allocations(testing & t) {
     checkpoint.data_tgt.resize(1024);
     checkpoint.data_dft.resize(2048);
     checkpoint.data_spec.resize(4096);
-    prompt.checkpoints.push_back(std::move(checkpoint));
+    prompt.checkpoints.push_back(std::make_shared<common_prompt_checkpoint>(std::move(checkpoint)));
 
     t.assert_true("fully accounted cache entry must allocate",
                   cache.alloc(prompt, 8192, 4096) != nullptr);
 
     const server_prompt_cache_state & retained = cache.states.front();
-    const common_prompt_checkpoint & retained_checkpoint = retained.prompt.checkpoints.front();
+    const common_prompt_checkpoint & retained_checkpoint = *retained.prompt.checkpoints.front();
     const size_t retained_payload =
         retained.data.main.size() +
         retained.data.drft.size() +
@@ -228,7 +229,7 @@ static void test_prompt_cache_rejects_unaccountable_media(testing & t) {
     server_prompt prompt;
     prompt.tokens = server_tokens(chunks, true);
     t.assert_true("media test prompt must contain a cloned media payload",
-                  prompt.tokens.has_media());
+                  prompt.tokens.n_media() > 0);
 
     server_prompt_cache cache(prompt_cache_test_limit, 0);
     prompt_cache_reservation_observation observation { &cache };
@@ -265,7 +266,7 @@ static void test_prompt_cache_counts_checkpoints_toward_limit(testing & t) {
 
     common_prompt_checkpoint checkpoint{};
     checkpoint.data_tgt.resize(400 * 1024);
-    prompt.checkpoints.push_back(std::move(checkpoint));
+    prompt.checkpoints.push_back(std::make_shared<common_prompt_checkpoint>(std::move(checkpoint)));
 
     t.assert_true("entry with over-limit state and checkpoints must be rejected before allocation",
                   cache.alloc(prompt, 700 * 1024, 0) == nullptr);
@@ -289,7 +290,11 @@ static void test_prompt_cache_update_evicts_last_oversized_entry(testing & t) {
 static void test_prompt_cache_draft_restore_failure_discards_state(testing & t) {
     server_prompt_cache cache(prompt_cache_test_limit, 0);
     server_prompt cached = prompt_with_token(1);
-    cached.checkpoints.emplace_back().data_tgt.resize(16);
+    {
+        common_prompt_checkpoint checkpoint{};
+        checkpoint.data_tgt.resize(16);
+        cached.checkpoints.push_back(std::make_shared<common_prompt_checkpoint>(std::move(checkpoint)));
+    }
     t.assert_true("cache restore setup must allocate", cache.alloc(cached, 64, 32) != nullptr);
 
     server_prompt destination;
@@ -332,9 +337,9 @@ static void test_prompt_clear_releases_checkpoint_state(testing & t) {
     checkpoint.data_tgt.resize(256);
     checkpoint.data_dft.resize(128);
     checkpoint.data_spec.resize(64);
-    prompt.checkpoints.push_back(std::move(checkpoint));
+    prompt.checkpoints.push_back(std::make_shared<common_prompt_checkpoint>(std::move(checkpoint)));
 
-    t.assert_true("prompt must own checkpoint state before clear", prompt.checkpoints.front().size() > 0);
+    t.assert_true("prompt must own checkpoint state before clear", prompt.checkpoints.front()->size() > 0);
     prompt.clear();
 
     t.assert_equal("prompt clear must release tokens", 0, prompt.n_tokens());
@@ -1221,31 +1226,27 @@ static void test_responses_stream_partial_suppresses_text_deltas_when_tools_enab
     t.assert_true("tool-capable responses stream should still emit the function call item", saw_function_call_add);
 }
 
-// regression: chat_parser_params.parse_tool_calls defaults to true so the
-// parser can always recognize tool syntax. update() must key the Responses
-// text-delta deferral on the REQUEST having tools, never on the parser default —
+// regression: the parser can always recognize tool syntax. update() must key the
+// Responses text-delta deferral on the REQUEST having tools, never on the parser -
 // otherwise every tool-less /v1/responses stream ships with zero
 // response.output_text.delta events and the visible answer only appears at done.
 static void test_responses_stream_update_keys_deferral_on_request_tools(testing & t) {
-    common_chat_parser_params parser_params; // parse_tool_calls defaults to true
-    t.assert_true("precondition: parser default must be tool-parsing enabled", parser_params.parse_tool_calls);
-
     {
-        task_result_state state(parser_params); // tools_in_request defaults to false
+        task_result_state state; // tools_in_request defaults to false
         server_task_result_cmpl_partial result;
         result.res_type = TASK_RESPONSE_TYPE_OAI_RESP;
-        result.content  = "hi";
+        result.content  = common_chat_input("hi");
         result.update(state);
         t.assert_true("tool-less request must not defer text deltas despite parser default",
                 !result.oai_resp_tool_calls_enabled);
     }
 
     {
-        task_result_state state(parser_params);
+        task_result_state state;
         state.tools_in_request = true;
         server_task_result_cmpl_partial result;
         result.res_type = TASK_RESPONSE_TYPE_OAI_RESP;
-        result.content  = "hi";
+        result.content  = common_chat_input("hi");
         result.update(state);
         t.assert_true("tools-in-request must keep the text-delta deferral",
                 result.oai_resp_tool_calls_enabled);
@@ -1367,7 +1368,8 @@ static void test_remote_media_urls_rejected_when_fetch_disabled(testing & t) {
     json body = image_chat_body("http://example.com/cat.png");
     std::vector<raw_buffer> out_files;
     try {
-        oaicompat_chat_params_parse(body, opt, out_files);
+        common_chat_session session;
+        oaicompat_chat_params_parse(nullptr, body, opt, out_files, session);
         t.assert_true("http(s) media URL must be rejected when remote fetch is disabled", false);
     } catch (const std::invalid_argument & e) {
         t.assert_true(
@@ -1382,7 +1384,8 @@ static void test_data_urls_still_accepted_when_remote_fetch_disabled(testing & t
 
     json body = image_chat_body("data:image/png;base64,aGVsbG8=");
     std::vector<raw_buffer> out_files;
-    oaicompat_chat_params_parse(body, opt, out_files);
+    common_chat_session session;
+    oaicompat_chat_params_parse(nullptr, body, opt, out_files, session);
 
     t.assert_equal("inline data: URL decodes into one media buffer", size_t(1), out_files.size());
 }
@@ -1401,7 +1404,8 @@ static server_chat_params reasoning_effort_parse_options() {
 
 static std::string parse_reasoning_effort_prompt(const server_chat_params & opt, json body) {
     std::vector<raw_buffer> out_files;
-    const json parsed = oaicompat_chat_params_parse(body, opt, out_files);
+    common_chat_session session;
+    const json parsed = oaicompat_chat_params_parse(nullptr, body, opt, out_files, session);
     return parsed.at("prompt").get<std::string>();
 }
 

@@ -2,14 +2,14 @@
 
 #include "chat.h"
 
-#include "nlohmann/json.hpp"
+#include "json.h"
 
 #include <ctime>
 #include <functional>
 #include <string>
 #include <vector>
 
-using json = nlohmann::ordered_json;
+using json = common_json;
 
 struct common_oaicompat_usage {
     int n_prompt_tokens       = 0;

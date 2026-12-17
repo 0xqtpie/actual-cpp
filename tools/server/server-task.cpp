@@ -1,16 +1,5 @@
 #include "server-task.h"
 
-#include "ggml-cpp.h"
-
-#include <algorithm>
-#include <chrono>
-#include <condition_variable>
-#include <cstring>
-#include <deque>
-#include <functional>
-#include <mutex>
-#include <thread>
-
 #include "build-info.h"
 #include "server-chat.h"
 #include "chat.h"
@@ -22,10 +11,10 @@
 #include "speculative.h"
 #include "server-common.h"
 
+#include <cmath>
 #include <limits>
+#include <sstream>
 #include <stdexcept>
-
-using json = nlohmann::ordered_json;
 
 //
 // task_params
@@ -88,10 +77,10 @@ json task_params::to_json(bool only_metrics) const {
             {"stream",                    stream},
             {"n_probs",                   sampling.n_probs},
             {"min_keep",                  sampling.min_keep},
-            {"chat_format",               common_chat_format_name(chat_parser_params.format)},
-            {"reasoning_format",          common_reasoning_format_name(chat_parser_params.reasoning_format)},
-            {"reasoning_in_content",      chat_parser_params.reasoning_in_content},
-            {"generation_prompt",         chat_parser_params.generation_prompt},
+            {"chat_format",               common_chat_format_name(chat_format)},
+            {"reasoning_format",          common_reasoning_format_name(reasoning_format)},
+            {"reasoning_in_content",      stream && reasoning_format == COMMON_REASONING_FORMAT_DEEPSEEK_LEGACY},
+            {"generation_prompt",         sampling.generation_prompt},
             {"samplers",                  samplers},
             {"speculative.types",         common_speculative_type_name_str(speculative.types)},
             {"timings_per_token",         timings_per_token},
@@ -147,10 +136,10 @@ json task_params::to_json(bool only_metrics) const {
         {"grammar_lazy",              sampling.grammar_lazy},
         {"grammar_triggers",          grammar_triggers},
         {"preserved_tokens",          sampling.preserved_tokens},
-        {"chat_format",               common_chat_format_name(chat_parser_params.format)},
-        {"reasoning_format",          common_reasoning_format_name(chat_parser_params.reasoning_format)},
-        {"reasoning_in_content",      chat_parser_params.reasoning_in_content},
-        {"generation_prompt",         chat_parser_params.generation_prompt},
+        {"chat_format",               common_chat_format_name(chat_format)},
+        {"reasoning_format",          common_reasoning_format_name(reasoning_format)},
+        {"reasoning_in_content",      stream && reasoning_format == COMMON_REASONING_FORMAT_DEEPSEEK_LEGACY},
+        {"generation_prompt",         sampling.generation_prompt},
         {"samplers",                  samplers},
         {"speculative.types",         common_speculative_type_name_str(speculative.types)},
         {"timings_per_token",         timings_per_token},
@@ -163,29 +152,21 @@ json task_params::to_json(bool only_metrics) const {
 //
 // task_result_state
 //
-task_result_state::task_result_state(const common_chat_parser_params & chat_parser_params)
-    : chat_parser_params(chat_parser_params)
+task_result_state::task_result_state(common_chat_session session)
+    : chat_session(std::move(session))
+    , chat_msg(chat_session.msg())
     , oai_resp_id("resp_" + random_string())
     , oai_resp_reasoning_id("rs_" + random_string())
     , oai_resp_message_id("msg_" + random_string()) {
-    if (chat_parser_params.is_continuation && !chat_parser_params.echo) {
-        // initialize chat_msg to avoid emitting a delta containing the assistant prefill
-        chat_msg = common_chat_parse("", true, chat_parser_params);
-    }
 }
 
 common_chat_msg task_result_state::update_chat_msg(
-        const std::string & text_added,
+        const common_chat_input & added,
         bool is_partial,
         std::vector<common_chat_msg_diff> & diffs,
         bool filter_tool_calls) {
-    generated_text += text_added;
     auto msg_prv_copy = chat_msg;
-    //SRV_DBG("Parsing chat message: %s\n", generated_text.c_str());
-    auto new_msg = common_chat_parse(
-        generated_text,
-        is_partial,
-        chat_parser_params);
+    auto new_msg = is_partial ? chat_session.feed(added) : chat_session.finish(added);
     if (!new_msg.empty()) {
         new_msg.set_tool_call_ids(generated_tool_call_ids, gen_tool_call_id);
         chat_msg = new_msg;
@@ -252,34 +233,6 @@ common_chat_msg task_result_state::update_chat_msg(
 }
 
 //
-
-// result_timings
-//
-
-json result_timings::to_json() const {
-    json base = {
-        {"cache_n",                cache_n},
-
-        {"prompt_n",               prompt_n},
-        {"prompt_ms",              prompt_ms},
-        {"prompt_per_token_ms",    prompt_per_token_ms},
-        {"prompt_per_second",      prompt_per_second},
-
-        {"predicted_n",            predicted_n},
-        {"predicted_ms",           predicted_ms},
-        {"predicted_per_token_ms", predicted_per_token_ms},
-        {"predicted_per_second",   predicted_per_second},
-    };
-
-    if (draft_n > 0) {
-        base["draft_n"] = draft_n;
-        base["draft_n_accepted"] = draft_n_accepted;
-    }
-
-    return base;
-}
-
-//
 // result_prompt_progress
 //
 json result_prompt_progress::to_json() const {
@@ -291,12 +244,21 @@ json result_prompt_progress::to_json() const {
     };
 }
 
+static std::string string_lstrip_space(const std::string & str) {
+    const size_t start = str.find_first_not_of(" \t\n\r");
+    return start == std::string::npos ? std::string() : str.substr(start);
+}
+
+// Preserve the documented /completion stop_type values. Responses maps the detailed causes separately.
 static inline std::string stop_type_to_str(stop_type type) {
     switch (type) {
-        case STOP_TYPE_EOS:   return "eos";
-        case STOP_TYPE_WORD:  return "word";
-        case STOP_TYPE_LIMIT: return "limit";
-        default:              return "none";
+        case STOP_TYPE_EOS:               return "eos";
+        case STOP_TYPE_WORD:              return "word";
+        case STOP_TYPE_LIMIT_TOKEN:
+        case STOP_TYPE_LIMIT_CONTEXT:
+        case STOP_TYPE_LIMIT_INDENTATION:
+        case STOP_TYPE_LIMIT_TIME:        return "limit";
+        default:                          return "none";
     }
 }
 
@@ -345,7 +307,7 @@ json completion_token_output::probs_vector_to_json(const std::vector<completion_
 }
 
 float completion_token_output::logarithm(float x) {
-    // nlohmann::json converts -inf to null, so we need to prevent that
+    // the JSON library converts -inf to null, so we need to prevent that
     return x == 0.0f ? std::numeric_limits<float>::lowest() : std::log(x);
 }
 
@@ -383,7 +345,7 @@ json server_task_result_cmpl_final::to_json() {
 json server_task_result_cmpl_final::to_json_non_oaicompat() {
     json res = json {
         {"index",               index},
-        {"content",             content},
+        {"content",             content.text},
         {"tokens",              tokens},
         {"id_slot",             id_slot},
         {"stop",                true},
@@ -397,7 +359,7 @@ json server_task_result_cmpl_final::to_json_non_oaicompat() {
         {"stop_type",           stop_type_to_str(stop)},
         {"stopping_word",       stopping_word},
         {"tokens_cached",       n_tokens_cached},
-        {"timings",             timings.to_json()},
+        {"timings",             stats.to_json()},
     };
     if (!stream && !probs_output.empty()) {
         res["completion_probabilities"] = completion_token_output::probs_vector_to_json(probs_output, post_sampling_probs);
@@ -428,7 +390,7 @@ json server_task_result_cmpl_final::to_json_oaicompat() {
     json res = json {
         {"choices",            json::array({
             json{
-                {"text",          content},
+                {"text",          content.text},
                 {"index",         index},
                 {"logprobs",      logprobs},
                 {"finish_reason", finish_reason},
@@ -446,11 +408,10 @@ json server_task_result_cmpl_final::to_json_oaicompat() {
     if (verbose) {
         res["__verbose"] = to_json_non_oaicompat();
     }
-    // ACI fork: a final result always reports its engine timings, so a
-    // managing daemon reads prompt/decode phases without changing the
-    // request (timings_per_token only adds them to partial results).
-    if (timings.prompt_n >= 0) {
-        res.push_back({"timings", timings.to_json()});
+    // a final result always reports its timings, so a managing daemon reads the prompt/decode phases
+    // without changing the request (timings_per_token only adds them to partial results)
+    if (stats.is_set()) {
+        res["timings"] = stats.to_json();
     }
 
     return res;
@@ -463,7 +424,7 @@ json server_task_result_cmpl_final::to_json_oaicompat_chat() {
         msg = oaicompat_msg;
     } else {
         msg.role = "assistant";
-        msg.content = content;
+        msg.content = content.text;
     }
     if (stop == STOP_TYPE_WORD || stop == STOP_TYPE_EOS) {
         finish_reason = msg.tool_calls.empty() ? "stop" : "tool_calls";
@@ -491,11 +452,8 @@ json server_task_result_cmpl_final::to_json_oaicompat_chat() {
     if (verbose) {
         res["__verbose"] = to_json_non_oaicompat();
     }
-    // ACI fork: a final result always reports its engine timings, so a
-    // managing daemon reads prompt/decode phases without changing the
-    // request (timings_per_token only adds them to partial results).
-    if (timings.prompt_n >= 0) {
-        res.push_back({"timings", timings.to_json()});
+    if (stats.is_set()) {
+        res["timings"] = stats.to_json();
     }
 
     return res;
@@ -535,9 +493,8 @@ json server_task_result_cmpl_final::to_json_oaicompat_chat_stream() {
                     usage_json_oaicompat()));
     }
 
-    // ACI fork: the final chunk always reports engine timings (see above).
-    if (timings.prompt_n >= 0) {
-        deltas.back().push_back({"timings", timings.to_json()});
+    if (stats.is_set()) {
+        deltas.back()["timings"] = stats.to_json();
     }
 
     // extra fields for debugging purposes
@@ -548,13 +505,43 @@ json server_task_result_cmpl_final::to_json_oaicompat_chat_stream() {
     return deltas;
 }
 
+struct responses_termination {
+    bool incomplete;
+    json incomplete_details;
+
+    const char * status() const { return incomplete ? "incomplete" : "completed"; }
+    const char * event()  const { return incomplete ? "response.incomplete" : "response.completed"; }
+};
+
+static const char * responses_incomplete_reason(stop_type stop) {
+    switch (stop) {
+        case STOP_TYPE_LIMIT_TOKEN:       return "max_output_tokens";
+        case STOP_TYPE_LIMIT_CONTEXT:     return "context_limit";
+        case STOP_TYPE_LIMIT_INDENTATION: return "indentation_limit";
+        case STOP_TYPE_LIMIT_TIME:        return "time_limit";
+        case STOP_TYPE_NONE:
+        case STOP_TYPE_EOS:
+        case STOP_TYPE_WORD:              return nullptr;
+    }
+    GGML_ABORT("invalid stop type");
+}
+
+static responses_termination responses_termination_for(stop_type stop) {
+    if (const char * reason = responses_incomplete_reason(stop)) {
+        return {true, json {{"reason", reason}}};
+    }
+    return {false, nullptr};
+}
+
 json server_task_result_cmpl_final::to_json_oaicompat_resp() {
+    const auto termination = responses_termination_for(stop);
+
     common_chat_msg msg;
     if (!oaicompat_msg.empty()) {
         msg = oaicompat_msg;
     } else {
         msg.role = "assistant";
-        msg.content = content;
+        msg.content = content.text;
     }
 
     common_oaicompat_responses_params params;
@@ -562,7 +549,7 @@ json server_task_result_cmpl_final::to_json_oaicompat_resp() {
     params.model      = oaicompat_model;
     params.created    = std::time(0);
     params.usage      = { n_prompt_tokens, n_decoded, n_prompt_tokens_cache };
-    params.limit_stop = stop == STOP_TYPE_LIMIT;
+    params.limit_stop = termination.incomplete;
     return common_oaicompat_build_responses_response(params, msg, random_string);
 }
 
@@ -575,15 +562,15 @@ json server_task_result_cmpl_final::to_json_oaicompat_resp_stream() {
     state.created             = std::time(0);
     state.text_started        = oai_resp_text_block_started;
     state.tool_calls_enabled  = true;
-    state.limit_stop          = stop == STOP_TYPE_LIMIT;
+    state.limit_stop          = responses_termination_for(stop).incomplete;
 
     auto events = common_oaicompat_build_response_final_events(
             state,
             oaicompat_msg,
             { n_prompt_tokens, n_decoded, n_prompt_tokens_cache });
 
-    if (timings.prompt_n >= 0) {
-        events.back().at("data").push_back({"timings", timings.to_json()});
+    if (stats.is_set()) {
+        events.back().at("data")["timings"] = stats.to_json();
     }
 
     return events;
@@ -592,7 +579,7 @@ json server_task_result_cmpl_final::to_json_oaicompat_resp_stream() {
 json server_task_result_cmpl_final::to_json_oaicompat_asr() {
     json event = json {
         {"type",  "transcript.text.done"},
-        {"text",  oaicompat_msg.content},
+        {"text",  string_lstrip_space(oaicompat_msg.content)},
         {"usage", json {
             {"type",         "tokens"},
             {"input_tokens",  n_prompt_tokens},
@@ -617,7 +604,7 @@ json server_task_result_cmpl_final::to_json_anthropic() {
         msg = oaicompat_msg;
     } else {
         msg.role = "assistant";
-        msg.content = content;
+        msg.content = content.text;
     }
 
     // thinking block comes first (Anthropic extended thinking format)
@@ -666,6 +653,10 @@ json server_task_result_cmpl_final::to_json_anthropic() {
             {"output_tokens", n_decoded}
         }}
     };
+
+    if (stats.is_set()) {
+        res["timings"] = stats.to_json();
+    }
 
     return res;
 }
@@ -848,6 +839,10 @@ json server_task_result_cmpl_final::to_json_anthropic_stream() {
         }}
     });
 
+    if (stats.is_set()) {
+        events.back().at("data")["timings"] = stats.to_json();
+    }
+
     events.push_back({
         {"event", "message_stop"},
         {"data", {
@@ -876,6 +871,7 @@ void server_task_result_cmpl_partial::update(task_result_state & state) {
     // Copy current state for use in to_json_*() (reflects state BEFORE this chunk)
     thinking_block_started = state.thinking_block_started;
     text_block_started     = state.text_block_started;
+    asr_text_started       = state.asr_text_started;
 
     oai_resp_created       = state.oai_resp_created;
     oai_resp_id            = state.oai_resp_id;
@@ -897,6 +893,9 @@ void server_task_result_cmpl_partial::update(task_result_state & state) {
         }
         if (!diff.content_delta.empty() && !state.text_block_started && !oai_resp_tool_calls_enabled) {
             state.text_block_started = true;
+        }
+        if (!string_lstrip_space(diff.content_delta).empty()) {
+            state.asr_text_started = true;
         }
         if (!diff.tool_call_delta.name.empty()) {
             state.oai_resp_fc_id = diff.tool_call_delta.id;
@@ -931,7 +930,7 @@ json server_task_result_cmpl_partial::to_json_non_oaicompat() {
     // non-OAI-compat JSON
     json res = json {
         {"index",            index},
-        {"content",          content},
+        {"content",          content.text},
         {"tokens",           tokens},
         {"stop",             false},
         {"id_slot",          id_slot},
@@ -939,11 +938,11 @@ json server_task_result_cmpl_partial::to_json_non_oaicompat() {
         {"tokens_evaluated", n_prompt_tokens},
     };
     // populate the timings object when needed (usually for the last response or with timings_per_token enabled)
-    if (timings.prompt_n > 0) {
-        res.push_back({"timings", timings.to_json()});
+    if (stats.is_set()) {
+        res["timings"] = stats.to_json();
     }
     if (is_progress) {
-        res.push_back({"prompt_progress", progress.to_json()});
+        res["prompt_progress"] = progress.to_json();
     }
     if (!prob_output.probs.empty()) {
         res["completion_probabilities"] = completion_token_output::probs_vector_to_json({prob_output}, post_sampling_probs);
@@ -962,7 +961,7 @@ json server_task_result_cmpl_partial::to_json_oaicompat() {
     json res = json {
         {"choices",            json::array({
             json{
-                {"text",          content},
+                {"text",          content.text},
                 {"index",         index},
                 {"logprobs",      logprobs},
                 {"finish_reason", nullptr},
@@ -979,11 +978,11 @@ json server_task_result_cmpl_partial::to_json_oaicompat() {
     if (verbose) {
         res["__verbose"] = to_json_non_oaicompat();
     }
-    if (timings_per_token && timings.prompt_n >= 0) {
-        res.push_back({"timings", timings.to_json()});
+    if (timings_per_token && stats.is_set()) {
+        res["timings"] = stats.to_json();
     }
     if (is_progress) {
-        res.push_back({"prompt_progress", progress.to_json()});
+        res["prompt_progress"] = progress.to_json();
     }
 
     return res;
@@ -1026,11 +1025,11 @@ json server_task_result_cmpl_partial::to_json_oaicompat_chat() {
             };
         }
 
-        if (timings_per_token && timings.prompt_n >= 0) {
-            last_json.push_back({"timings", timings.to_json()});
+        if (timings_per_token && stats.is_set()) {
+            last_json["timings"] = stats.to_json();
         }
         if (is_progress) {
-            last_json.push_back({"prompt_progress", progress.to_json()});
+            last_json["prompt_progress"] = progress.to_json();
         }
     }
 
@@ -1062,11 +1061,11 @@ json server_task_result_cmpl_partial::to_json_oaicompat_resp() {
 
     if (!events.empty()) {
         json & data = events.back().at("data");
-        if (timings.prompt_n >= 0) {
-            data.push_back({"timings", timings.to_json()});
+        if (stats.is_set()) {
+            data["timings"] = stats.to_json();
         }
         if (is_progress) {
-            data.push_back({"prompt_progress", progress.to_json()});
+            data["prompt_progress"] = progress.to_json();
         }
     }
 
@@ -1075,11 +1074,21 @@ json server_task_result_cmpl_partial::to_json_oaicompat_resp() {
 }
 
 json server_task_result_cmpl_partial::to_json_oaicompat_asr() {
-    json event = json {
-        {"type", "transcript.text.delta"},
-        {"delta", content},
-    };
-    return event;
+    // only the parsed content is the transcript, e.g. the "language XXX" prefix of Qwen3-ASR is reasoning
+    json events = json::array();
+    bool started = asr_text_started;
+    for (const auto & diff : oaicompat_msg_diffs) {
+        // no leading space in the transcript
+        const std::string delta = started ? diff.content_delta : string_lstrip_space(diff.content_delta);
+        if (!delta.empty()) {
+            events.push_back({
+                {"type", "transcript.text.delta"},
+                {"delta", delta},
+            });
+            started = true;
+        }
+    }
+    return events;
 }
 
 json server_task_result_cmpl_partial::to_json_anthropic() {
@@ -1257,6 +1266,38 @@ json server_task_result_rerank::to_json() {
 }
 
 //
+// server_task_result_tts
+//
+json server_task_result_realtime::to_json() {
+    return json {
+        {"text",          content.text},
+        {"n_samples",     audio.size()},
+        {"response_done", response_done},
+        {"cancelled",     cancelled},
+        {"n_decoded",     n_decoded},
+    };
+}
+
+json server_task_result_tts::to_json() {
+    return json {
+        {"sample_rate", sample_rate},
+        {"n_bytes",     audio.size()},
+        {"final",       final},
+    };
+}
+
+//
+// server_task_result_decision
+//
+json server_task_result_decision::to_json() {
+    return json {
+        {"index",            index},
+        {"scores",           scores},
+        {"tokens_evaluated", n_tokens},
+    };
+}
+
+//
 // server_task_result_error
 //
 json server_task_result_error::to_json() {
@@ -1271,30 +1312,163 @@ json server_task_result_error::to_json() {
 //
 // server_task_result_metrics
 //
+json server_task_result_slots::to_json() {
+    return slots_data;
+}
+
 json server_task_result_metrics::to_json() {
-    return json {
-        { "idle",                            n_idle_slots },
-        { "processing",                      n_processing_slots },
-        { "deferred",                        n_tasks_deferred },
-        { "t_start",                         t_start },
+    // not used, /metrics renders prometheus text via to_metrics()
+    return json{};
+}
 
-        { "n_prompt_tokens_processed_total", n_prompt_tokens_processed_total },
-        { "t_tokens_generation_total",       t_tokens_generation_total },
-        { "n_tokens_predicted_total",        n_tokens_predicted_total },
-        { "t_prompt_processing_total",       t_prompt_processing_total },
+// whole numbers are printed in full, the default stream precision rounds them to 6 digits
+static std::string metric_value_str(double value) {
+    if (value == std::floor(value) && std::fabs(value) < 9007199254740992.0) { // 2^53
+        return std::to_string((int64_t) value);
+    }
 
-        { "n_tokens_max",                    n_tokens_max },
+    std::ostringstream ss;
+    ss << value;
+    return ss.str();
+}
 
-        { "n_prompt_tokens_processed",       n_prompt_tokens_processed },
-        { "t_prompt_processing",             t_prompt_processing },
-        { "n_tokens_predicted",              n_tokens_predicted },
-        { "t_tokens_generation",             t_tokens_generation },
-
-        { "n_decode_total",                  n_decode_total },
-        { "n_busy_slots_total",              n_busy_slots_total },
-
-        { "slots",                           slots_data },
+// metrics definition: https://prometheus.io/docs/practices/naming/#metric-names
+std::string server_task_result_metrics::to_metrics() {
+    const std::vector<metric_item> counters = {
+        {
+            "prompt_tokens_total",
+            "Number of prompt tokens processed, excluding cached tokens",
+            (double) metrics.prompt.count
+        }, {
+            "prompt_tokens_cached_total",
+            "Number of prompt tokens reused from the cache",
+            (double) metrics.n_prompt_cached
+        }, {
+            "prompt_seconds_total",
+            "Total time spent processing prompts",
+            metrics.prompt.time / 1.e6
+        }, {
+            "tokens_predicted_total",
+            "Number of generation tokens processed",
+            (double) metrics.predict.count
+        }, {
+            "tokens_predicted_seconds_total",
+            "Total time spent generating tokens",
+            metrics.predict.time / 1.e6
+        }, {
+            "n_decode_total",
+            "Total number of llama_decode() calls, excluding speculative decoding and multimodal decoding",
+            (double) metrics.n_decode
+        }, {
+            "n_tokens_max",
+            "Largest observed sequence length (prompt + generation)",
+            (double) metrics.n_tokens_max
+        }, {
+            "spec_decode_num_draft_tokens_total",
+            "Speculative: Total draft tokens generated",
+            (double) metrics.n_draft_tokens
+        }, {
+            "spec_decode_num_accepted_tokens_total",
+            "Speculative: Total draft tokens accepted by the target model",
+            (double) metrics.n_draft_accepted
+        }, {
+            "spec_decode_num_drafts_total",
+            "Speculative: Total speculative decoding verification steps",
+            (double) metrics.n_draft_verif_steps
+        }, {
+            "prompt_cache_disk_saves_total",
+            "Disk prompt cache: Number of prompts saved",
+            (double) cache_disk.n_saves
+        }, {
+            "prompt_cache_disk_save_bytes_total",
+            "Disk prompt cache: Number of bytes written",
+            (double) cache_disk.size_saved
+        }, {
+            "prompt_cache_disk_save_seconds_total",
+            "Disk prompt cache: Total time spent saving prompts",
+            cache_disk.t_save / 1.e6
+        }, {
+            "prompt_cache_disk_loads_total",
+            "Disk prompt cache: Number of prompts loaded",
+            (double) cache_disk.n_loads
+        }, {
+            "prompt_cache_disk_load_bytes_total",
+            "Disk prompt cache: Number of bytes read",
+            (double) cache_disk.size_loaded
+        }, {
+            "prompt_cache_disk_load_seconds_total",
+            "Disk prompt cache: Total time spent loading prompts",
+            cache_disk.t_load / 1.e6
+        }, {
+            "prompt_cache_disk_evictions_total",
+            "Disk prompt cache: Number of files removed to stay under the size limit",
+            (double) cache_disk.n_evictions
+        },
     };
+
+    const std::vector<metric_item> gauges = {
+        {
+            "prompt_tokens_seconds",
+            "Average prompt throughput in tokens/s",
+            metrics.prompt_bucket.n_per_second()
+        }, {
+            "predicted_tokens_seconds",
+            "Average generation throughput in tokens/s",
+            metrics.predict_bucket.n_per_second()
+        }, {
+            "requests_processing",
+            "Number of requests processing",
+            (double) n_processing_slots
+        }, {
+            "requests_deferred",
+            "Number of requests deferred",
+            (double) n_tasks_deferred
+        }, {
+            "n_busy_slots_per_decode",
+            "Average number of busy slots per llama_decode() call",
+            (double) metrics.n_busy_slots / std::max((double) metrics.n_decode, 1.0)
+        }, {
+            "prompt_cache_disk_files",
+            "Disk prompt cache: Number of files in the directory",
+            (double) cache_disk.n_files
+        }, {
+            "prompt_cache_disk_bytes",
+            "Disk prompt cache: Size of the directory in bytes",
+            (double) cache_disk.size
+        },
+    };
+
+    std::stringstream prometheus;
+
+    auto add_items = [&prometheus](const char * type, const std::vector<metric_item> & items) {
+        for (const auto & item : items) {
+            prometheus << "# HELP llamacpp:" << item.name << " " << item.description << "\n"
+                       << "# TYPE llamacpp:" << item.name << " " << type             << "\n"
+                       << "llamacpp:"        << item.name << " " << metric_value_str(item.value) << "\n";
+        }
+    };
+
+    add_items("counter", counters);
+    add_items("gauge",   gauges);
+
+    prometheus << "# HELP llamacpp:prompt_cache_disk_skips_total Disk prompt cache: Number of saves skipped by reason\n"
+               << "# TYPE llamacpp:prompt_cache_disk_skips_total counter\n"
+               << "llamacpp:prompt_cache_disk_skips_total{reason=\"lora\"} "       << cache_disk.n_skips_lora       << "\n"
+               << "llamacpp:prompt_cache_disk_skips_total{reason=\"min_tokens\"} " << cache_disk.n_skips_min_tokens << "\n"
+               << "llamacpp:prompt_cache_disk_skips_total{reason=\"quota\"} "      << cache_disk.n_skips_quota      << "\n";
+
+    // labeled counter: one time series per draft position
+    if (!metrics.n_accepted_per_pos.empty()) {
+        prometheus << "# HELP llamacpp:spec_decode_num_accepted_tokens_per_pos_total"
+                      " Accepted tokens per draft position\n"
+                   << "# TYPE llamacpp:spec_decode_num_accepted_tokens_per_pos_total counter\n";
+        for (size_t i = 0; i < metrics.n_accepted_per_pos.size(); i++) {
+            prometheus << "llamacpp:spec_decode_num_accepted_tokens_per_pos_total{position=\""
+                       << i << "\"} " << metrics.n_accepted_per_pos[i] << "\n";
+        }
+    }
+
+    return prometheus.str();
 }
 
 //
@@ -1364,716 +1538,4 @@ json server_task_result_get_lora::to_json() {
 
 json server_task_result_apply_lora::to_json() {
     return json {{ "success", true }};
-}
-
-//
-// server_prompt_cache
-//
-
-namespace {
-
-// The cache budget includes payload capacity plus a conservative allowance for
-// allocator bookkeeping and allocation/page rounding on supported platforms.
-// Media chunks are rejected below because mtmd does not expose their retained
-// clone size, so they cannot be placed under the same hard byte bound.
-constexpr size_t server_prompt_cache_allocation_slack = 64 * 1024;
-
-bool server_prompt_cache_checked_add(size_t & total, size_t value) {
-    if (value > std::numeric_limits<size_t>::max() - total) {
-        return false;
-    }
-    total += value;
-    return true;
-}
-
-bool server_prompt_cache_checked_mul(size_t lhs, size_t rhs, size_t & result) {
-    if (lhs != 0 && rhs > std::numeric_limits<size_t>::max() / lhs) {
-        return false;
-    }
-    result = lhs * rhs;
-    return true;
-}
-
-bool server_prompt_cache_account_allocation(size_t & total, size_t payload_bytes) {
-    return server_prompt_cache_checked_add(total, payload_bytes) &&
-           server_prompt_cache_checked_add(total, server_prompt_cache_allocation_slack);
-}
-
-bool server_prompt_cache_account_vector(size_t & total, size_t capacity, size_t element_size) {
-    if (capacity == 0) {
-        return true;
-    }
-
-    size_t payload_bytes = 0;
-    return server_prompt_cache_checked_mul(capacity, element_size, payload_bytes) &&
-           server_prompt_cache_account_allocation(total, payload_bytes);
-}
-
-bool server_prompt_cache_account_state(
-        const server_prompt & prompt,
-        size_t state_capacity_tgt,
-        size_t state_capacity_dft,
-        size_t & result) {
-    size_t total = 0;
-
-    constexpr size_t list_links_size = 2 * sizeof(void *);
-    if (!server_prompt_cache_account_allocation(
-                total, sizeof(server_prompt_cache_state) + list_links_size) ||
-            !server_prompt_cache_account_vector(total, state_capacity_tgt, sizeof(uint8_t)) ||
-            !server_prompt_cache_account_vector(total, state_capacity_dft, sizeof(uint8_t)) ||
-            !server_prompt_cache_account_vector(
-                total, prompt.tokens.capacity(), sizeof(llama_token))) {
-        return false;
-    }
-
-    for (const auto & checkpoint : prompt.checkpoints) {
-        if (!server_prompt_cache_account_allocation(
-                    total, sizeof(common_prompt_checkpoint) + list_links_size) ||
-                !server_prompt_cache_account_vector(
-                    total, checkpoint.data_tgt.capacity(), sizeof(uint8_t)) ||
-                !server_prompt_cache_account_vector(
-                    total, checkpoint.data_dft.capacity(), sizeof(uint8_t)) ||
-                !server_prompt_cache_account_vector(
-                    total, checkpoint.data_spec.capacity(), sizeof(uint8_t))) {
-            return false;
-        }
-    }
-
-    result = total;
-    return true;
-}
-
-} // namespace
-
-void server_prompt_cache::publish_size(size_t bytes) {
-    reported_size.store(bytes, std::memory_order_release);
-}
-
-server_prompt_cache::state_iterator server_prompt_cache::erase_state(
-        state_iterator it,
-        bool count_eviction) {
-    const size_t state_size = it->accounted_size;
-    if (state_size > current_size) {
-        current_size = 0;
-        overflow_rejections.fetch_add(1, std::memory_order_relaxed);
-    } else {
-        current_size -= state_size;
-    }
-
-    // a queued copy-out still uses the buffers: let it end so their memory leaves with the accounting
-    if (it->data.main.pending.valid()) {
-        it->data.main.pending.wait();
-    }
-    auto next = states.erase(it);
-    reported_entries.store(states.size(), std::memory_order_release);
-    publish_size(current_size);
-    if (count_eviction) {
-        evictions.fetch_add(1, std::memory_order_relaxed);
-    }
-    return next;
-}
-
-size_t server_prompt_cache::size() const {
-    return reported_size.load(std::memory_order_acquire);
-}
-
-size_t server_prompt_cache::n_tokens() const {
-    size_t res = 0;
-
-    for (const auto & state : states) {
-        const size_t state_tokens = state.prompt.tokens.size();
-        if (state_tokens > std::numeric_limits<size_t>::max() - res) {
-            return std::numeric_limits<size_t>::max();
-        }
-        res += state_tokens;
-    }
-
-    return res;
-}
-
-server_prompt_cache_stats server_prompt_cache::get_stats() const {
-    return {
-        static_cast<uint64_t>(reported_size.load(std::memory_order_acquire)),
-        static_cast<uint64_t>(limit_size.load(std::memory_order_acquire)),
-        reported_entries.load(std::memory_order_acquire),
-        evictions.load(std::memory_order_relaxed),
-        oversized_rejections.load(std::memory_order_relaxed),
-        overflow_rejections.load(std::memory_order_relaxed),
-        allocation_failures.load(std::memory_order_relaxed),
-    };
-}
-
-bool server_prompt_buffer::alloc(size_t size) {
-    pending = {};
-    sz = 0;
-    buf.reset();
-    if (size == 0) {
-        return true;
-    }
-    buf = std::shared_ptr<uint8_t[]>(new (std::nothrow) uint8_t[size]);
-    if (!buf) {
-        return false;
-    }
-    sz = size;
-    return true;
-}
-
-struct server_state_staging {
-    ggml_backend_buffer_ptr buf;
-    std::shared_future<void> busy;
-};
-
-uint8_t * server_state_staging_data(const server_state_staging & stg) {
-    return (uint8_t *) ggml_backend_buffer_get_base(stg.buf.get());
-}
-
-// Two staging buffers so a save can start while the previous one is still being copied out.
-struct server_staging_pool {
-    static constexpr size_t granularity = 16u * 1024 * 1024;
-
-    explicit server_staging_pool(size_t cap) : cap(cap) {}
-
-    const size_t cap;
-
-    // smallest buffer size that failed to allocate; larger sizes are not tried again
-    size_t failed = std::numeric_limits<size_t>::max();
-
-    std::shared_ptr<server_state_staging> slots[server_prompt_cache::n_staging];
-    size_t next = 0;
-
-    // bytes acquire() would newly pin for this size: 0 when a free buffer already fits
-    size_t growth(ggml_backend_buffer_type_t buft, size_t size) const {
-        if (buft == nullptr || size == 0 || size > cap) {
-            return 0;
-        }
-        for (const auto & s : slots) {
-            ggml_backend_buffer_t b = s ? s->buf.get() : nullptr;
-            const bool ready = !s || !s->busy.valid() || s->busy.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
-            if (ready && b != nullptr && ggml_backend_buffer_get_type(b) == buft && ggml_backend_buffer_get_size(b) >= size) {
-                return 0;
-            }
-        }
-        const size_t want = std::min(cap, (size + size / 4 + granularity - 1) / granularity * granularity);
-        return want >= failed ? 0 : want;
-    }
-
-    // frees the buffers no copy is using
-    void release_ready() {
-        for (auto & s : slots) {
-            if (s && (!s->busy.valid() || s->busy.wait_for(std::chrono::seconds(0)) == std::future_status::ready)) {
-                s.reset();
-            }
-        }
-    }
-
-    size_t held() const {
-        size_t n = 0;
-        for (const auto & s : slots) {
-            n += s && s->buf ? ggml_backend_buffer_get_size(s->buf.get()) : 0;
-        }
-        return n;
-    }
-
-    std::shared_ptr<server_state_staging> acquire(ggml_backend_buffer_type_t buft, size_t size) {
-        if (buft == nullptr || size == 0 || size > cap) {
-            return nullptr;
-        }
-        auto ready = [](const std::shared_ptr<server_state_staging> & s) {
-            return !s || !s->busy.valid() || s->busy.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
-        };
-        auto fits = [&](const std::shared_ptr<server_state_staging> & s) {
-            ggml_backend_buffer_t b = s ? s->buf.get() : nullptr;
-            return b != nullptr && ggml_backend_buffer_get_type(b) == buft && ggml_backend_buffer_get_size(b) >= size;
-        };
-        // prefer a free buffer that is already big enough: growing one pins new memory on the request path
-        const size_t n = server_prompt_cache::n_staging;
-        size_t i = next;
-        bool found = false;
-        for (size_t k = 0; k < n && !found; ++k) {
-            const size_t j = (next + k) % n;
-            found = ready(slots[j]) && fits(slots[j]);
-            i = found ? j : i;
-        }
-        for (size_t k = 0; k < n && !found; ++k) {
-            const size_t j = (next + k) % n;
-            found = ready(slots[j]);
-            i = found ? j : i;
-        }
-        next = (i + 1) % n;
-        auto & s = slots[i];
-        if (s && s->busy.valid()) {
-            s->busy.wait();
-        }
-        if (!fits(s)) {
-            // a growth costs about 2x one direct save, once per size; the cap bounds it
-            const size_t want = std::min(cap, (size + size / 4 + granularity - 1) / granularity * granularity);
-            if (want >= failed) {
-                return nullptr;
-            }
-            ggml_backend_buffer_t b = nullptr;
-            try {
-                b = ggml_backend_buft_alloc_buffer(buft, want);
-            } catch (const std::exception &) {
-                b = nullptr;
-            }
-            // a failed pinned allocation may come back as a plain CPU buffer; staging only pays off when pinned
-            if (b == nullptr || ggml_backend_buffer_get_type(b) != buft) {
-                if (b != nullptr) {
-                    ggml_backend_buffer_free(b);
-                }
-                if (failed == std::numeric_limits<size_t>::max()) {
-                    SRV_WRN("failed to allocate %.1f MiB of pinned staging, larger prompt states are saved directly\n",
-                            want / (1024.0 * 1024.0));
-                }
-                failed = want;
-                return nullptr;
-            }
-            if (!s) {
-                s = std::make_shared<server_state_staging>();
-            }
-            // the old buffer is freed only now, after the new one exists
-            s->buf.reset(b);
-        }
-        s->busy = {};
-        return s;
-    }
-
-    void release() {
-        for (auto & s : slots) {
-            if (s && s->busy.valid()) {
-                s->busy.wait();
-            }
-            s.reset();
-        }
-    }
-
-    size_t size() const {
-        size_t res = 0;
-        for (const auto & s : slots) {
-            if (s && s->buf) {
-                res += ggml_backend_buffer_get_size(s->buf.get());
-            }
-        }
-        return res;
-    }
-};
-
-// CPU thread for staging -> entry copies. It runs all queued copies before it stops.
-struct server_copy_worker {
-    std::mutex mtx;
-    std::condition_variable cv;
-    std::deque<std::function<void()>> tasks;
-    bool stop = false;
-    std::thread thread; // last: starts after the members above exist
-
-    server_copy_worker() : thread([this] { run(); }) {}
-
-    ~server_copy_worker() {
-        {
-            std::lock_guard<std::mutex> lock(mtx);
-            stop = true;
-        }
-        cv.notify_one();
-        thread.join();
-    }
-
-    void run() {
-        for (;;) {
-            std::function<void()> task;
-            {
-                std::unique_lock<std::mutex> lock(mtx);
-                cv.wait(lock, [&] { return stop || !tasks.empty(); });
-                if (tasks.empty()) {
-                    return;
-                }
-                task = std::move(tasks.front());
-                tasks.pop_front();
-            }
-            task();
-        }
-    }
-
-    void submit(std::function<void()> task) {
-        {
-            std::lock_guard<std::mutex> lock(mtx);
-            tasks.push_back(std::move(task));
-        }
-        cv.notify_one();
-    }
-};
-
-server_prompt_cache::server_prompt_cache(size_t limit_size_bytes, size_t limit_tokens) :
-        limit_size(limit_size_bytes),
-        limit_tokens(limit_tokens),
-        staging(std::make_unique<server_staging_pool>(staging_cap(limit_size_bytes))) {
-}
-
-server_prompt_cache::~server_prompt_cache() {
-    drain();
-}
-
-size_t server_prompt_cache::staging_cap(size_t limit_bytes) {
-    if (limit_bytes == 0) {
-        return 0;
-    }
-    // staging is held inside the byte limit, see entry_limit()
-    constexpr size_t MiB = 1024u * 1024;
-    const size_t cap = std::min<size_t>(limit_bytes / 8, 2048 * MiB);
-    return cap < 128 * MiB ? 0 : cap;
-}
-
-size_t server_prompt_cache::entry_limit() const {
-    const size_t limit = limit_size.load(std::memory_order_acquire);
-    return limit - std::min(staging->held(), limit / 2);
-}
-
-std::shared_ptr<server_state_staging> server_prompt_cache::staging_acquire(
-        ggml_backend_buffer_type_t buft, size_t size, size_t entry_size, const server_prompt * prompt) {
-    // the entry, the staging held and a growth (the new buffer exists before the old one is freed) must fit the limit
-    const size_t limit = limit_size.load(std::memory_order_acquire);
-    if (limit == 0) {
-        return staging->acquire(buft, size);
-    }
-    if (entry_size > limit) {
-        return nullptr;
-    }
-    if (staging->held() + staging->growth(buft, size) + entry_size > limit) {
-        // the staging cannot fit even in an empty cache: save directly, alloc() evicts only what that needs
-        staging->release_ready();
-        return nullptr;
-    }
-    if (prompt != nullptr) {
-        erase_contained(*prompt);
-    }
-    auto need = [&]() { return current_size + staging->held() + staging->growth(buft, size) + entry_size; };
-    while (!states.empty() && need() > limit) {
-        erase_state(states.begin(), true);
-    }
-    if (need() > limit) {
-        // the entry fits only without the staging: give idle buffers back and save directly
-        staging->release_ready();
-        return nullptr;
-    }
-    return staging->acquire(buft, size);
-}
-
-void server_prompt_cache::erase_contained(const server_prompt & prompt) {
-    // cached prompts fully contained in the new prompt are obsolete
-    for (auto it = states.begin(); it != states.end();) {
-        const int len = it->prompt.tokens.get_common_prefix(prompt.tokens);
-
-        if (len == (int) it->prompt.tokens.size()) {
-            SRV_TRC(" - removing obsolete cached prompt with length %d\n", len);
-
-            it = erase_state(it, true);
-        } else {
-            ++it;
-        }
-    }
-}
-
-size_t server_prompt_cache::entry_size(const server_prompt & prompt, size_t state_size_tgt, size_t state_size_dft) const {
-    size_t res = 0;
-    if (!server_prompt_cache_account_state(prompt, state_size_tgt, state_size_dft, res)) {
-        return std::numeric_limits<size_t>::max();
-    }
-    return res;
-}
-
-bool server_prompt_cache::would_store(const server_prompt & prompt) const {
-    if (prompt.tokens.has_media()) {
-        return false;
-    }
-    for (const auto & s : states) {
-        const int len = s.prompt.tokens.get_common_prefix(prompt.tokens);
-        if (len == (int) prompt.tokens.size()) {
-            return false;
-        }
-    }
-    return true;
-}
-
-void server_prompt_cache::drain() {
-    worker.reset();
-    staging->release();
-}
-
-size_t server_prompt_cache::staging_size() const {
-    return staging->size();
-}
-
-bool server_prompt_cache::fill_async(server_prompt_data & data, std::shared_ptr<server_state_staging> stg) {
-    const size_t n_main = data.main.size();
-    const size_t n_drft = data.drft.size();
-    if (!stg || n_main + n_drft > ggml_backend_buffer_get_size(stg->buf.get())) {
-        return false;
-    }
-    auto done = std::make_shared<std::promise<void>>();
-    std::shared_future<void> fut = done->get_future().share();
-    auto copy = [main = data.main.buf, drft = data.drft.buf, n_main, n_drft, stg, done] {
-        const uint8_t * src = server_state_staging_data(*stg);
-        if (n_main > 0) {
-            memcpy(main.get(), src, n_main);
-        }
-        if (n_drft > 0) {
-            memcpy(drft.get(), src + n_main, n_drft);
-        }
-        done->set_value();
-    };
-    try {
-        if (!worker) {
-            worker = std::make_unique<server_copy_worker>();
-        }
-        worker->submit(copy);
-    } catch (const std::exception & e) {
-        SRV_WRN("background copy failed to start (%s), copying the prompt state here\n", e.what());
-        copy();
-    }
-    data.main.pending = fut;
-    data.drft.pending = fut;
-    stg->busy = fut;
-    return true;
-}
-
-server_prompt_cache_state * server_prompt_cache::alloc(
-        const server_prompt & prompt,
-        size_t state_size_tgt,
-        size_t state_size_dft,
-        const server_prompt_cache_alloc_io * io) {
-    if (prompt.tokens.has_media()) {
-        oversized_rejections.fetch_add(1, std::memory_order_relaxed);
-        SRV_WRN("%s", " - media prompt state cannot be byte-bounded, skipping\n");
-        return nullptr;
-    }
-
-    // first check if the current state is contained fully in the cache
-    for (auto it = states.begin(); it != states.end(); ++it) {
-        const int cur_lcp_len = it->prompt.tokens.get_common_prefix(prompt.tokens);
-
-        if (cur_lcp_len == (int) prompt.tokens.size()) {
-            SRV_TRC("%s", " - prompt is already in the cache, skipping\n");
-            return nullptr;
-        }
-    }
-
-    size_t state_size_new = 0;
-    if (!server_prompt_cache_account_state(
-                prompt, state_size_tgt, state_size_dft, state_size_new)) {
-        overflow_rejections.fetch_add(1, std::memory_order_relaxed);
-        SRV_WRN("%s", " - prompt cache accounting overflowed, skipping\n");
-        return nullptr;
-    }
-
-    // skip over-limit entries to avoid disturbing the cache
-    const size_t limit = limit_size.load(std::memory_order_acquire) > 0 ? entry_limit() : 0;
-    if (limit > 0 && state_size_new > limit) {
-        oversized_rejections.fetch_add(1, std::memory_order_relaxed);
-        SRV_WRN(" - prompt state size %.3f MiB exceeds cache size limit %.3f MiB, skipping\n",
-                state_size_new / (1024.0 * 1024.0), limit / (1024.0 * 1024.0));
-        return nullptr;
-    }
-
-    erase_contained(prompt);
-
-    if (limit > 0) {
-        // make room before allocating the new vectors to avoid breaching the limit
-        while (!states.empty() && current_size > limit - state_size_new) {
-            SRV_WRN(" - making room for prompt cache entry, removing oldest entry (size = %.3f MiB)\n",
-                    states.front().size() / (1024.0 * 1024.0));
-
-            erase_state(states.begin(), true);
-        }
-    }
-
-    if (state_size_new > std::numeric_limits<size_t>::max() - current_size) {
-        overflow_rejections.fetch_add(1, std::memory_order_relaxed);
-        SRV_WRN("%s", " - prompt cache size overflowed, skipping\n");
-        return nullptr;
-    }
-    const size_t reserved_size = current_size + state_size_new;
-    publish_size(reserved_size);
-
-    try {
-        if (io && io->on_reserved) {
-            io->on_reserved(io->user_data, reserved_size, limit);
-        }
-
-        server_prompt_cache_state state;
-        if (!state.data.main.alloc(state_size_tgt) || !state.data.drft.alloc(state_size_dft)) {
-            throw std::length_error("prompt cache state allocation failed");
-        }
-        state.prompt.tokens = prompt.tokens.clone();
-        state.prompt.checkpoints = prompt.checkpoints;
-
-        size_t retained_size = 0;
-        if (!server_prompt_cache_account_state(
-                    state.prompt,
-                    state.data.main.size(),
-                    state.data.drft.size(),
-                    retained_size)) {
-            throw std::length_error("retained prompt cache accounting overflowed");
-        }
-        if (retained_size > state_size_new) {
-            throw std::length_error("retained prompt cache allocation exceeded its reservation");
-        }
-
-        state.accounted_size = retained_size;
-        states.push_back(std::move(state));
-    } catch (const std::exception & e) {
-        allocation_failures.fetch_add(1, std::memory_order_relaxed);
-        publish_size(current_size);
-        SRV_ERR("failed to allocate memory for prompt cache state: %s\n", e.what());
-
-        const size_t reduced_limit = std::max<size_t>(1, current_size / 2);
-        limit_size.store(reduced_limit, std::memory_order_release);
-        // under memory pressure: wait for running copies and free all staging (the caller's buffer has no copy yet)
-        staging->release();
-
-        SRV_WRN(" - cache size limit reduced to %.3f MiB\n", reduced_limit / (1024.0 * 1024.0));
-
-        update();
-
-        return nullptr;
-    }
-
-    current_size += states.back().accounted_size;
-    reported_entries.store(states.size(), std::memory_order_release);
-    publish_size(current_size);
-
-    return &states.back();
-}
-
-void server_prompt_cache::discard(const server_prompt_cache_state * state) {
-    for (auto it = states.begin(); it != states.end(); ++it) {
-        if (&*it == state) {
-            erase_state(it, false);
-            return;
-        }
-    }
-}
-
-bool server_prompt_cache::load(
-        server_prompt & prompt,
-        const server_tokens & tokens_new,
-        llama_context * ctx_tgt,
-        llama_context * ctx_dft,
-        int32_t id_slot,
-        const server_prompt_cache_io * io) {
-    const int lcp_best = prompt.tokens.get_common_prefix(tokens_new);
-
-    float f_keep_best = prompt.tokens.size() > 0 ? float(lcp_best) / prompt.tokens.size() : -1.0f; // empty slot: any cache entry wins
-    float f_sim_best  = float(lcp_best) / tokens_new.size();
-
-    SRV_TRC(" - looking for better prompt, base f_keep = %.3f, f_sim = %.3f\n", f_keep_best, f_sim_best);
-
-    auto it_best = states.end();
-
-    // find the most similar cached prompt, that would also preserve the most context
-    for (auto it = states.begin(); it != states.end(); ++it) {
-        const int lcp_cur = it->prompt.tokens.get_common_prefix(tokens_new);
-
-        const float f_keep_cur = float(lcp_cur) / it->prompt.tokens.size();
-        const float f_sim_cur  = float(lcp_cur) / tokens_new.size();
-
-        SRV_TRC("   - prompt with length %7zu, lcp = %7d, f_keep = %.3f, f_sim = %.3f\n", it->prompt.tokens.size(), lcp_cur, f_keep_cur, f_sim_cur);
-
-        // don't trash large prompts
-        if (f_keep_cur < 0.25f) {
-            continue;
-        }
-
-        if (f_keep_best < f_keep_cur && f_sim_best < f_sim_cur) {
-            f_keep_best = f_keep_cur;
-            f_sim_best  = f_sim_cur;
-
-            it_best = it;
-        }
-    }
-
-    if (it_best != states.end()) {
-        SRV_TRC(" - found better prompt with f_keep = %.3f, f_sim = %.3f\n", f_keep_best, f_sim_best);
-
-        auto set_data = [&](llama_context * ctx, const uint8_t * data, size_t size) {
-            if (io && io->set_data) {
-                return io->set_data(io->user_data, ctx, data, size, id_slot, 0);
-            }
-            return llama_state_seq_set_data_ext(ctx, data, size, id_slot, 0);
-        };
-
-        auto clear_seq = [&](llama_context * ctx) {
-            if (ctx == nullptr) {
-                return;
-            }
-            if (io && io->clear_seq) {
-                io->clear_seq(io->user_data, ctx, id_slot);
-            } else {
-                common_memory mem;
-                mem.init(ctx);
-                mem.seq_rm(id_slot, -1, -1);
-            }
-        };
-
-        auto discard_failed_state = [&]() {
-            clear_seq(ctx_tgt);
-            clear_seq(ctx_dft);
-            erase_state(it_best, true);
-        };
-
-        const auto & data_tgt = it_best->data.main;
-        if (data_tgt.empty() || set_data(ctx_tgt, data_tgt.data(), data_tgt.size()) != data_tgt.size()) {
-            SRV_ERR("failed to restore target state with size %zu\n", data_tgt.size());
-            discard_failed_state();
-            return false;
-        }
-
-        const auto & data_dft = it_best->data.drft;
-        if (!data_dft.empty()) {
-            GGML_ASSERT(ctx_dft);
-            if (set_data(ctx_dft, data_dft.data(), data_dft.size()) != data_dft.size()) {
-                SRV_WRN("failed to restore draft state with size %zu\n", data_dft.size());
-                discard_failed_state();
-                return false;
-            }
-        }
-
-        prompt = std::move(it_best->prompt);
-
-        erase_state(it_best, false);
-    }
-
-    return true;
-}
-
-void server_prompt_cache::update() {
-    const size_t limit = limit_size.load(std::memory_order_acquire) > 0 ? entry_limit() : 0;
-    if (limit > 0) {
-        while (!states.empty() && current_size > limit) {
-            SRV_WRN(" - cache size limit reached, removing oldest entry (size = %.3f MiB)\n", states.front().size() / (1024.0 * 1024.0));
-
-            erase_state(states.begin(), true);
-        }
-    }
-
-    // average size per token
-    const float size_per_token = std::max<float>(1.0f, float(size()) / (std::max<size_t>(1, n_tokens())));
-
-    // dynamically increase the token limit if it can fit in the memory limit
-    const size_t limit_tokens_cur = limit > 0 ? std::max<size_t>(limit_tokens, limit/size_per_token) : limit_tokens;
-
-    if (limit_tokens > 0) {
-        while (!states.empty() && n_tokens() > limit_tokens_cur) {
-            SRV_WRN(" - cache token limit (%zu, est: %zu) reached, removing oldest entry (size = %.3f MiB)\n",
-                    limit_tokens, limit_tokens_cur, states.front().size() / (1024.0 * 1024.0));
-
-            erase_state(states.begin(), true);
-        }
-    }
-
-    SRV_TRC(" - cache state: %zu prompts, %.3f MiB (limits: %.3f MiB, %zu tokens, %zu est)\n",
-            states.size(), size() / (1024.0 * 1024.0), limit / (1024.0 * 1024.0), limit_tokens, limit_tokens_cur);
-
-    for (const auto & state : states) {
-        SRV_TRC("   - prompt %p: %7d tokens, checkpoints: %2zu, %9.3f MiB\n",
-                (const void *)&state, state.prompt.n_tokens(), state.prompt.checkpoints.size(), state.size() / (1024.0 * 1024.0));
-    }
 }

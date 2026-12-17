@@ -1,6 +1,8 @@
 #pragma once
 
-#include "common.cuh"
+#include "common-context.cuh"
+
+#include "mm.cuh"
 
 // Few-row MMQ (ggml-org/llama.cpp#31533): int8 MMA mat-mul for 2 to 32 src1 columns, see mmq-few.cu.
 
@@ -28,6 +30,9 @@ bool ggml_cuda_mmq_few_routed(ggml_type type, int cc, int64_t ne00, int64_t ne01
 
 // routed and supported: a mat-mul the kernel declines keeps its MMVQ or MMQ path
 bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, int cc);
+
+// Entry point of the dispatch in mm.cu and fusion.cu. ids != nullptr: MUL_MAT_ID, as ggml_cuda_should_use_mmq_few_id.
+bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, const ggml_tensor * dst, int cc);
 
 // MUL_MAT_ID routed and supported, with the destination checked separately from the plain-matmul overload above.
 bool ggml_cuda_should_use_mmq_few_id(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids,

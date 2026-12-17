@@ -7,10 +7,11 @@
 
 #include "server-context.h"
 
-#include <nlohmann/json.hpp>
+#include "json.h"
+
 #include <string>
 
-using json = nlohmann::ordered_json;
+using json = common_json;
 
 struct common_params;
 

@@ -118,7 +118,7 @@ static std::string python_float_repr(double d) {
     return out;
 }
 
-static std::string python_dump(const common_json & v) {
+static std::string python_dump(const laya_json & v) {
     if (v.is_string()) {
         return "\"" + json_escape((std::string) v) + "\"";
     }
@@ -162,24 +162,24 @@ static std::string python_dump(const common_json & v) {
     return "null";
 }
 
-static std::string serialize_state(const common_json & state) {
+static std::string serialize_state(const laya_json & state) {
     if (state.is_string()) {
         return (std::string) state;
     }
     return python_dump(state);
 }
 
-static std::string render_criterion(const common_json & value) {
+static std::string render_criterion(const laya_json & value) {
     if (value.is_string()) {
         return (std::string) value;
     }
     return python_dump(value);
 }
 
-static std::vector<std::string> render_options(const common_json & q) {
+static std::vector<std::string> render_options(const laya_json & q) {
     std::vector<std::string> opts;
     const std::string t = q["type"];
-    const common_json crit = q.contains("criteria") ? q["criteria"] : common_json::object();
+    const laya_json crit = q.contains("criteria") ? q["criteria"] : laya_json::object();
     if (t == "choice") {
         for (auto it = crit.begin(); it != crit.end(); ++it) {
             const std::string k = it.key();
@@ -192,8 +192,8 @@ static std::vector<std::string> render_options(const common_json & q) {
             opts.push_back("level " + std::to_string(i) + ": " + render_criterion(it.value()));
         }
     } else { // noul
-            const common_json & fc = crit.contains("false") ? crit["false"] : common_json();
-            const common_json & tc = crit.contains("true")  ? crit["true"]  : common_json();
+            const laya_json & fc = crit.contains("false") ? crit["false"] : laya_json();
+            const laya_json & tc = crit.contains("true")  ? crit["true"]  : laya_json();
             const std::string fcs = fc.is_null() ? "" : render_criterion(fc);
             const std::string tcs = tc.is_null() ? "" : render_criterion(tc);
             opts.push_back("false: " + (fcs.empty() ? "no, the statement does not hold" : fcs));
@@ -224,8 +224,8 @@ static Seq build_sequence(
         llama_token cls_token_id,
         llama_token sep_token_id,
         llama_token mask_token_id,
-        const common_json & state,
-        const common_json & q,
+        const laya_json & state,
+        const laya_json & q,
         int32_t max_len,
         int32_t head_max_len) {
     const std::string t    = q["type"];
@@ -337,7 +337,7 @@ static float confidence_from_probs(const std::vector<float> & p) {
 }
 
 
-void laya_validate_request(const common_json & input) {
+void laya_validate_request(const laya_json & input) {
     if (!input.is_object() || !input.contains("state") || !input.contains("questions")) {
         throw std::invalid_argument("Laya requires a JSON object containing state and questions");
     }
@@ -377,11 +377,11 @@ void laya_validate_request(const common_json & input) {
     }
 }
 
-common_json laya_decide(const laya_model * model, laya_context * ctx, const common_json & input) {
+laya_json laya_decide(const laya_model * model, laya_context * ctx, const laya_json & input) {
     laya_validate_request(input);
     const auto & hp = laya_model_hparams(model);
-    const common_json & state = input["state"];
-    const common_json & questions = input["questions"];
+    const laya_json & state = input["state"];
+    const laya_json & questions = input["questions"];
 
     // one sequence per question
     const int32_t max_len      = hp.max_len > 0 ? hp.max_len : 1024;
@@ -389,7 +389,7 @@ common_json laya_decide(const laya_model * model, laya_context * ctx, const comm
 
     std::vector<Seq> seqs;
     for (auto it = questions.begin(); it != questions.end(); ++it) {
-        const common_json & q = it.value();
+        const laya_json & q = it.value();
         const std::string t = q["type"];
         int32_t qtype = 0;
         for (int i = 0; i < 3; ++i) {
@@ -467,13 +467,13 @@ common_json laya_decide(const laya_model * model, laya_context * ctx, const comm
     const std::vector<float> & temperature = hp.temperature;
 
     // per-question answers
-    common_json answers = common_json::object();
-    common_json per_question = common_json::object();
+    laya_json answers = laya_json::object();
+    laya_json per_question = laya_json::object();
 
     int32_t qid = 0;
     for (auto it = questions.begin(); it != questions.end(); ++it, ++qid) {
         const std::string qid_name = it.key();
-        const common_json & q = it.value();
+        const laya_json & q = it.value();
         const std::string t = q["type"];
         const Seq & seq = seqs[qid];
         const int32_t k = (int32_t) seq.markers.size();
@@ -519,15 +519,15 @@ common_json laya_decide(const laya_model * model, laya_context * ctx, const comm
         }
         const float act_probability = act[0];
 
-        common_json ans = common_json::object();
+        laya_json ans = laya_json::object();
         ans["type"] = t;
         ans["confidence"] = (double) std::round(conf*10000.0)/10000.0;
         ans["answer_confidence"] = std::round(*std::max_element(p.begin(), p.end()) * 10000.0) / 10000.0;
-        ans["action"] = common_json::object();
+        ans["action"] = laya_json::object();
         ans["action"]["act_probability"] = (double) std::round(act_probability*10000.0)/10000.0;
 
         if (t == "choice") {
-            const common_json & crit = q["criteria"];
+            const laya_json & crit = q["criteria"];
             std::vector<std::string> keys;
             for (auto itc = crit.begin(); itc != crit.end(); ++itc) {
                 keys.push_back(itc.key());
@@ -539,7 +539,7 @@ common_json laya_decide(const laya_model * model, laya_context * ctx, const comm
                 }
             }
             ans["choice"] = keys[argmax];
-            common_json probs = common_json::object();
+            laya_json probs = laya_json::object();
             for (int32_t j = 0; j < k; ++j) {
                 probs[keys[j]] = (double) std::round(p[j]*10000.0)/10000.0;
             }
@@ -550,8 +550,8 @@ common_json laya_decide(const laya_model * model, laya_context * ctx, const comm
                 exp_score += j * p[j];
             }
             ans["score"] = (double) std::round(exp_score*10000.0)/10000.0;
-            common_json legend = common_json::object();
-            common_json probs = common_json::object();
+            laya_json legend = laya_json::object();
+            laya_json probs = laya_json::object();
             for (int32_t j = 0; j < k; ++j) {
                 legend[std::to_string(j)] = q["criteria"][j];
                 probs[std::to_string(j)]  = (double) std::round(p[j]*10000.0)/10000.0;
@@ -566,29 +566,29 @@ common_json laya_decide(const laya_model * model, laya_context * ctx, const comm
         answers[qid_name] = ans;
 
         // per-question raw outputs (for comparison with golden fixtures)
-        common_json pq = common_json::object();
+        laya_json pq = laya_json::object();
         pq["qtype"] = t;
-        common_json opt_arr = common_json::array();
+        laya_json opt_arr = laya_json::array();
         for (const auto & o : render_options(q)) {
             opt_arr.push_back(o);
         }
         pq["options"] = opt_arr;
-        common_json ids_arr = common_json::array();
+        laya_json ids_arr = laya_json::array();
         for (auto tok : seq.ids) {
             ids_arr.push_back((int64_t) tok);
         }
         pq["input_ids"] = ids_arr;
-        common_json mk_arr = common_json::array();
+        laya_json mk_arr = laya_json::array();
         for (auto m : seq.markers) {
             mk_arr.push_back((int64_t) m);
         }
         pq["marker_pos"] = mk_arr;
-        common_json rl_arr = common_json::array();
+        laya_json rl_arr = laya_json::array();
         for (int32_t j = 0; j < k; ++j) {
             rl_arr.push_back((double) result.logits[qid*n_markers_max + j]);
         }
         pq["raw_logits"] = rl_arr;
-        common_json al_arr = common_json::array();
+        laya_json al_arr = laya_json::array();
         for (int32_t j = 0; j < n_act; ++j) {
             al_arr.push_back((double) result.act_logits[qid*n_act + j]);
         }

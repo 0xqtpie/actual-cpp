@@ -808,7 +808,7 @@ void laya_free(laya_context * ctx) {
 
 static ggml_tensor * laya_mul_mat(ggml_context * ctx, ggml_tensor * a, ggml_tensor * b) {
     auto * result = ggml_mul_mat(ctx, a, b);
-    ggml_mul_mat_set_prec(result, GGML_PREC_F32);
+    ggml_prec_set_acc(result, GGML_PREC_F32);
     return result;
 }
 
@@ -835,7 +835,7 @@ static ggml_tensor * laya_attn(ggml_context * ctx0,
     ggml_tensor * v = ggml_permute(ctx0, Vcur, 0, 2, 1, 3);
 
     ggml_tensor * kq = laya_mul_mat(ctx0, k, q);              // [n_tokens, n_tokens, n_head, 1]
-    ggml_mul_mat_set_prec(kq, GGML_PREC_F32);
+    ggml_prec_set_acc(kq, GGML_PREC_F32);
     kq = ggml_soft_max_ext(ctx0, kq, kq_mask, kq_scale, 0.0f);
 
     v = ggml_cont(ctx0, ggml_transpose(ctx0, v));             // [n_tokens, n_embd_head, n_head, 1]

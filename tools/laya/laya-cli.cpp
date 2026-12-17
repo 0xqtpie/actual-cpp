@@ -34,13 +34,13 @@ int main(int argc, char ** argv) {
         if (path.empty() || input.empty() || threads < 1 || runs < 1) throw std::invalid_argument("invalid arguments");
         std::ifstream file(input);
         if (!file) throw std::invalid_argument("cannot open request file");
-        common_json request;
+        laya_json request;
         file >> request;
         laya_validate_request(request);
         ggml_backend_load_all();
         std::unique_ptr<laya_model, decltype(&laya_model_free)> model(laya_model_load_from_file(path.c_str(), gpu), laya_model_free);
         std::unique_ptr<laya_context, decltype(&laya_free)> ctx(laya_init(model.get(), threads), laya_free);
-        common_json result;
+        laya_json result;
         double total_ms = 0;
         for (int i = 0; i < runs; ++i) {
             const auto start = std::chrono::steady_clock::now();

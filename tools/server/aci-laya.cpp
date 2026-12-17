@@ -59,9 +59,9 @@ common_json aci_laya::chat(const common_json & body,
     const bool responses = body.value("__aci_response_format", "") == "responses";
     const auto text = aci_laya_request_text(body, responses);
     if (text.size() > 65536) throw std::invalid_argument("Laya input exceeds 64 KiB");
-    const auto request = common_json::parse(text);
+    const auto request = laya_json::parse(text);
     laya_validate_request(request);
-    common_json result;
+    laya_json result;
     {
         std::lock_guard<std::mutex> lock(mutex);
         if (should_stop()) return {{"error", "aborted"}};
@@ -70,7 +70,7 @@ common_json aci_laya::chat(const common_json & body,
     if (should_stop()) return {{"error", "aborted"}};
     common_chat_msg message;
     message.role = "assistant";
-    message.content = common_json{{"answers", result["answers"]}}.dump();
+    message.content = laya_json{{"answers", result["answers"]}}.dump();
     const common_oaicompat_usage usage {result["input_tokens"].get<int>(), 0, 0};
     const auto name = body.value("model", std::string("laya-multilingual"));
     const auto id = std::string(responses ? "resp_" : "chatcmpl-") + random_string();

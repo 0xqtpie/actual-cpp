@@ -96,7 +96,7 @@ struct rpc_tensor {
     uint64_t view_offs;
     uint64_t data;
     char     name[RPC_MAX_NAME];
-    char     padding[4];
+    int32_t  use_count;
 };
 static_assert(sizeof(rpc_tensor) % 8 == 0, "rpc_tensor must be 8-aligned");
 
@@ -267,8 +267,8 @@ static bool rpc_buffer_get_base(socket_t_native s, uint64_t remote_ptr,
 
 // Send a SET_TENSOR command with a crafted offset.
 // The streaming SET_TENSOR wire format (from ggml-rpc.cpp):
-//   [cmd:u8] [input_size:u64] [rpc_tensor] [offset:u64] [data: data_size bytes]
-// where data_size = input_size - sizeof(rpc_tensor) - sizeof(uint64_t).
+//   [cmd:u8] [input_size:u64] [rpc_tensor] [cache_flag:u8] [offset:u64] [data: data_size bytes]
+// where data_size = input_size - sizeof(rpc_tensor) - 1 - sizeof(uint64_t).
 //
 // On validation failure the server calls consume_remaining_data(data_size)
 // then returns from rpc_serve_client, closing the connection.  We detect
@@ -281,11 +281,13 @@ static bool send_set_tensor_oob(socket_t_native s,
     uint8_t cmd = RPC_CMD_SET_TENSOR;
     if (!send_all(s, &cmd, 1)) return false;
 
-    const uint64_t header_size = sizeof(rpc_tensor) + sizeof(uint64_t);
+    const uint8_t  cache_flag  = 0;
+    const uint64_t header_size = sizeof(rpc_tensor) + sizeof(cache_flag) + sizeof(uint64_t);
     const uint64_t input_size  = header_size + (uint64_t)data_size;
 
     if (!send_all(s, &input_size, sizeof(input_size))) return false;
     if (!send_all(s, &tensor, sizeof(tensor)))         return false;
+    if (!send_all(s, &cache_flag, sizeof(cache_flag))) return false;
     if (!send_all(s, &offset, sizeof(offset)))         return false;
 
     // Send the payload data.  Even though the server will reject the request,
