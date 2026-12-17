@@ -3379,7 +3379,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg(
         {"--rpc-serve"}, "PORT",
         "Run as RPC worker server on PORT instead of HTTP server.\n"
-        "This makes aci-server act like aci-rpc.",
+        "This makes actual-server act like aci-rpc.",
         [](common_params & params, int value) {
             params.rpc_serve_port = value;
         }
@@ -3399,7 +3399,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.rpc_serve_cache = true;
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
-    // ---- ACI fork: aci-server engine options (see tools/server/actual-policy.h) ----
+    // ---- ACI fork: actual-server engine options (see tools/server/actual-policy.h) ----
     add_opt(common_arg(
         {"--mtp-draft"}, "FNAME",
         "sidecar MTP draft model for speculative decoding (n_max 4, n_min 0)",

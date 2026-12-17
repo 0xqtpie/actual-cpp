@@ -1,4 +1,4 @@
-// ACI fork: aci-server pieces that depend on the HTTP layer
+// ACI fork: actual-server pieces that depend on the HTTP layer
 // (llama-server-impl): the /v1/responses/compact route and the laya
 // decision-model serving mode. See tools/server/README-actual.md.
 

@@ -10115,7 +10115,7 @@ struct test_pf_norm_f16 : public test_pf_fusion_exact {
 
 // Q8_0 counterpart on the SoA GEMM (GB10): ADD + RMS_NORM + MUL writes the SoA X image of its output, read by two
 // plain SoA GEMMs that are not adjacent (ffn = false: both read the cached image, soa_x_hit = 2) or by the SoA FFN arm
-// (ffn = true, soa_ffn_x_hit). t = 2044 (aci-server's last prompt chunk) pads the image to 2048 rows; batches above one
+// (ffn = true, soa_ffn_x_hit). t = 2044 (actual-server's last prompt chunk) pads the image to 2048 rows; batches above one
 // 2048-token slice keep the quantizer.
 struct test_pf_norm_soa : public test_pf_fusion_exact {
     const int64_t n, k, t;
@@ -14447,7 +14447,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat_q8_0_soa_gemm(5120, 5120, t));
     }
     test_cases.emplace_back(new test_mul_mat_q8_0_soa_gemm(1024, 5120, 700));
-    // aci-server's 2044-token chunk on the Qwen3.8 ffn_up/gate shape (GEMM on GB10) and on a 1024-row K/V projection
+    // actual-server's 2044-token chunk on the Qwen3.8 ffn_up/gate shape (GEMM on GB10) and on a 1024-row K/V projection
     // (SoA MMQ on GB10, below its 2048-token minimum for narrow weights)
     test_cases.emplace_back(new test_mul_mat_q8_0_soa_gemm(17408, 5120, 2044));
     test_cases.emplace_back(new test_mul_mat_q8_0_soa_gemm(1024, 5120, 2044));
@@ -14456,7 +14456,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat_q8_0_soa_shared_x(5120, 5120, t));
     }
     test_cases.emplace_back(new test_mul_mat_q8_0_soa_batch_invariance(1024, 5120));
-    // a 2044-token batch (aci-server's last prompt chunk) against the same rows of a 2048-token batch
+    // a 2044-token batch (actual-server's last prompt chunk) against the same rows of a 2048-token batch
     test_cases.emplace_back(new test_mul_mat_q8_0_soa_batch_invariance(5120, 5120, 2048, 4));
     // a 4044-token batch: a 2048 slice and a ragged 1996-token tail, split-K (n = 1024) through the padded fold
     test_cases.emplace_back(new test_mul_mat_q8_0_soa_batch_invariance(1024, 5120, 4096, 52));

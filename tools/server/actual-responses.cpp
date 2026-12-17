@@ -400,7 +400,7 @@ bool aci_responses_build_compaction(
             { "type", "compaction" },
             { "id", "comp_" + aci_random_hex32() },
             { "encrypted_content", encrypted.dump() },
-            { "created_by", "aci-server" },
+            { "created_by", "actual-server" },
         } }) },
         { "usage", json {
             { "input_tokens", 0 },

@@ -257,7 +257,7 @@ static void test_compaction_endpoint_shape() {
     check(item.at("type") == "compaction", "the output item type matches");
     check(item.at("id").get<std::string>().rfind("comp_", 0) == 0, "the item id is prefixed");
     check(item.at("id").get<std::string>().size() == 5 + 32, "the item id is 32 hex chars");
-    check(item.at("created_by") == "aci-server", "the item records its creator");
+    check(item.at("created_by") == "actual-server", "the item records its creator");
     const json decoded = json::parse(item.at("encrypted_content").get<std::string>());
     check(decoded.at("model") == "gpt-5.2-codex", "the encrypted model round-trips");
     check(decoded.at("input") == body.at("input"), "the encrypted input round-trips");

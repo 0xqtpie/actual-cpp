@@ -1,6 +1,6 @@
-# aci-server: the managed-engine contract
+# actual-server: the managed-engine contract
 
-`aci-server` is the fork's llama-server. The Actual client
+`actual-server` is the fork's llama-server. The Actual client
 runs it as a managed child process and passes every inference request to it
 unchanged, so everything model-facing lives here: templates, sampling,
 grammar, tool parsing, reasoning, prompt caching, speculative decoding,
@@ -15,7 +15,7 @@ There is no embedded (in-process) mode: the batcher and session FFI
 The daemon passes deployment facts and the model's sidecar files:
 
 ```
-aci-server -m MODEL [--mmproj F] [--mtp-draft F] [--dspark-draft F]
+actual-server -m MODEL [--mmproj F] [--mtp-draft F] [--dspark-draft F]
   --host 127.0.0.1 --port P --alias ID --parent-pid DAEMON_PID -ngl auto -np N --kv-unified
   --fit on --fit-strict on --fit-target MiB --fit-host-target MiB --fit-ctx 2048
   --cache-ram MiB [--no-cache-idle-slots] --ctx-checkpoints 0 [--rpc HOST:PORT,...]

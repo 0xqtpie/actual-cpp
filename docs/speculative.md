@@ -116,7 +116,7 @@ Inkling 2 ships its DSpark drafter as `mtp.safetensors` in the model directory. 
 python convert_hf_to_gguf.py /path/to/Inkling-2-Mini --dspark --outtype bf16 \
     --outfile Inkling-2-Mini-DSpark.gguf
 
-aci-server -m Inkling-2-Mini-Q8_0.gguf -md Inkling-2-Mini-DSpark.gguf \
+actual-server -m Inkling-2-Mini-Q8_0.gguf -md Inkling-2-Mini-DSpark.gguf \
     --spec-type draft-dspark --spec-draft-n-max 3 -c 8192 -fa on --jinja
 ```
 

@@ -1,6 +1,6 @@
-// ACI fork: lets a Linux aci-server built on a newer distro run on an older
+// ACI fork: lets a Linux actual-server built on a newer distro run on an older
 // glibc. The Actual client supports Ubuntu 22.04 (glibc 2.35), while the
-// engine bundles are built on newer runners. Linked into aci-server only with
+// engine bundles are built on newer runners. Linked into actual-server only with
 // ACI_PORTABLE_LINUX (tools/server/CMakeLists.txt), together with a static
 // libstdc++/libgcc and -Wl,--wrap=fmod,--wrap=fmodf.
 //

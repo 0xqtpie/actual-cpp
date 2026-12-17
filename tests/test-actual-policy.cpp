@@ -1,4 +1,4 @@
-// ACI fork: unit tests for the aci-server engine policy module
+// ACI fork: unit tests for the actual-server engine policy module
 // (tools/server/actual-policy.cpp, actual-engine.cpp): DSpark/DFlash qualification,
 // speculative-mode reporting and the /metrics KV occupancy rule. Synthetic
 // GGUFs, no model download.

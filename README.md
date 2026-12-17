@@ -34,7 +34,7 @@ How aci-cpp compares with llama.cpp v1.0.0 on the same models and hardware, and 
 - **Long context.** Flash attention that skips masked blocks, per-sequence KV blocks in shared caches, and a row-list
   KV read path for very long contexts on Apple GPUs.
 - **Metal.** Tensor-API GEMMs and flash attention on M5-class GPUs, each gated by an on-device self-test.
-- **Serving.** `aci-server` (the fork's llama-server, see [tools/server/README-actual.md](tools/server/README-actual.md)):
+- **Serving.** `actual-server` (the fork's llama-server, see [tools/server/README-actual.md](tools/server/README-actual.md)):
   prefill scheduled by token budget across slots, parallel sampling, faster prompt-cache saves, a bounded
   `/v1/responses` store, and strict memory fitting (`--fit-strict`).
 - **Tokenization.** [toks](https://github.com/actual-computer/toks) is vendored under `vendor/toks` (Apache-2.0) and
@@ -50,7 +50,7 @@ cmake -B build -DGGML_METAL=ON      # Apple silicon; use -DGGML_CUDA=ON for NVID
 cmake --build build --config Release -j
 
 ./build/bin/llama-cli -hf ggml-org/gemma-3-1b-it-GGUF
-./build/bin/aci-server -hf ggml-org/gemma-3-1b-it-GGUF --port 8080
+./build/bin/actual-server -hf ggml-org/gemma-3-1b-it-GGUF --port 8080
 ```
 
 See [docs/build.md](docs/build.md) for every backend and option.
