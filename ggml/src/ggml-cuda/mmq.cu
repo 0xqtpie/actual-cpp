@@ -98,7 +98,7 @@ static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, con
     }
 }
 
-// aci-cpp's ggml_prec has no Q8/Q4 members (upstream added them for MMQ src1 selection);
+// actual-cpp's ggml_prec has no Q8/Q4 members (upstream added them for MMQ src1 selection);
 // the MMQ templates use plain ints with the upstream values instead, see mmq.cuh.
 static int ggml_cuda_mmq_get_prec_src1(const ggml_tensor * src0, const ggml_tensor * dst, const int cc) {
     GGML_UNUSED(dst);

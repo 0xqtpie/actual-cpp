@@ -1,4 +1,4 @@
-// ACI fork: engine-side policy shared by aci-server startup, /props and
+// Actual fork: engine-side policy shared by actual-server startup, /props and
 // /metrics: the MTP / DSpark / DFlash / RPC-ring rules.
 
 #pragma once

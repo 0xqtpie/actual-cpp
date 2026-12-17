@@ -1,4 +1,4 @@
-// ACI fork: bounded in-memory /v1/responses store backing previous_response_id,
+// Actual fork: bounded in-memory /v1/responses store backing previous_response_id,
 // item_reference resolution and compaction items. Pure JSON functions plus a
 // thread-safe LRU store; unit-testable without a model.
 

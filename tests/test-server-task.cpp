@@ -1333,7 +1333,7 @@ static void test_responses_stream_backfills_message_start_when_text_was_deferred
 }
 
 // Build chat parse options with image input enabled and remote media fetch
-// DISABLED — the embedded ACI engine posture (data: URLs only).
+// DISABLED — the embedded Actual engine posture (data: URLs only).
 static server_chat_params chat_params_remote_media_disabled() {
     server_chat_params opt;
     opt.use_jinja          = false;

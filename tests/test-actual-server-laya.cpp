@@ -1,8 +1,8 @@
-// ACI fork: model-backed test for the aci-server laya decision-model serving
+// Actual fork: model-backed test for the actual-server laya decision-model serving
 // mode: the server is spawned as the Actual client spawns it, capabilities
 // come from /props, and every route is exercised over HTTP.
 //
-// usage: test-aci-server-laya ACI_SERVER LAYA_GGUF FIXTURE [--gpu]
+// usage: test-actual-server-laya ACTUAL_SERVER LAYA_GGUF FIXTURE [--gpu]
 
 #include <cpp-httplib/httplib.h>
 #include <nlohmann/json.hpp>
@@ -73,7 +73,7 @@ static bool wait_healthy(const std::string & url, int timeout_s) {
 int main(int argc, char ** argv) {
     try {
         if (argc != 4 && !(argc == 5 && std::string(argv[4]) == "--gpu")) {
-            std::fprintf(stderr, "usage: %s ACI_SERVER LAYA_GGUF FIXTURE [--gpu]\n", argv[0]);
+            std::fprintf(stderr, "usage: %s ACTUAL_SERVER LAYA_GGUF FIXTURE [--gpu]\n", argv[0]);
             return 2;
         }
         const bool gpu = argc == 5;
@@ -108,7 +108,7 @@ int main(int argc, char ** argv) {
             _exit(127);
         }
         if (!wait_healthy(server.url, 300)) {
-            throw std::runtime_error("aci-server did not become healthy");
+            throw std::runtime_error("actual-server did not become healthy");
         }
 
         httplib::Client client(server.url);
@@ -316,7 +316,7 @@ int main(int argc, char ** argv) {
         // clean SIGTERM shutdown
         server.stop();
 
-        std::cout << "Laya aci-server: chat, Responses, streaming, tokenizing, concurrency, validation, and shutdown passed\n";
+        std::cout << "Laya actual-server: chat, Responses, streaming, tokenizing, concurrency, validation, and shutdown passed\n";
         return 0;
     } catch (const std::exception & e) {
         std::cerr << e.what() << '\n';

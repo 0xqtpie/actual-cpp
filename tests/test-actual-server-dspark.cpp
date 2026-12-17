@@ -1,9 +1,9 @@
-// ACI fork: model-backed parity test for --dspark-draft through the real
-// aci-server HTTP surface: the server is spawned as the Actual client spawns
+// Actual fork: model-backed parity test for --dspark-draft through the real
+// actual-server HTTP surface: the server is spawned as the Actual client spawns
 // it, capabilities are read from /props, and greedy outputs must match the
 // no-drafter baseline.
 //
-// usage: test-aci-server-dspark ACI_SERVER TARGET_GGUF DSPARK_GGUF
+// usage: test-actual-server-dspark ACTUAL_SERVER TARGET_GGUF DSPARK_GGUF
 
 #include <cpp-httplib/httplib.h>
 #include <nlohmann/json.hpp>
@@ -169,7 +169,7 @@ static bool generate_stream(const std::string & url) {
 
 int main(int argc, char ** argv) {
     if (argc != 4) {
-        std::fprintf(stderr, "usage: %s ACI_SERVER TARGET_GGUF DSPARK_GGUF\n", argv[0]);
+        std::fprintf(stderr, "usage: %s ACTUAL_SERVER TARGET_GGUF DSPARK_GGUF\n", argv[0]);
         return 2;
     }
     const std::string aci_server = argv[1];
@@ -183,7 +183,7 @@ int main(int argc, char ** argv) {
     {
         server_process baseline;
         if (!spawn(baseline, { aci_server, "-m", target, "-c", "4096", "-np", "4" })) {
-            std::fprintf(stderr, "baseline aci-server did not become healthy\n");
+            std::fprintf(stderr, "baseline actual-server did not become healthy\n");
             return 1;
         }
 
@@ -228,7 +228,7 @@ int main(int argc, char ** argv) {
     // ---- DSpark / DFlash server -------------------------------------------
     server_process dspark;
     if (!spawn(dspark, { aci_server, "-m", target, "--dspark-draft", draft, "-c", "4096", "-np", "4" })) {
-        std::fprintf(stderr, "dspark aci-server did not become healthy\n");
+        std::fprintf(stderr, "dspark actual-server did not become healthy\n");
         return 1;
     }
 

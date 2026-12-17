@@ -366,7 +366,7 @@ static bool common_params_speculative_is_default_unset(const common_params_specu
 static void common_params_apply_mtp_defaults(common_params & params) {
     if (!params.aci_spec_auto || !params.aci_dspark_draft.empty()) {
         // --spec-auto off, or a block drafter is configured explicitly; the
-        // engine-side startup policy (aci-policy.cpp) owns the same rule
+        // engine-side startup policy (actual-policy.cpp) owns the same rule
         return;
     }
     const bool model_has_mtp = common_params_model_has_mtp_head(params.model.path);
@@ -812,7 +812,7 @@ void common_models_handler_apply(common_models_handler & handler, common_params 
         }
     }
 
-    // aci-cpp: auto-detect an MTP head in the resolved model and enable draft-mtp defaults
+    // actual-cpp: auto-detect an MTP head in the resolved model and enable draft-mtp defaults
     common_params_apply_mtp_defaults(params);
 }
 
@@ -3379,7 +3379,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg(
         {"--rpc-serve"}, "PORT",
         "Run as RPC worker server on PORT instead of HTTP server.\n"
-        "This makes aci-server act like aci-rpc.",
+        "This makes actual-server act like ggml-rpc-server.",
         [](common_params & params, int value) {
             params.rpc_serve_port = value;
         }
@@ -3399,7 +3399,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.rpc_serve_cache = true;
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
-    // ---- ACI fork: aci-server engine options (see tools/server/aci-policy.h) ----
+    // ---- Actual fork: actual-server engine options (see tools/server/actual-policy.h) ----
     add_opt(common_arg(
         {"--mtp-draft"}, "FNAME",
         "sidecar MTP draft model for speculative decoding (n_max 4, n_min 0)",

@@ -309,7 +309,7 @@ struct server_chat_params {
     std::string reasoning_budget_message;
     std::string media_path;
     // when false, http(s) media URLs are rejected instead of downloaded
-    // (data: URLs remain accepted) — the embedded ACI engine disables this
+    // (data: URLs remain accepted) — the embedded Actual engine disables this
     bool allow_remote_media = true;
     bool force_pure_content = false;
 };
