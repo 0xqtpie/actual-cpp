@@ -477,15 +477,18 @@ static void ggml_cuda_mul_mat_via_type(ggml_backend_cuda_context & ctx, ggml_ten
 }
 
 // the compute type of the cuBLAS route
-// fp32_acc: follow the device's preference for BF16 inputs with FP32 accumulation for quantized weights
-static ggml_type ggml_cuda_mul_mat_cublas_compute_type(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, const int device,
-        const bool fp32_acc = true) {
+static ggml_type ggml_cuda_mul_mat_cublas_compute_type(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, const int device) {
     const int cc = ggml_cuda_info().devices[device].cc;
     const ggml_prec prec = ggml_prec_get_acc(dst);
     ggml_type compute_type = src0->type;
     if (ggml_is_quantized(compute_type) || ggml_needs_scale(compute_type)) {
         compute_type = fast_fp16_hardware_available(cc) ? GGML_TYPE_F16 : GGML_TYPE_F32;
-        if (fp32_acc && ggml_cuda_info().devices[device].prefer_fp32_acc) {
+        // Q4_K, Q5_K and Q6_K stay on F16 where the fused Q4_K/Q6_K GEMM is on (sm_120, GB10): an op that the fused GEMM declines
+        // (a view, a shape) must read the same f16 weight values as the fused GEMM, and the swiglu -> f16 fusion feeds this route.
+        // From 2048 columns the GEMM still accumulates in f32, see type_cublas.
+        const bool kqf16_type = (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K || src0->type == GGML_TYPE_Q6_K) &&
+            ggml_cuda_kqf16_enabled(cc);
+        if (ggml_cuda_info().devices[device].prefer_fp32_acc && !kqf16_type) {
             compute_type = GGML_TYPE_BF16;
         }
     } else if (compute_type == GGML_TYPE_F16 && !fast_fp16_hardware_available(cc)) {
@@ -525,11 +528,10 @@ static ggml_type ggml_cuda_mul_mat_cublas_compute_type(const ggml_tensor * src0,
     return compute_type;
 }
 
-// The fused Q4_K/Q6_K GEMM replaces the F16 cuBLAS route. It accumulates in f32, so it also stands in for the BF16
-// route that a device takes only for FP32 accumulation (prefer_fp32_acc).
+// The fused Q4_K/Q6_K GEMM replaces the F16 cuBLAS route.
 bool ggml_cuda_kqf16_takes(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, int cc) {
     return ggml_cuda_kqf16_layout_ok(src0, src1, nullptr, dst, cc) &&
-        ggml_cuda_mul_mat_cublas_compute_type(src0, src1, dst, ggml_cuda_get_device(), /*fp32_acc =*/ false) == GGML_TYPE_F16;
+        ggml_cuda_mul_mat_cublas_compute_type(src0, src1, dst, ggml_cuda_get_device()) == GGML_TYPE_F16;
 }
 
 bool ggml_cuda_mul_mat_cublas_is_f16(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, int device) {

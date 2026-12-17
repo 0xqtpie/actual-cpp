@@ -2497,8 +2497,9 @@ static int ggml_cuda_try_fuse_prefill(ggml_backend_cuda_context * cuda_ctx, ggml
         }
     }
 
-    // Q8_0 SoA pair ahead of the fused gate/up + GLU MMQ kernel: Q8_0 weights that pass the SoA GEMM gate run the
-    // SoA pair arm, the GLU node then runs on the pair outputs.
+    // Fused gate/up + GLU MMQ kernel for either node order of gate and up, ahead of the MUL_MAT pair arm below (the
+    // generic arm in ggml_cuda_try_fuse takes the gate-first order only, and runs after this function).
+    // Q8_0 weights that pass the SoA GEMM gate run the SoA pair arm instead, the GLU node then runs on the pair outputs.
     if (node->op == GGML_OP_MUL_MAT && i + 2 < cgraph->n_nodes &&
             cgraph->nodes[i + 2]->op == GGML_OP_GLU) {
         ggml_tensor * glu  = cgraph->nodes[i + 2];
@@ -2534,7 +2535,21 @@ static int ggml_cuda_try_fuse_prefill(ggml_backend_cuda_context * cuda_ctx, ggml
                 ggml_cuda_mul_mat_soa_gemm_pair(*cuda_ctx, up->src[0], gate->src[0], up->src[1], up, gate);
                 return 1;
             }
-            // otherwise the fused gate/up + GLU MMQ kernel takes the nodes (ggml_cuda_try_fuse)
+            const ggml_tensor * src0 = up->src[0];
+            const ggml_tensor * src1 = up->src[1];
+            // the fused kernel reads both weights through one layout
+            if (ggml_cuda_soa_ensure_same(*cuda_ctx, src0, gate->src[0])) {
+                ggml_cuda_mm_fusion_args_host fusion_data{};
+                fusion_data.gate       = gate->src[0];
+                fusion_data.x_scale    = ggml_get_src_scale(up, 0);
+                fusion_data.gate_scale = ggml_get_src_scale(gate, 0);
+                fusion_data.glu_op     = ggml_get_glu_op(glu);
+                fusion_data.glu_limit  = ggml_get_op_params_f32(glu, 3);
+                fusion_data.prec_src1  = ggml_prec_get_src(up, 1);
+
+                ggml_cuda_mul_mat_q(*cuda_ctx, src0, src1, nullptr, glu, &fusion_data);
+                return 2;
+            }
         }
     }
 

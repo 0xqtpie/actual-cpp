@@ -1592,6 +1592,8 @@ struct test_case {
     }
     // why backend1 cannot run this case, or nullptr when it can
     virtual const char * unsupported_reason(ggml_backend_t backend) { GGML_UNUSED(backend); return nullptr; }
+    // set when unsupported_reason said no in the last eval
+    bool device_gated = false;
     // Metal int8 Q8_0 paths (metal_q8i_counter) that must run on backend1 during this case; not supported
     // when one of them is disabled.
     virtual std::vector<std::string> metal_q8i_paths() { return {}; }
@@ -1754,6 +1756,7 @@ struct test_case {
         if (const char * reason = unsupported_reason(backend1)) {
             test_result result(ggml_backend_name(backend1), current_op_name, vars(), "test", false, false, reason);
             print_test_result_locked(output_printer, result);
+            device_gated = true;
             return test_status_t::NOT_SUPPORTED;
         }
         const std::vector<std::string> required_soa_paths = soa_paths(backend1);
@@ -24888,6 +24891,7 @@ static bool test_backend(ggml_backend_t backend, ggml_backend_dev_t dev, test_mo
 
         std::atomic<size_t> n_ok = 0;
         std::atomic<size_t> tests_run = 0;
+        std::atomic<size_t> tests_gated = 0;
         std::vector<std::string> failed_tests;
         std::mutex failed_tests_mutex;
 
@@ -24912,6 +24916,7 @@ static bool test_backend(ggml_backend_t backend, ggml_backend_dev_t dev, test_mo
                 for (size_t i = my_begin; i < my_end; ++i) {
                     auto & test = test_cases[i];
                     test_status_t status = test->eval(b, b_cpu, op_names_filter, output_printer);
+                    if (status == test_status_t::NOT_SUPPORTED && test->device_gated) { tests_gated++; }
                     if (status == test_status_t::SKIPPED || status == test_status_t::NOT_SUPPORTED) { continue; }
                     tests_run++;
                     if (status == test_status_t::OK) {
@@ -24968,7 +24973,8 @@ static bool test_backend(ggml_backend_t backend, ggml_backend_dev_t dev, test_mo
         output_printer->print_failed_tests(failed_tests);
 
         bool ran_any = true;
-        if (tests_run == 0 && must_run) {
+        // cases that a test declares as only for some devices (unsupported_reason) do not count: a ctest that selects them runs on every device
+        if (tests_run == 0 && must_run && tests_gated == 0) {
             printf("  no test case ran: the selected test cases are not supported\n");
             ran_any = false;
         }

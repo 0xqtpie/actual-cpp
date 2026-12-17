@@ -342,6 +342,33 @@ static __global__ void rms_norm_f32(const T *     x,
     }
 }
 
+// The float4 variant of rms_norm_f32 that rms_norm_f32_dispatch launches for a float row of ncols columns: threads per
+// block (0: the scalar variant, also when the tensors are not aligned) and float4 loads per thread. Thread tid adds the
+// squares of the elements 4*i to 4*i + 3 for i = tid + k*block, k < vpt, then the block reduces. The fused norms below
+// add in this order (vec_block, vec_vpt), in a block that is at least as large: the other threads add 0.
+static void rms_norm_vec_order(const int ncols, const bool aligned, int & block, int & vpt) {
+    const int n4 = ncols / 4;
+    block = 0;
+    vpt   = 1;
+    if (!aligned || ncols <= 0 || ncols % 4 != 0) {
+        return;
+    }
+    if (n4 <= 32) {
+        block = 32;
+    } else if (n4 <= 128) {
+        block = 128;
+    } else if (n4 <= 256) {
+        block = 256;
+    } else if (n4 <= 512) {
+        block = 512;
+    } else if (n4 <= 1024) {
+        block = 1024;
+    } else if (n4 <= 4096) {
+        block = 1024;
+        vpt   = 4;
+    }
+}
+
 template <int block_size>
 static __global__ void rms_norm_sigmoid_gate_f32(
         const float * x,
@@ -359,7 +386,9 @@ static __global__ void rms_norm_sigmoid_gate_f32(
         const uint3 weight_nrows_packed,
         const uint3 weight_nchannels_packed,
         const uint3 weight_nsamples_packed,
-        const float eps) {
+        const float eps,
+        const int vec_block,
+        const int vec_vpt) {
     ggml_cuda_pdl_lc();
     const int nrows = gridDim.x;
     const int nchannels = gridDim.y;
@@ -378,9 +407,23 @@ static __global__ void rms_norm_sigmoid_gate_f32(
 
     float tmp = 0.0f;
     ggml_cuda_pdl_sync();
-    for (int col = tid; col < ncols; col += block_size) {
-        const float xi = x[col];
-        tmp += xi*xi;
+    if (vec_block > 0) {
+        // the order of the float4 variant of rms_norm_f32, see rms_norm_vec_order
+        if (tid < vec_block) {
+            const int ncols4 = ncols / 4;
+            for (int k = 0; k < vec_vpt; k++) {
+                const int i = tid + k*vec_block;
+                if (i < ncols4) {
+                    const float4 xs = ((const float4 *) x)[i];
+                    tmp += xs.x*xs.x + xs.y*xs.y + xs.z*xs.z + xs.w*xs.w;
+                }
+            }
+        }
+    } else {
+        for (int col = tid; col < ncols; col += block_size) {
+            const float xi = x[col];
+            tmp += xi*xi;
+        }
     }
 
     extern __shared__ float s_sum_gate[];
@@ -498,6 +541,11 @@ void ggml_cuda_op_rms_norm_sigmoid_gate(ggml_backend_cuda_context & ctx,
     const float eps = ggml_get_op_params_f32(norm, 0);
     const ggml_cuda_kernel_launch_params params_256 = {blocks, dim3(256), 32*sizeof(float), ctx.stream()};
     const ggml_cuda_kernel_launch_params params_1024 = {blocks, dim3(1024), 32*sizeof(float), ctx.stream()};
+    // the float4 condition of rms_norm_f32_dispatch for the unfused RMS_NORM -> MUL that writes weighted
+    int vec_block, vec_vpt;
+    rms_norm_vec_order(ncols, (uintptr_t) weighted->data % 16 == 0 && ggml_cuda_is_aligned(x, 16) &&
+        weight->ne[0] == ncols && ggml_cuda_is_aligned(weight, 16), vec_block, vec_vpt);
+    GGML_ASSERT(vec_block <= (ncols < 1024 ? 256 : 1024));
     auto launch = [&](auto kernel, const ggml_cuda_kernel_launch_params & params) {
         ggml_cuda_kernel_launch(kernel, params,
             static_cast<const float *>(x->data), static_cast<const float *>(weight->data),
@@ -505,7 +553,7 @@ void ggml_cuda_op_rms_norm_sigmoid_gate(ggml_backend_cuda_context & ctx,
             x->nb[1]/sizeof(float), x->nb[2]/sizeof(float), x->nb[3]/sizeof(float),
             weight->nb[1]/sizeof(float), weight->nb[2]/sizeof(float), weight->nb[3]/sizeof(float),
             init_fastdiv_values(weight->ne[0]), init_fastdiv_values(weight->ne[1]),
-            init_fastdiv_values(weight->ne[2]), init_fastdiv_values(weight->ne[3]), eps);
+            init_fastdiv_values(weight->ne[2]), init_fastdiv_values(weight->ne[3]), eps, vec_block, vec_vpt);
     };
     if (ncols < 1024) {
         launch(rms_norm_sigmoid_gate_f32<256>, params_256);
@@ -578,7 +626,8 @@ template <int block_size, int EMIT = NORM_EMIT_NONE>
 static __global__ void add_rms_norm_mul_f32(const float * a, const float * b, float * sum_dst, float * dst,
                                             const int ncols, const float eps, const float * mul,
                                             const int64_t mul_stride_row, const uint3 mul_ncols_packed,
-                                            const uint3 mul_nrows_packed, const ggml_cuda_norm_emit emit) {
+                                            const uint3 mul_nrows_packed, const ggml_cuda_norm_emit emit,
+                                            const int vec_block, const int vec_vpt) {
     static_assert((EMIT != NORM_EMIT_SOA_Q8 && EMIT != NORM_EMIT_F16_SOA_Q8) || block_size % 32 == 0, "a Q8 block must be one warp");
     ggml_cuda_pdl_lc();
     const int row = blockIdx.x;
@@ -597,6 +646,23 @@ static __global__ void add_rms_norm_mul_f32(const float * a, const float * b, fl
         const float xi = a[col] + b[col];
         sum_dst[col] = xi;
         tmp += xi * xi;
+    }
+
+    if (vec_block > 0) {
+        // the order of the float4 variant of rms_norm_f32, see rms_norm_vec_order; it reads the stored sums of the row,
+        // as the unfused RMS_NORM does (the inputs may be overwritten by now)
+        __syncthreads();
+        tmp = 0.0f;
+        if (tid < vec_block) {
+            const int ncols4 = ncols / 4;
+            for (int k = 0; k < vec_vpt; k++) {
+                const int i = tid + k*vec_block;
+                if (i < ncols4) {
+                    const float4 xs = ((const float4 *) sum_dst)[i];
+                    tmp += xs.x*xs.x + xs.y*xs.y + xs.z*xs.z + xs.w*xs.w;
+                }
+            }
+        }
     }
 
     extern __shared__ float s_sum[];
@@ -1483,10 +1549,15 @@ void ggml_cuda_op_add_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tenso
     float * sum_dst = (float *) add->data;
     float * dst     = (float *) mul_tensor->data;
     const float * mul = (const float *) mul_src->data;
+    // the float4 condition of rms_norm_f32_dispatch for the unfused RMS_NORM [-> MUL] of the stored sum
+    int vec_block, vec_vpt;
+    rms_norm_vec_order(ncols, ggml_cuda_is_aligned(add, 16) && (uintptr_t) rms_norm->data % 16 == 0 &&
+        (uintptr_t) mul_tensor->data % 16 == 0 && mul_src->ne[0] == ncols && ggml_cuda_is_aligned(mul_src, 16), vec_block, vec_vpt);
+    GGML_ASSERT(vec_block <= (ncols < 1024 ? 256 : 1024));
     const auto launch = [&](auto kernel, int block_size) {
         const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params{blocks_num, dim3(block_size, 1, 1), 32 * sizeof(float), ctx.stream()};
         ggml_cuda_kernel_launch(kernel, launch_params, a, b, sum_dst, dst, ncols, eps, mul,
-                                mul_stride_row, mul_ncols_packed, mul_nrows_packed, emit);
+                                mul_stride_row, mul_ncols_packed, mul_nrows_packed, emit, vec_block, vec_vpt);
     };
     GGML_ASSERT((emit.kind != NORM_EMIT_SOA_Q8 && emit.kind != NORM_EMIT_F16_SOA_Q8) || ncols % 32 == 0);
     if (ncols < 1024) {
