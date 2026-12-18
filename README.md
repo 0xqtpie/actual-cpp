@@ -58,10 +58,11 @@ See [docs/build.md](docs/build.md) for every backend and option.
 
 ## How this repository works
 
-- Development happens in an internal tree, and a release lands here every week.
+- Development happens in an internal tree, and releases are exported from it to this repository; expect roughly
+  one a week.
 - Pull requests are welcome, with no review SLA. Changes that arrive with the evidence described in
   [CONTRIBUTING.md](CONTRIBUTING.md) are picked up into the internal tree, tested on our hardware, and come back in a
-  weekly release with your authorship.
+  later release with your authorship.
 - Questions and proposals go to Discussions; security reports go through a private advisory ([SECURITY.md](SECURITY.md)).
 
 ## License
@@ -295,14 +296,17 @@ Instructions for adding support for new models: [HOWTO-add-model.md](docs/develo
 |:--------|:-------|
 | [SYCL](docs/backend/SYCL.md) | Intel/NVIDIA |
 | [BLAS](docs/build.md#blas-build) | CPU (all) |
-| [RPC](https://github.com/ggml-org/llama.cpp/tree/master/tools/rpc) | Distributed |
+| [RPC](tools/rpc) | Distributed |
 | [CANN](docs/build.md#cann) | Ascend NPU |
 | [OpenCL](docs/backend/OPENCL.md) | Adreno GPU |
 | [IBM zDNN](docs/backend/zDNN.md) | IBM Z & LinuxONE |
 | [WebGPU](docs/build.md#webgpu) | All |
-| [RPC](https://github.com/ggml-org/llama.cpp/tree/master/tools/rpc) | All |
 | [Hexagon [In Progress]](docs/backend/snapdragon/README.md) | Snapdragon |
 | [VirtGPU](docs/backend/VirtGPU.md) | VirtGPU APIR |
+
+</td>
+</tr>
+</table>
 
 ## Obtaining and quantizing models
 
@@ -382,15 +386,15 @@ To learn more about model quantization, [read this documentation](tools/quantize
     </details>
 
 
-## [`llama-server`](tools/server)
+## [`actual-server`](tools/server)
 
-#### A lightweight, [OpenAI API](https://github.com/openai/openai-openapi) compatible, HTTP server for serving LLMs.
+#### A lightweight, [OpenAI API](https://github.com/openai/openai-openapi) compatible, HTTP server for serving LLMs. This is the fork's `llama-server`; the binary is named `actual-server`.
 
 - <details open>
     <summary>Start a local HTTP server with default configuration on port 8080</summary>
 
     ```bash
-    llama-server -m model.gguf --port 8080
+    actual-server -m model.gguf --port 8080
 
     # Basic web UI can be accessed via browser: http://localhost:8080
     # Chat completion endpoint: http://localhost:8080/v1/chat/completions
@@ -403,7 +407,7 @@ To learn more about model quantization, [read this documentation](tools/quantize
 
     ```bash
     # up to 4 concurrent requests, each with 4096 max context
-    llama-server -m model.gguf -c 16384 -np 4
+    actual-server -m model.gguf -c 16384 -np 4
     ```
 
     </details>
@@ -413,7 +417,7 @@ To learn more about model quantization, [read this documentation](tools/quantize
 
     ```bash
     # the draft.gguf model should be a small variant of the target model.gguf
-    llama-server -m model.gguf -md draft.gguf
+    actual-server -m model.gguf -md draft.gguf
     ```
 
     </details>
@@ -423,7 +427,7 @@ To learn more about model quantization, [read this documentation](tools/quantize
 
     ```bash
     # use the /embedding endpoint
-    llama-server -m model.gguf --embedding --pooling cls -ub 8192
+    actual-server -m model.gguf --embedding --pooling cls -ub 8192
     ```
 
     </details>
@@ -433,7 +437,7 @@ To learn more about model quantization, [read this documentation](tools/quantize
 
     ```bash
     # use the /reranking endpoint
-    llama-server -m model.gguf --reranking
+    actual-server -m model.gguf --reranking
     ```
 
     </details>
@@ -443,10 +447,10 @@ To learn more about model quantization, [read this documentation](tools/quantize
 
     ```bash
     # custom grammar
-    llama-server -m model.gguf --grammar-file grammar.gbnf
+    actual-server -m model.gguf --grammar-file grammar.gbnf
 
     # JSON
-    llama-server -m model.gguf --grammar-file grammars/json.gbnf
+    actual-server -m model.gguf --grammar-file grammars/json.gbnf
     ```
 
     </details>
@@ -564,11 +568,11 @@ See [CONTRIBUTING.md](CONTRIBUTING.md).
 | Library | Purpose | License |
 |---------|---------|---------|
 | [cpp-httplib](https://github.com/yhirose/cpp-httplib) | HTTP server | MIT |
-| [stb-image](https://github.com/nothings/stb) | Image decoding | Public domain |
+| [wuffs](https://github.com/google/wuffs) | Image decoding | Apache-2.0 or MIT |
 | [nlohmann/json](https://github.com/nlohmann/json) | JSON parsing | MIT |
-| [minja](https://github.com/google/minja) | Jinja templates | MIT |
-| [curl](https://curl.se/) | URL transfers | curl |
 | [miniaudio](https://github.com/mackron/miniaudio) | Audio decoding | Public domain |
+| [subprocess.h](https://github.com/sheredom/subprocess.h) | Process launching | Public domain |
+| [toks](https://github.com/actual-computer/toks) | Tokenization | Apache-2.0 |
 
 </details>
 
@@ -582,9 +586,3 @@ echo "source ~/.llama-completion.bash" >> ~/.bashrc
 ```
 
 </details>
-
-- [yhirose/cpp-httplib](https://github.com/yhirose/cpp-httplib) - Single-header HTTP server, used by `llama-server` - MIT license
-- [stb-image](https://github.com/nothings/stb) - Single-header image format decoder, used by multimodal subsystem - Public domain
-- [nlohmann/json](https://github.com/nlohmann/json) - Single-header JSON library, used by various tools/examples - MIT License
-- [miniaudio.h](https://github.com/mackron/miniaudio) - Single-header audio format decoder, used by multimodal subsystem - Public domain
-- [subprocess.h](https://github.com/sheredom/subprocess.h) - Single-header process launching solution for C and C++ - Public domain

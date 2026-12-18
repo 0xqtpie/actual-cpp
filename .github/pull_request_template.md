@@ -1,6 +1,6 @@
 <!--
 Thanks for the pull request. Please read CONTRIBUTING.md first: maintainers pick up changes that arrive with the
-evidence below and land them through the weekly release. Empty sections get the `needs-evidence` label.
+evidence below and land them through a later release. Empty sections get the `needs-evidence` label.
 Every commit needs a DCO sign-off (`git commit -s`).
 -->
 

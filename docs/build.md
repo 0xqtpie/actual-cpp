@@ -1,14 +1,14 @@
-# Build llama.cpp locally
+# Build actual-cpp locally
 
 The main product of this project is the `llama` library. Its C-style interface can be found in [include/llama.h](../include/llama.h).
 
-The project also includes many example programs and tools using the `llama` library. The examples range from simple, minimal code snippets to sophisticated sub-projects such as an OpenAI-compatible HTTP server.
+The project also includes many example programs and tools using the `llama` library. The examples range from simple, minimal code snippets to sophisticated sub-projects such as an OpenAI-compatible HTTP server. The server binary is named `actual-server` in this tree (upstream's `llama-server`); the other tools keep their upstream names.
 
 **To get the Code:**
 
 ```bash
-git clone https://github.com/ggml-org/llama.cpp
-cd llama.cpp
+git clone https://github.com/actual-computer/actual-cpp
+cd actual-cpp
 ```
 
 The following sections describe how to build with different backends and options.
@@ -162,7 +162,7 @@ To disable the Metal build at compile time use the `-DGGML_METAL=OFF` cmake opti
 
 When built with Metal support, you can explicitly disable GPU inference with the `--n-gpu-layers 0` command-line argument.
 
-On GPUs with the Metal 4 tensor API (M5 and later), Q4_K, Q6_K and Q8_0 matmuls with 17 or more tokens (prefill and wide parallel decode) use a tensor-op GEMM with f16 activations. It runs only after an on-device self-test passes. Activation rows with a value of 2^40 or more, or a non-finite value, take an f32 operand; in other rows, values more than about 2^30 below the row's largest round to f16 subnormals or zero, so results can differ from the default kernel in the last bits. Set `GGML_METAL_Q4KT_EXACT=1` to send those rows to the f32 operand as well, which makes the results bit-identical to the default kernel. Set `GGML_METAL_Q4K_TENSOR=0` (Q4_K/Q6_K) or `GGML_METAL_Q8_0_TENSOR=0` (Q8_0) to turn it off. Batches of 17 to 63 tokens (parallel decode at 17 to 63 slots) take the same GEMM with 32- or 64-token tiles and always use the bit-identical conversion, so they match the default kernel bit for bit. `GGML_METAL_Q4KT_MIN_NE11` sets the smallest batch that takes it (a decimal integer from 9 to 64, default 17; other values are ignored with a warning); 64 restores the previous behavior, and batches of 16 or fewer tokens stay on the few-row kernels, which are faster there. `rpc-server` keeps it off unless these variables are set explicitly, because RPC clients on other platforms do not ask the server for its larger MUL_MAT allocation sizes. `GGML_METAL_Q8_0_INT8=1` selects a faster int8 Q8_0 GEMM that is less accurate; it is off by default. Prefill flash attention (f16 K/V, head sizes 64, 128 and 256, no sinks, ALiBi or softcap) also runs on the tensor API on these GPUs, with f32 accumulators and f16 softmax probabilities as upstream's tensor flash attention does. It also runs only after an on-device self-test passes, and the simdgroup kernel takes over when the loaded Metal library lacks a tensor flash-attention kernel. Set `GGML_METAL_FA_TENSOR=0` to use the simdgroup kernel instead. Flash-attention block maps scan the rows present in partial query tiles by default, so blocks hidden from all of those rows are skipped without changing outputs; set `GGML_METAL_FA_BLK_PART=0` to restore the full-cache walk for those tiles.
+On GPUs with the Metal 4 tensor API (M5 and later), Q4_K, Q6_K and Q8_0 matmuls with 17 or more tokens (prefill and wide parallel decode) use a tensor-op GEMM with f16 activations. It runs only after an on-device self-test passes. Activation rows with a value of 2^40 or more, or a non-finite value, take an f32 operand; in other rows, values more than about 2^30 below the row's largest round to f16 subnormals or zero, so results can differ from the default kernel in the last bits. Set `GGML_METAL_Q4KT_EXACT=1` to send those rows to the f32 operand as well, which makes the results bit-identical to the default kernel. Set `GGML_METAL_Q4K_TENSOR=0` (Q4_K/Q6_K) or `GGML_METAL_Q8_0_TENSOR=0` (Q8_0) to turn it off. Batches of 17 to 63 tokens (parallel decode at 17 to 63 slots) take the same GEMM with 32- or 64-token tiles and always use the bit-identical conversion, so they match the default kernel bit for bit. `GGML_METAL_Q4KT_MIN_NE11` sets the smallest batch that takes it (a decimal integer from 9 to 64, default 17; other values are ignored with a warning); 64 restores the previous behavior, and batches of 16 or fewer tokens stay on the few-row kernels, which are faster there. `rpc-server` keeps it off unless these variables are set explicitly, because RPC clients on other platforms do not ask the server for its larger MUL_MAT allocation sizes. `GGML_METAL_Q8_0_INT8=1` selects a faster int8 Q8_0 GEMM that is less accurate; it is off by default. Prefill flash attention with f16 or bf16 K/V on these GPUs uses upstream's tensor-API kernel. `GGML_METAL_TENSOR_DISABLE=1` turns off every tensor-API kernel on the device, the GEMM above included. Flash-attention block maps scan the rows present in partial query tiles by default, so blocks hidden from all of those rows are skipped without changing outputs; set `GGML_METAL_FA_BLK_PART=0` to restore the full-cache walk for those tiles.
 
 On GPUs without the tensor API (M1 to M4), Q4_K, Q6_K and Q8_0 matmuls with 17 to 64 tokens (parallel decode at 17 to 64 slots) use the few-row MMA kernels, which previously stopped at 16 tokens. Results at those batch sizes differ from `kernel_mul_mm` in the last bits. Above 16 tokens, Q6_K weights with more than 5120 rows and Q8_0 weights with more than 17408 rows stay on `kernel_mul_mm`, which is faster for them. `GGML_METAL_MMA_ROWS_MAX` sets the largest batch the few-row kernels take (16 to 64; values outside that range are clamped); `GGML_METAL_MMA_ROWS_MAX=16` restores the previous behavior. Setting it above 16 on a GPU with the tensor API moves those batches from the tensor GEMM to the few-row kernels, which is meant for testing only.
 
@@ -208,8 +208,8 @@ To use a specific CCCL version instead of the one bundled with the installed CUD
 Note that this also builds the CPU backend by default. On Windows on ARM, MSVC's
 support for the ARM NEON intrinsics used by the CPU backend may be incomplete, so
 a CUDA build produced entirely with MSVC might have a slower CPU backend. If CPU
-performance matters, try following the split build used in our release workflow
-([.github/workflows/release.yml](../.github/workflows/release.yml)): the CPU backend
+performance matters, try following the split build used in upstream's release workflow
+([.github/workflows/release.yml](https://github.com/ggml-org/llama.cpp/blob/master/.github/workflows/release.yml)): the CPU backend
 is built with clang (`cmake/arm64-windows-llvm.cmake`) and the CUDA backend with MSVC
 (`cmake/arm64-windows-msvc-cuda.cmake`), and the artifacts are merged afterwards.
 
@@ -300,7 +300,7 @@ You may set the [cuda environmental variables](https://docs.nvidia.com/cuda/cuda
 
 ```bash
 # Use `CUDA_VISIBLE_DEVICES` to hide the first compute device.
-CUDA_VISIBLE_DEVICES="-0" ./build/bin/llama-server --model /srv/models/llama.gguf
+CUDA_VISIBLE_DEVICES="-0" ./build/bin/actual-server --model /srv/models/llama.gguf
 ```
 
 #### CUDA_SCALE_LAUNCH_QUEUES
@@ -379,15 +379,6 @@ Ampere to Blackwell; they were tuned upstream on an RTX 5090 against upstream's 
 this tree's MMVQ and MMQ. `all` is for tests and measurements: it routes every mat-mul the kernel supports to it. Any
 other value (including one with surrounding whitespace) logs one warning and keeps the default. HIP, MUSA and
 `GGML_CUDA_FORCE_CUBLAS` builds never use it.
-
-#### GGML_CUDA_GEMM_RING
-
-The Q8_0 SoA GEMM and the int8 Q4_K GEMM run an mbarrier-ring main loop instead of a CTA barrier per stage, with
-bitwise identical outputs: on GB10 for padded slices of 1024 tokens or more (Q8_0) and 512 or more (Q4_K), on sm_120
-for slices of 256 tokens or more (both GEMMs). It needs an sm_90 or newer image for the device in the build; with an older one
-(for example sm_80/sm_89 PTX JIT-compiled on sm_120) the GEMMs keep the barrier loop. `0`, `off` or `false` (any case)
-keeps the barrier loop on every device. `GGML_CUDA_RING_DEBUG_STALL=1` is for tests only: it adds 20 us sleeps to one
-warp per block to force the widest drift the ring allows.
 
 #### GGML_CUDA_FA_SKIP_MASKED
 The tensor-core flash attention kernel skips every 256-cell chunk of the KV cache that the mask drops for all rows of a
@@ -516,7 +507,7 @@ You may set the [musa environmental variables](https://docs.mthreads.com/musa-sd
 
 ```bash
 # Use `MUSA_VISIBLE_DEVICES` to hide the first compute device.
-MUSA_VISIBLE_DEVICES="-0" ./build/bin/llama-server --model /srv/models/llama.gguf
+MUSA_VISIBLE_DEVICES="-0" ./build/bin/actual-server --model /srv/models/llama.gguf
 ```
 
 ### Unified Memory

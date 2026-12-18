@@ -1,14 +1,19 @@
 # Contributing to actual-cpp
 
 actual-cpp is the inference engine inside the Actual client, and this repository is its public home. Development
-happens in an internal tree; this repository receives a release from it every week. That shapes how contributions work:
+happens in an internal tree, and releases are exported from it to this repository; expect roughly one a week. That
+shapes how contributions work:
 
-- **There is no review SLA.** Maintainers go through open pull requests once a week. A pull request that arrives with
+- **There is no review SLA.** Maintainers go through open pull requests about once a week. A pull request that arrives with
   the evidence below can be picked up quickly; one without it usually cannot.
-- **Accepted changes land through the weekly release.** We apply your commits to the internal tree with your
+- **Accepted changes land through a release.** We apply your commits to the internal tree with your
   authorship intact, run our full hardware CI and accuracy checks there, and the change comes back here in the next
   release with a `Salvaged-from: actual-computer/actual-cpp#<n>` trailer. Your pull request is then closed with a
   link to the released commit. We may adjust the change while picking it up; when we do, you stay the author.
+- **CI does not run on pull requests from forks.** The build and test jobs here run for maintainers' pull requests only, so a
+  pull request from a fork shows no build or test results. We build and test your change when we pick it up. Two
+  labels are applied automatically, from the description and the commits: `needs-evidence` and `needs-dco` (see
+  below). Each is removed once an update to the pull request fixes it.
 - **Issues are off; Discussions are on.** Use Discussions for questions and proposals. Report security problems
   privately (see [SECURITY.md](SECURITY.md)).
 - **General llama.cpp work belongs upstream.** If a change is not specific to this fork, send it to

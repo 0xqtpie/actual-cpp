@@ -7,12 +7,12 @@ grammar, tool parsing, reasoning, prompt caching, speculative decoding,
 response storage and chaining. Any manager process can drive it the same
 way; the Actual client is one.
 
-There is no embedded (in-process) mode: the batcher and session FFI
-(`aci-batcher.*`, `include/aci-chat.h`) were removed.
+There is no embedded (in-process) mode.
 
 ## Launch
 
-The daemon passes deployment facts and the model's sidecar files:
+The manager (in the Actual client, its daemon) passes deployment facts and
+the model's sidecar files:
 
 ```
 actual-server -m MODEL [--mmproj F] [--mtp-draft F] [--dspark-draft F]
@@ -46,10 +46,10 @@ with the per-spawn API key in `LLAMA_API_KEY`. Fork flags:
 - `GET /metrics` (with `--metrics`): the upstream gauges plus
   `llamacpp:prompt_cache_*` and `llamacpp:kv_*` accounting.
 - Every final response and final stream chunk carries `timings` (prompt and
-  decode counts and durations, draft acceptance), so a managing daemon reads
+  decode counts and durations, draft acceptance), so a manager reads
   engine phases without changing requests.
 
-## Routes the daemon relies on
+## Routes the client relies on
 
 `/v1/chat/completions`, `/v1/completions`, `/v1/responses` (with
 `previous_response_id` and `store`, backed by a bounded in-memory store:
