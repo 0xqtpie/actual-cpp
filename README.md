@@ -116,6 +116,7 @@ CPU reference. The environment switches that turn them off are in [docs/build.md
 ## Tracking upstream
 
 The history keeps every upstream llama.cpp commit with its original hash, and upstream is merged regularly.
+[FORK.md](FORK.md) lists every difference from upstream by purpose, and CI checks that the list is complete.
 `scripts/fork-delta.sh <upstream-ref>` lists exactly how this tree differs from any upstream commit. General llama.cpp
 usage (models, GGUF conversion and quantization, the command-line tools, grammars, bindings) works the same here and
 is documented in [upstream's README](https://github.com/ggml-org/llama.cpp#readme) and in [docs/](docs).

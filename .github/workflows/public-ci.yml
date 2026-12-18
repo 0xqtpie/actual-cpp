@@ -108,3 +108,27 @@ jobs:
             -DLLAMA_BUILD_UI=OFF \
             -DLLAMA_CURL=OFF
           cmake --build build -j 4
+
+  # No build: checks that every file that differs from upstream llama.cpp is listed in FORK.md. Reads commits and
+  # trees only, and fetches upstream's master to confirm the recorded upstream base is the merge base.
+  fork-manifest:
+    if: >-
+      github.repository == 'actual-computer/actual-cpp' &&
+      (github.event_name != 'pull_request' ||
+       github.event.pull_request.head.repo.full_name == 'actual-computer/actual-cpp' ||
+       contains(fromJSON('["OWNER","MEMBER"]'), github.event.pull_request.author_association))
+    name: fork manifest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+      - name: Checker tests
+        run: python3 -B scripts/tests/test_fork_manifest.py
+      - name: Check FORK.md against upstream
+        run: |
+          git fetch --no-tags --filter=blob:none https://github.com/ggml-org/llama.cpp master
+          scripts/check-fork-manifest.sh --upstream-tip FETCH_HEAD

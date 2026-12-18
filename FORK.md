@@ -1,0 +1,1057 @@
+# How this tree differs from upstream llama.cpp
+
+This file lists every way this tree differs from upstream llama.cpp. Each file that exists only here, differs from
+upstream, or is an upstream file missing here belongs to exactly one entry below. `scripts/check-fork-manifest.sh`
+enforces that in CI: a file no entry claims, a pattern that matches nothing, or a file claimed twice fails the check.
+
+Upstream base: `ce045362e1b7d8ee0302c3f39da47a4e481c9e09`
+
+The base is the upstream commit of the last sync. The check verifies it instead of trusting it (see the head of
+`scripts/check_fork_manifest.py`); update the line when upstream is merged.
+
+## Classes
+
+| Class | Meaning |
+|---|---|
+| SPEED | Meant to be faster than upstream on the hardware named. The entry names the test that pins the route and quotes a measurement only if one is in this tree. |
+| FEATURE | Something the Actual client uses that upstream lacks. The entry names the flag, endpoint or field. |
+| FIX | A bug fix or hardening that upstream lacks. The entry says whether it should be offered upstream. |
+| INFRA | CI, documents, tests and tooling that exist to serve the entries above. |
+| UNJUSTIFIED | No reason could be established. A candidate for deletion or for restoring upstream's file. |
+
+Reading the entries:
+
+- "Measurement in tree: none" means no number comparing the path with upstream is checked in. It does not mean the
+  path is slow. Measurements with their conditions are published in
+  [In Search of Perfection](https://actual.inc/blog/in-search-of-perfection); they are not repeated here.
+- "Client" says whether the Actual client passes the flag or reads the field. It was checked by searching the
+  client's source.
+- Several source files carry hunks of more than one entry. Such a file is listed under the entry that owns most of
+  it, or under a "shared files" entry, and the text says what else it carries.
+- Paths are patterns: `*` matches within one path segment, `**` across segments, and a trailing `/` a directory.
+
+## CUDA
+
+### `cuda-q4k-int8-gemm`: int8 Q4_K prefill GEMM
+
+- Class: SPEED
+- Hardware: DGX Spark (GB10) and RTX Blackwell (sm_120), one CUDA device.
+- Switch: `GGML_CUDA_Q4K_SOA=0` turns it off. `GGML_CUDA_Q4K_SOA_MIN_NE11` and `GGML_CUDA_Q4K_SOA_MIN_SLICE` move
+  its thresholds.
+- Tests: `test-backend-ops-cuda-q4ksoa`, `-uncapped`, `-min-slice-text`, `-cuda-pf`, `-cuda-pf-q4k-off`.
+- Measurement in tree: none. A code comment cites a report that is not in the tree.
+
+An int8 tensor-core GEMM that reads Q4_K weights in place from the GGUF bytes, with a fused gate/up + SwiGLU arm
+for FFN blocks. On sm_120 it takes batches of whole 2048-token slices only. The source keeps three compile-time
+experiment switches that nothing sets (`GGML_CUDA_Q4K_GEMM_MINFFMA`, `Q4G_PROBE`, `GGML_CUDA_Q4K_GEMM_PLANT`).
+
+```paths
+ggml/src/ggml-cuda/mmq-q4k-gemm.cu
+ggml/src/ggml-cuda/mmq-q4k-gemm.cuh
+```
+
+### `cuda-q8-soa`: Q8_0 structure-of-arrays layout and int8 GEMM
+
+- Class: SPEED
+- Hardware: DGX Spark (GB10) and RTX Blackwell (sm_120), one CUDA device.
+- Switch: `GGML_CUDA_Q8_0_SOA=0`. `GGML_CUDA_Q8_0_SOA_GEMM_MIN_NE11` and `_MAX_NE11` move the GEMM's batch range;
+  the second one and `GGML_CUDA_SOA_DEBUG` are not documented.
+- Tests: `test-backend-ops-cuda-q8soa`, `-q8soa-off`, `-q8soa-min-ne11`, `test-cuda-weight-lifecycle`.
+- Measurement in tree: the one-time repack cost only (docs/build.md: about 0.4 s for a 27B Q8_0 model on GB10,
+  about 0.24 s on an RTX PRO 6000). No number against upstream.
+
+Each contiguous Q8_0 weight is repacked in place on first use into int8 values followed by the row's scales. The
+decode kernels, MMQ, the few-row kernel and GET_ROWS read that layout, and an int8 GEMM takes prefill batches.
+`getrows.cu` also carries a guard that skips out-of-range row indices.
+
+```paths
+ggml/src/ggml-cuda/mmq-soa-gemm.cu
+ggml/src/ggml-cuda/mmq-soa-gemm.cuh
+ggml/src/ggml-cuda/soa.cuh
+ggml/src/ggml-cuda/graph.cuh
+ggml/src/ggml-cuda/getrows.cu
+ggml/src/ggml-cuda/getrows.cuh
+ggml/src/ggml-cuda/mmq-config.cuh
+ggml/src/ggml-cuda/vendors/hip.h
+ggml/src/ggml-cuda/vendors/musa.h
+tests/test-cuda-weight-lifecycle.cpp
+```
+
+### `cuda-kqf16`: fused Q4_K/Q6_K f16 GEMM
+
+- Class: SPEED
+- Hardware: DGX Spark (GB10) and RTX Blackwell (sm_120).
+- Switch: `GGML_CUDA_Q4K_F16_FUSED=0`. `GGML_CUDA_KQF16_Q6K_MIN_NE11` (not documented) moves the Q6_K threshold.
+- Tests: `test-backend-ops-cuda-kqf16`, `-kqf16-off`, `-cuda-q6k`.
+- Measurement in tree: a code comment in `kqf16.cu` gives the GB10 Q6_K crossover against MMQ (`ffn_down` 33% less
+  time at 256 tokens, 39% less at 512). It compares with this tree's MMQ, not with upstream, and cites a report
+  that is not in the tree.
+
+Decodes K-quant weights inside an f16 tensor-core GEMM. It replaces dequantize + cuBLAS on sm_120 and MMQ on GB10
+for batches of 2048 tokens or more.
+
+```paths
+ggml/src/ggml-cuda/kqf16.cu
+ggml/src/ggml-cuda/kqf16.cuh
+ggml/src/ggml-cuda/kqf16-mm.cuh
+```
+
+### `cuda-gemm-ring`: mbarrier ring main loop for the two int8 GEMMs
+
+- Class: SPEED
+- Hardware: DGX Spark (GB10) and RTX Blackwell (sm_120); needs an sm_90 or newer image.
+- Switch: `GGML_CUDA_GEMM_RING=0`. `GGML_CUDA_RING_DEBUG_STALL=1` is for tests.
+- Tests: `test-cuda-gemm-ring-gate` (thresholds, no GPU needed), `test-backend-ops-cuda-gemm-ring-stall`.
+- Measurement in tree: a comment in `gemm-ring-gate.h`: on an RTX PRO 6000 the ring was 7.5% to 9.8% faster than
+  the barrier loop for the Q8_0 GEMM and 19% to 21% faster for the Q4_K GEMM, weighted over 256 to 2048 tokens.
+  That compares the two loops of this tree's GEMMs.
+
+Replaces the per-stage CTA barrier of `cuda-q4k-int8-gemm` and `cuda-q8-soa` with an mbarrier ring. Outputs are
+bitwise identical.
+
+```paths
+ggml/src/ggml-cuda/gemm-ring-gate.h
+tests/test-cuda-gemm-ring-gate.cpp
+```
+
+### `cuda-few-row`: few-row multiply, this tree's version
+
+- Class: SPEED
+- Hardware: on by default on DGX Spark (GB10) only.
+- Switch: `GGML_CUDA_MMQ_FEW=0` (off), `upstream` (upstream's ranges), `all` (tests).
+- Tests: `test-backend-ops-cuda-mmq-few`, `-all`, `-upstream`, `-off`.
+- Measurement in tree: none. docs/build.md says it was measured faster than MMVQ and MMQ on GB10 without a number.
+
+Upstream has a few-row multiply as well. This tree's file adds a fourth column group (32 rows instead of 24), a
+reader for the Q8_0 SoA layout, a quantized input shared per context and a route table. It lacks what upstream's
+has gained since: the NVFP4, F8_E4M3 and BF16 variants, the tall-matrix launch and the HIP path. That is a loss
+against upstream on those cases. One mismatch with the documentation: in the default mode on GPUs other than GB10,
+`MUL_MAT_ID` is routed to this kernel above the MMVQ batch limit, while docs/build.md says every other GPU keeps
+MMVQ and MMQ for every mat-mul.
+
+```paths
+ggml/src/ggml-cuda/mmq-few.cu
+ggml/src/ggml-cuda/mmq-few.cuh
+```
+
+### `cuda-flash-attn`: flash attention over long and shared caches
+
+- Class: SPEED
+- Hardware: masked-chunk skip on every GPU that runs the tensor-core kernel; block alignment and unpadded GQA
+  tiles on DGX Spark (GB10) only.
+- Switch: `GGML_CUDA_FA_SKIP_MASKED=0`, `GGML_CUDA_FA_ALIGN_BLOCKS=0`, `GGML_CUDA_FA_GQA_NOPAD` (not documented).
+  Reading each sequence's stream by index (see `kv-streams`) has no switch.
+- Tests: `test-cuda-fattn-skip`, `test-cuda-fattn-align`, the `gqa_nopad` and `kv_streams` cases of
+  `test-backend-ops`.
+- Measurement in tree: for block alignment only, in docs/build.md: with 24 starting points a launch over a
+  64k-cell cache takes four times as long as with 3.
+
+The kernel skips 256-cell chunks of the KV cache that the mask hides from a whole query tile, aligns Stream-K
+blocks to output tiles on GB10, and reads K/V of several sequences through a stream index. The files also carry
+one fix: the mask scan no longer reads past the mask for a last, partial query tile.
+
+```paths
+ggml/src/ggml-cuda/fattn.cu
+ggml/src/ggml-cuda/fattn.cuh
+ggml/src/ggml-cuda/fattn-common.cuh
+ggml/src/ggml-cuda/fattn-mma-f16.cuh
+ggml/src/ggml-cuda/fattn-tile.cuh
+ggml/src/ggml-cuda/fattn-vec.cuh
+tests/test-cuda-fattn-skip.cpp
+tests/test-cuda-fattn-align.cpp
+```
+
+### `cuda-prefill-fusions`: prefill graph fusions
+
+- Class: SPEED
+- Hardware: RTX Blackwell (sm_120) and DGX Spark (GB10); which fusion runs where is in
+  docs/development/cuda-qwen-prefill.md.
+- Switch: `GGML_CUDA_DISABLE_FUSION=1` (upstream's switch for every fusion), `GGML_CUDA_MMQ_XIMAGE` (not
+  documented), and the switches of the GEMMs above.
+- Tests: `test-backend-ops-cuda-pf*`, `-cuda-rms-silu`; each case checks a per-fusion counter.
+- Measurement in tree: none.
+
+Shared f16 or int8 activation conversion between matmuls, norms and SwiGLU written in the next GEMM's input
+format, `RMS_NORM * w * silu(projection)` as one kernel, a transposed-source concat, and the fused norm and
+softplus kernels around gated delta net layers. `lfm-base.cpp` and `mamba-base.cpp` reshape their convolution
+state to two dimensions so that one of these fusions matches. `fusion.cu` also carries arms of the GEMM entries
+and upstream's gated-delta-net fusions, unchanged. Two things in it were not explained by anything in the tree:
+`norm.cu` picks a specialised kernel when the row has exactly 5120 columns, and on sm_120 a second
+ADD + RMS_NORM + MUL fusion shadows the first on prefill without writing the shared activation images.
+
+```paths
+ggml/src/ggml-cuda/fusion.cu
+ggml/src/ggml-cuda/fusion.cuh
+ggml/src/ggml-cuda/mm-f16.cuh
+ggml/src/ggml-cuda/norm.cu
+ggml/src/ggml-cuda/norm.cuh
+ggml/src/ggml-cuda/unary.cu
+ggml/src/ggml-cuda/unary.cuh
+ggml/src/ggml-cuda/quantize.cu
+ggml/src/ggml-cuda/quantize.cuh
+ggml/src/ggml-cuda/concat.cu
+ggml/src/ggml-cuda/template-instances/*
+src/models/lfm-base.cpp
+src/models/mamba-base.cpp
+docs/development/cuda-qwen-prefill.md
+```
+
+### `cuda-shared`: CUDA files shared by the entries above
+
+- Class: SPEED
+- Hardware: as the entries above; some hunks apply to every NVIDIA GPU.
+- Switch: none of their own.
+- Tests: the `test-backend-ops` variants of the entries above.
+- Measurement in tree: none.
+
+Routing, counters, caches and test hooks for the CUDA entries above live in these files. They also carry changes
+that have no switch and no measurement in the tree, and that are therefore the weakest part of this section:
+
+- one Q8_1 activation quantization shared by several MMQ or MMVQ matmuls of the same input (every NVIDIA GPU);
+- sm_120 micro-paths for Q8_0 MMQ (paired scale loads, int4 tile loads, narrow tiles) and Q4_K scale word loads;
+- on sm_120, K-quant weights of 2048 or more rows leave MMQ, and dequantize + cuBLAS accumulates in f32;
+- a wider Q4_K/Q6_K dequantize kernel (`convert.cu`);
+- a Q4_K mat-vec pair kernel that runs only for sm_120 and an input of exactly 5 rows (`mmvq.cu`);
+- a GB10 prefetch in MMVQ;
+- `ggml_dsv4_hc_post_gated` (`dsv4-hc.cu`), used by the qwen4exp graph.
+
+`common.cuh` adds only the alias `GGML_CUDA_CC_DGX_SPARK` for `GGML_CUDA_CC_GB10`; both names are in use.
+`ggml-cuda.cu` also has one fix (ROLL requires a contiguous source) and an unused include.
+
+```paths
+ggml/src/ggml-cuda/ggml-cuda.cu
+ggml/src/ggml-cuda/common.cuh
+ggml/src/ggml-cuda/common-context.cuh
+ggml/src/ggml-cuda/mm.cu
+ggml/src/ggml-cuda/mm.cuh
+ggml/src/ggml-cuda/mmq.cu
+ggml/src/ggml-cuda/mmq.cuh
+ggml/src/ggml-cuda/mmq-load-tiles.cuh
+ggml/src/ggml-cuda/mmq-vec-dot.cuh
+ggml/src/ggml-cuda/mmvq.cu
+ggml/src/ggml-cuda/mmvq.cuh
+ggml/src/ggml-cuda/vecdotq.cuh
+ggml/src/ggml-cuda/convert.cu
+ggml/src/ggml-cuda/dsv4-hc.cu
+```
+
+## Metal
+
+### `metal-few-row-wide`: few-row multiply up to 64 rows
+
+- Class: SPEED
+- Hardware: Apple GPUs without the tensor API (M1 to M4).
+- Switch: `GGML_METAL_MMA_ROWS_MAX=16` restores upstream's limit; `GGML_METAL_FEWROW_MMA=0` turns the kernels off.
+- Tests: `test-metal-mma-rows-32`, `test-metal-mma-rows-64`.
+- Measurement in tree: none.
+
+Upstream's few-row MMA kernels stop at 16 rows. Here they take Q4_K, Q6_K and Q8_0 matmuls of 17 to 64 rows
+(parallel decode at 17 to 64 slots), except for the widest Q6_K and Q8_0 weights.
+
+```paths
+tests/test-metal-mma-rows.cpp
+```
+
+### `metal-tensor-gemm`: tensor-API GEMM for Q4_K, Q6_K and Q8_0
+
+- Class: SPEED
+- Hardware: Apple GPUs with the Metal 4 tensor API (M5 class), after an on-device self-test.
+- Switch: `GGML_METAL_Q4K_TENSOR=0`, `GGML_METAL_Q8_0_TENSOR=0`; `GGML_METAL_Q4KT_EXACT=1` and
+  `GGML_METAL_Q4KT_MIN_NE11` change its numerics and batch range.
+- Tests: `test-backend-ops-metal-q4kt`, `-q8t`, `-kq-off`, `-kq-exact`, `-kq-min64`, `-metallib-tensor`.
+- Measurement in tree: none.
+
+A tensor-op GEMM with f16 activations for matmuls of 17 or more rows, enabled per weight type once it reproduces
+`kernel_mul_mm` bit for bit on the device. `rpc-server.cpp` keeps it off for RPC workers unless the variables are
+set, because clients on other platforms do not ask for its larger allocation sizes.
+
+```paths
+ggml/src/ggml-metal/kernels/mul_mm_q4kt.metal
+tools/rpc/rpc-server.cpp
+```
+
+### `metal-q8-int8-gemm`: int8 Q8_0 GEMM, opt-in
+
+- Class: SPEED
+- Hardware: Apple GPUs with the tensor API. Off by default.
+- Switch: `GGML_METAL_Q8_0_INT8=1` turns it on; `GGML_METAL_Q8_0_INT8_GLU` and `_MAP` (not documented) tune it.
+- Tests: cases in `test-backend-ops` that run only when the variable is set. No CTest entry sets it, so CI does
+  not run this kernel.
+- Measurement in tree: none. docs/build.md says it is faster and less accurate.
+
+Q8_0 weights against int8-quantized activations. With no default route, no CI run and no measurement, this is the
+Metal entry with the least support.
+
+```paths
+ggml/src/ggml-metal/kernels/mul_mm_q8i.metal
+```
+
+### `metal-flash-attn`: flash attention block map and row-list read
+
+- Class: SPEED
+- Hardware: the partial-tile block map on every Apple GPU; the row-list K/V read by default on the M3 Ultra only
+  (head size 256, f16 K/V, long caches).
+- Switch: `GGML_METAL_FA_BLK_PART=0`, `GGML_METAL_FA_VEC_ROW_LIST=0|1`.
+- Tests: `test-metal-fa-partial`, `test-metal-fa-vec-row-list`.
+- Measurement in tree: none with a number. A comment says that on an M3 Ultra the strided read's time per row
+  doubles once the K rows of one head span more than about 130 MB.
+
+The block map scans the rows present in a last, partial query tile, so blocks hidden from all of them are skipped.
+The one-row kernels can read K/V through a row list.
+
+```paths
+ggml/src/ggml-metal/kernels/fa_aux.metal
+ggml/src/ggml-metal/kernels/fa_vec_common.metal
+tests/test-metal-fa-partial.cpp
+tests/test-metal-fa-vec-row-list.cpp
+```
+
+### `metal-kernels-misc`: gated delta net, convolution, norm and tile kernels
+
+- Class: SPEED
+- Hardware: every Apple GPU.
+- Switch: `GGML_METAL_GDN_RB=0`, `GGML_METAL_CONV_CAT=0`, `GGML_METAL_CPY4=0` (none documented). The convolution
+  channel packing, the fused ADD + RMS_NORM and the static-K tile have no switch.
+- Tests: the head-size-128 gated-delta-net cases and the `add_rms_norm` cases of `test-backend-ops`. No counter
+  shows that the concat or copy kernels ran.
+- Measurement in tree: none.
+
+A row-blocked gated delta net kernel for head size 128, a time-major concat and convolution for prefill, a
+four-wide f32 copy, 32 convolution channels per threadgroup, a fused ADD + RMS_NORM (+ MUL), and a static-K tile
+in the tensor matmul. In `ssm.metal`, four loops that upstream unrolls are plain loops here; no fork commit made
+that change, so it looks like a leftover of a merge.
+
+```paths
+ggml/src/ggml-metal/kernels/gated_delta_net.metal
+ggml/src/ggml-metal/kernels/ssm.metal
+ggml/src/ggml-metal/kernels/norm.metal
+ggml/src/ggml-metal/kernels/quantize.metal
+ggml/src/ggml-metal/kernels/mul_mm_tensor.metal
+```
+
+### `metal-reliability`: recovery, copy ordering and free-memory reporting
+
+- Class: FIX
+- Offer upstream: yes, all three.
+- Switch: none. `GGML_METAL_TEST_FAIL_CMDBUF` injects a failure for the recovery test; `GGML_METAL_PROF` is an
+  undocumented, untested profiling path in the same file.
+- Tests: `test-metal-recover`, `test-metal-cpy-async`, `test-server-mem-guard`.
+
+After a failed command buffer the backend fails the next graph once and recovers, instead of failing every graph
+until it is recreated. An asynchronous copy no longer waits on an event queued behind its own work, which the
+driver ended with a GPU timeout after about 5 s. The free memory Metal reports is capped at what the system has
+available.
+
+```paths
+ggml/src/ggml-apple-memory.h
+ggml/src/ggml-metal/ggml-metal-context.m
+tests/test-metal-recover.cpp
+tests/test-metal-cpy-async.cpp
+```
+
+### `metal-shared`: Metal files shared by the entries above
+
+- Class: SPEED
+- Hardware: as the entries above.
+- Switch: none of their own.
+- Tests: those of the entries above.
+- Measurement in tree: none.
+
+Route selection, self-tests, pipelines and counters of the Metal entries. `ggml-metal-device.m` also rejects the
+K/V stream index and the gated HC post op (see `kv-streams`), so both run on the CPU for Metal builds.
+`ggml-metal-ops.cpp` defines a `can_fuse_subgraph` helper that nothing calls, and `ggml-metal-device.cpp`
+includes one header twice.
+
+```paths
+ggml/src/ggml-metal/CMakeLists.txt
+ggml/src/ggml-metal/ggml-metal-common.cpp
+ggml/src/ggml-metal/ggml-metal-common.h
+ggml/src/ggml-metal/ggml-metal-device.cpp
+ggml/src/ggml-metal/ggml-metal-device.h
+ggml/src/ggml-metal/ggml-metal-device.m
+ggml/src/ggml-metal/ggml-metal-impl.h
+ggml/src/ggml-metal/ggml-metal-ops.cpp
+ggml/src/ggml-metal/ggml-metal-ops.h
+ggml/src/ggml-metal/ggml-metal.cpp
+```
+
+## Context, KV cache and sampling
+
+### `kv-streams`: sequences in scattered slots share one batch
+
+- Class: SPEED
+- Hardware: CPU and CUDA. Other backends report the input as unsupported.
+- Switch: none.
+- Tests: `test-scattered-seq` (through `test-llama-archs`), `test-batch-alloc`, the `kv_streams` cases of
+  `test-backend-ops`.
+- Measurement in tree: none.
+
+Flash attention takes an index that picks each sequence's K/V stream
+(`ggml_flash_attn_ext_set_kv_streams`), so sequences that do not sit in consecutive slots are decoded in one
+batch. `split_equal` is rewritten for it and returns an error instead of aborting when the kept tail does not fit.
+The ggml files in this entry also carry `ggml_dsv4_hc_post_gated` and a broadcasting `ggml_get_rows`; the ten
+other backends' diffs only reject those inputs. In `ggml-openvino.cpp` the rejection is written `return true;` in
+a function that returns a struct, so it is wrong or does not compile; no CI job builds that backend. `llama-batch`
+writes a field (`udata->idx`) that nothing reads.
+
+```paths
+ggml/include/ggml.h
+ggml/src/ggml.c
+ggml/src/ggml-backend.cpp
+ggml/src/ggml-cpu/ops.cpp
+ggml/src/ggml-cpu/spacemit/ime.cpp
+ggml/src/ggml-cann/ggml-cann.cpp
+ggml/src/ggml-et/ggml-et.cpp
+ggml/src/ggml-hexagon/htp-kparams.cpp
+ggml/src/ggml-opencl/ggml-opencl.cpp
+ggml/src/ggml-openvino/ggml-openvino.cpp
+ggml/src/ggml-sycl/ggml-sycl.cpp
+ggml/src/ggml-virtgpu/ggml-backend-device.cpp
+ggml/src/ggml-vulkan/ggml-vulkan.cpp
+ggml/src/ggml-webgpu/ggml-webgpu.cpp
+ggml/src/ggml-zdnn/fattn.cpp
+src/llama-batch.cpp
+src/llama-batch.h
+src/llama-graph.cpp
+src/llama-graph.h
+tests/test-batch-alloc.cpp
+tests/test-llama-archs.cpp
+```
+
+### `kv-seq-blocks`: per-sequence blocks in a shared KV cache
+
+- Class: SPEED
+- Hardware: where flash attention skips masked chunks: the CUDA tensor-core kernel and the Metal kernels.
+- Switch: `LLAMA_KV_SEQ_EXTENT=0`.
+- Tests: `test-kv-seq-blocks`.
+- Measurement in tree: none.
+
+In a cache shared by several sequences (`--kv-unified`) each sequence fills its own blocks of 256 cells, so the
+flash-attention kernels can skip the other sequences' chunks. `llama-kv-cache.cpp` also carries the threaded mask
+fill (`kq-mask-threads`), the stream index (`kv-streams`) and the occupancy counters (`kv-occupancy`).
+
+```paths
+src/llama-kv-cache.cpp
+src/llama-kv-cache.h
+src/llama-kv-cells.h
+tests/test-kv-seq-blocks.cpp
+```
+
+### `kq-mask-threads`: threaded attention mask fill
+
+- Class: SPEED
+- Hardware: any; applies to masks of 4M cells or more.
+- Switch: `LLAMA_KQ_MASK_THREADS=1`.
+- Tests: `test-kq-mask-parallel`.
+- Measurement in tree: none.
+
+The attention mask of a large batch is filled on up to 8 threads. The code is in `src/llama-kv-cache.cpp`
+(listed under `kv-seq-blocks`).
+
+```paths
+tests/test-kq-mask-parallel.cpp
+```
+
+### `kv-occupancy`: KV occupancy and context accessors
+
+- Class: FEATURE
+- Client-facing: KV occupancy in the server's `/metrics` (`llamacpp:kv_*`), which the client reads.
+- Switch: none.
+- Tests: `test-kv-occupancy`, `tests/test-c.c`.
+
+`llama_get_kv_occupancy` and its implementation in every KV cache and memory type, a pinned host buffer type for
+state copies, and the hooks that tell a cache whether flash attention is on. Three additions have no caller
+outside tests: `llama_model_n_embd_head_k`, `llama_model_n_embd_head_v` (public API) and
+`llama_model_extracts_layer_inp` with its `_final` twin.
+
+```paths
+include/llama.h
+src/llama-ext.h
+src/llama-context.cpp
+src/llama-context.h
+src/llama-memory.h
+src/llama-memory-hybrid.cpp
+src/llama-memory-hybrid.h
+src/llama-memory-hybrid-iswa.cpp
+src/llama-memory-hybrid-iswa.h
+src/llama-memory-recurrent.cpp
+src/llama-memory-recurrent.h
+src/llama-kv-cache-dsa.cpp
+src/llama-kv-cache-dsa.h
+src/llama-kv-cache-dsa-iswa.cpp
+src/llama-kv-cache-dsa-iswa.h
+src/llama-kv-cache-dsv4.cpp
+src/llama-kv-cache-dsv4.h
+src/llama-kv-cache-iswa.cpp
+src/llama-kv-cache-iswa.h
+src/llama-kv-cache-msa.cpp
+src/llama-kv-cache-msa.h
+tests/test-kv-occupancy.cpp
+tests/test-c.c
+```
+
+### `parallel-sampling`: sampling across slots in parallel
+
+- Class: SPEED
+- Hardware: any; applies to the server with several busy slots.
+- Switch: none.
+- Tests: `test-sampler-multi`. It is registered under the `model` label without a model argument, so CI, which
+  excludes that label, never runs it.
+- Measurement in tree: none.
+
+All slots of a decode step are sampled on worker threads and return the same tokens as the serial path.
+
+```paths
+common/sampling.cpp
+common/sampling.h
+tests/test-sampler-multi.cpp
+```
+
+### `ssm-beta-alpha-concat`: joined beta/alpha projection for Qwen 3.5 class models
+
+- Class: SPEED
+- Hardware: CPU and CUDA, single-token steps.
+- Switch: `LLAMA_SSM_AB_SEPARATE=1`.
+- Tests: `test-ssm-beta-alpha-cat`, `test-ssm-beta-alpha-cat-model`.
+- Measurement in tree: none.
+
+The two small projections of a gated delta net layer are concatenated at load time and run as one matmul. The
+model saver skips the derived tensor. `qwen4exp.cpp` also switches to the gated HC post op, and `llama-model.cpp`
+maps the `laya` architecture name (see `laya`).
+
+```paths
+src/llama-model.cpp
+src/llama-model.h
+src/llama-model-saver.cpp
+src/models/delta-net-base.cpp
+src/models/models.h
+src/models/qwen35.cpp
+src/models/qwen35moe.cpp
+src/models/qwen4exp.cpp
+tests/test-ssm-beta-alpha-cat.cpp
+```
+
+## Server and client contract
+
+### `engine-contract`: the managed-engine interface of actual-server
+
+- Class: FEATURE
+- Client-facing: `--parent-pid`, `--rpc-serve` and `--rpc-serve-cache-dir`, the `aci` object in `/props`, the
+  extra `/metrics` lines, and the `actual-server` binary with `-DACI_PORTABLE_LINUX=ON`. The client passes or
+  reads each of them.
+- Switch: none.
+- Tests: `test-actual-policy` covers the `/props` and `/metrics` builders. `--parent-pid` and `--rpc-serve` have
+  no test.
+
+What the Actual client relies on when it runs the server as a child process;
+tools/server/README-actual.md describes it. One metric is dead: `llamacpp:live_checkpoint_bytes` is never written
+outside a test and always reports 0, and the client reads it.
+
+```paths
+tools/server/actual-engine.cpp
+tools/server/actual-engine.h
+tools/server/actual-parent.cpp
+tools/server/actual-parent.h
+tools/server/actual-glibc-compat.c
+tools/server/CMakeLists.txt
+tools/server/README-actual.md
+```
+
+### `speculative-policy`: MTP and block-drafter policy
+
+- Class: FEATURE
+- Client-facing: `--mtp-draft` and `--dspark-draft` (the client passes both), `speculative_mode` and
+  `dspark_status` in `/props` (the client reads the first). No client reference was found for `--spec-auto`,
+  `LLAMA_SPEC_DRAFT_ADAPT` or `LLAMA_SPEC_DRAFT_STREAMS_MAX`.
+- Switch: `--spec-auto off`, `LLAMA_SPEC_DRAFT_ADAPT=0`, `LLAMA_SPEC_DRAFT_STREAMS_MAX=0`.
+- Tests: `test-actual-policy`, `test-server-spec-policy`, `test-dflash-e2e`, `test-dflash-d2t-load`,
+  `test-effective-ubatch`, `test-rs-window-ngram`, `test-rs-rollback-exact`, `test-recurrent-state-rollback`.
+  `test-actual-server-dspark` is built but not registered with CTest.
+
+The server turns on an embedded MTP head by itself, takes a sidecar MTP drafter, qualifies a DSpark or DFlash
+drafter at startup and reloads without it on failure, and lets the MTP draft length follow load. The entry also
+holds load-time checks that turn a malformed drafter into a named error, and layer-input taps in five model
+graphs. Those checks should be offered upstream. The MTP auto rule is implemented twice (`common/arg.cpp` and
+`actual-policy.cpp`), `aci_configure_mtp` is called only by a test, and `kimi-linear.cpp` keeps an assert from a
+rollback experiment that is not in effect.
+
+```paths
+tools/server/actual-policy.cpp
+tools/server/actual-policy.h
+tools/server/server-spec-policy.h
+tools/batched-bench/batched-bench.cpp
+common/speculative.cpp
+common/speculative.h
+src/models/dflash.cpp
+src/models/deepseek2.cpp
+src/models/deepseek32.cpp
+src/models/glm-dsa.cpp
+src/models/glm4-moe.cpp
+src/models/kimi-linear.cpp
+docs/speculative.md
+tests/test-actual-policy.cpp
+tests/test-server-spec-policy.cpp
+tests/test-actual-server-dspark.cpp
+tests/test-dflash-e2e.cpp
+tests/test-dflash-d2t-load.cpp
+tests/test-effective-ubatch.cpp
+tests/test-rs-window-ngram.cpp
+tests/test-rs-rollback-exact.cpp
+tests/test-recurrent-state-rollback.cpp
+```
+
+### `fit-strict`: strict memory fitting and the memory guard
+
+- Class: FEATURE
+- Client-facing: `--fit-strict` and `--fit-host-target` (the client passes both), `aci.memory` in `/props` (the
+  client reads `planned.total`).
+- Switch: `--fit-strict off` (the default).
+- Tests: the fit cases of `test-server-task`, `test-server-mem-guard`. The loop that evicts context checkpoints
+  to keep the host margin has no test.
+
+The server refuses to load when `--fit` finds no safe configuration, counts the projector, drafter and prompt
+cache into the fit, and on unified memory shrinks the context instead of moving layers off the GPU.
+`common/fit.h` keeps a C entry point that nothing in the tree calls.
+
+```paths
+common/fit.cpp
+common/fit.h
+tools/server/server-mem-guard.h
+tests/test-server-mem-guard.cpp
+```
+
+### `responses-store`: bounded /v1/responses store
+
+- Class: FEATURE
+- Client-facing: `previous_response_id` and `store` on `/v1/responses`, `/v1/responses/compact` (the client
+  routes it), `--responses-store-mib` (no client reference found; the default applies).
+- Switch: `--responses-store-mib 0`.
+- Tests: `test-actual-responses`. There is no HTTP-level test.
+
+A bounded in-memory store (1024 entries, 64 MiB, 1 h idle) behind response chaining and compaction.
+`actual-http.cpp` also holds the routes of the `laya` entry, and `server-chat.cpp` the audio and video input
+items.
+
+```paths
+tools/server/actual-responses.cpp
+tools/server/actual-responses.h
+tools/server/actual-http.cpp
+tools/server/actual-http.h
+tools/server/server-chat.cpp
+tests/test-actual-responses.cpp
+```
+
+### `laya`: decision-model serving
+
+- Class: FEATURE
+- Client-facing: a GGUF with `general.architecture = laya` is served without a llama model load; the client reads
+  `decision_model` from `/props`.
+- Switch: none.
+- Tests: `test-tokenizer-toks-laya-*` covers the tokenizer. `test-actual-server-laya` is built but not registered
+  with CTest, and `tests/laya/check_parity.py` is run by hand.
+
+A converter, a self-contained ggml graph with its own CLI, and a separate route table in the server. Open
+question: upstream at the base commit serves decision models natively (`SERVER_TASK_TYPE_DECISION`, with a small
+laya test model). Whether this separate stack of about 2,200 lines is still needed was not established. The
+architecture tables in `llama-arch.cpp` also carry laya key and tensor names that nothing reads, and the
+allow-lists of the layer-input taps (`speculative-policy`).
+
+```paths
+tools/laya/
+tools/CMakeLists.txt
+tools/server/actual-laya.cpp
+tools/server/actual-laya.h
+conversion/laya.py
+conversion/__init__.py
+gguf-py/gguf/constants.py
+gguf-py/gguf/gguf_writer.py
+gguf-py/gguf/tensor_mapping.py
+src/llama-arch.cpp
+src/llama-arch.h
+tests/laya/README.md
+tests/laya/check_parity.py
+tests/laya/gen_fixtures.py
+tests/laya/requirements.txt
+tests/laya/golden/
+tests/test-actual-server-laya.cpp
+```
+
+### `prefill-budget`: prompt scheduling across slots
+
+- Class: SPEED
+- Hardware: any; applies to the server with several slots.
+- Switch: `--prefill-decode-cap` (default 0, no cap) and `--prefill-min-chunk`. Serving prompts oldest first
+  within the batch has no switch. No client reference was found for either flag.
+- Tests: `test-server-prefill-budget`.
+- Measurement in tree: none.
+
+Per step, pending prompts are served oldest request first under a token budget, and a prompt about to finish is
+batched ahead. The cap on prompt tokens while other slots decode is off unless the flag is given.
+
+```paths
+tools/server/server-prefill-budget.h
+tests/test-server-prefill-budget.cpp
+```
+
+### `prompt-cache`: prompt cache accounting and state checkpoints
+
+- Class: FIX
+- Offer upstream: yes for the failure handling; the staging path depends on this tree's allocator.
+- Client-facing: `llamacpp:prompt_cache_*` in `/metrics`, which the client reads.
+- Switch: none.
+- Tests: `test-server-task`, `test-state-save-load-exact`, `test-common-state-alloc`.
+
+A short state write is discarded instead of staying cached, a failed restore clears the sequence and drops the
+entry, accounting is byte-exact, prompts with media are not cached, and checkpoint buffers are huge-page aligned
+and prefaulted. A comment in `common/common.cpp` gives the reason for the last: about 0.4 GB/s into unbacked
+memory on GB10 against about 50 GB/s into resident huge pages. The header keeps I/O hooks that only tests use.
+
+```paths
+tools/server/server-slot-sched.cpp
+tools/server/server-slot-sched.h
+tests/test-server-task.cpp
+tests/test-state-save-load-exact.cpp
+tests/test-common-state-alloc.cpp
+```
+
+### `reasoning-effort`: reasoning effort clamp
+
+- Class: FEATURE
+- Client-facing: `reasoning_capabilities` in `/props`, which the client reports; requests with an effort the
+  template does not know are clamped to the nearest one it accepts.
+- Switch: none.
+- Tests: `test-actual-reasoning-effort-clamp`.
+
+Templates that raise on an unknown effort value turned a client's value into a failed request.
+
+```paths
+common/chat.cpp
+common/chat.h
+tests/test-actual-reasoning-effort-clamp.cpp
+```
+
+### `server-shared`: server and argument files shared by the entries above
+
+- Class: FEATURE
+- Client-facing: `--no-media-remote-fetch` (the client passes it) and the flags of the entries above.
+- Switch: none of their own.
+- Tests: those of the entries above; `--no-media-remote-fetch` is covered in `test-server-task`.
+
+Flag definitions and the server's main files, which carry hunks of `engine-contract`, `speculative-policy`,
+`fit-strict`, `responses-store`, `laya`, `prefill-budget`, `prompt-cache`, `reasoning-effort` and
+`parallel-sampling`. `--no-media-remote-fetch` is a privacy and SSRF gate that should be offered upstream.
+`tools/server/README.md` documents the MTP policy.
+
+```paths
+common/arg.cpp
+common/common.cpp
+common/common.h
+tools/server/server.cpp
+tools/server/server-context.cpp
+tools/server/server-context.h
+tools/server/server-task.cpp
+tools/server/server-task.h
+tools/server/server-common.cpp
+tools/server/server-common.h
+tools/server/README.md
+```
+
+## Fixes
+
+### `toks-tokenizer`: tokenization through toks
+
+- Class: FIX
+- Offer upstream: the cases where the native tokenizer differs from Hugging Face tokenizers should be reported;
+  the library itself is a separate project.
+- Switch: `ACI_TOKS=0` at run time, `-DACI_TOKS=OFF` at build time.
+- Tests: `test-tokenizer-toks-*`, including a control that loads the Qwen 3.8 vocab with the native tokenizer
+  and must fail.
+
+[toks](https://github.com/actual-computer/toks) is vendored under `vendor/toks` (Apache-2.0). Vocabularies whose
+fingerprint is on a verified list are encoded by it after a load-time check; everything else uses the native
+tokenizer. The reason is correctness: for example, the native tokenizer skips Qwen 3.8's NFC normalization.
+`llama-vocab.cpp` also strips whitespace left of `<mask>` for ModernBERT vocabularies.
+`ACI_TOKS_CORRUPT_GOLDEN` is a fault injector for tests in production code.
+
+```paths
+vendor/toks/
+src/llama-toks.cpp
+src/llama-toks.h
+src/llama-vocab.cpp
+src/CMakeLists.txt
+tests/test-tokenizer-toks.cpp
+tests/toks-coverage.cmake
+tests/toks-fixtures/
+tests/.gitattributes
+models/ggml-vocab-*.gguf
+```
+
+### `required-tool-grammar`: tool_choice=required allows nothing before the call
+
+- Class: FIX
+- Offer upstream: yes.
+- Switch: none.
+- Tests: `test-chat`, `test-chat-auto-parser`.
+
+With `tool_choice: required` the grammars let a model write content or reasoning first and then stop without
+calling a tool. The auto parser and seven template parsers now forbid that.
+
+```paths
+common/chat-auto-parser-generator.cpp
+common/parsers/*.cpp
+tests/test-chat.cpp
+tests/test-chat-auto-parser.cpp
+```
+
+### `rpc-message-cap`: size limit on RPC messages
+
+- Class: FIX
+- Offer upstream: yes.
+- Switch: none.
+- Tests: `test-rpc-message-cap`.
+
+The RPC server allocated whatever a 64-bit length prefix asked for. Messages above 256 MiB are refused, and the
+client splits large tensor uploads to stay below the limit. An upstream client that sends one larger message to a
+server from this tree is refused.
+
+```paths
+ggml/src/ggml-rpc/ggml-rpc.cpp
+tools/rpc/CMakeLists.txt
+tests/test-rpc-message-cap.cpp
+```
+
+### `video-frame-cap`: bounded video input
+
+- Class: FIX
+- Offer upstream: yes.
+- Switch: none.
+- Tests: `tools/server/tests/unit/test_vision_api.py` (skipped without ffmpeg).
+
+A video is sampled to at most 32 frames, and a missing stream duration falls back to the container's.
+
+```paths
+tools/mtmd/mtmd-helper.cpp
+tools/mtmd/mtmd-helper.h
+tools/mtmd/mtmd-helper-video-ffmpeg.cpp
+```
+
+### `converter-pinning`: pinned revisions and retries in the converter
+
+- Class: FIX
+- Offer upstream: yes.
+- Switch: `--remote-revision`.
+- Tests: `gguf-py/tests/test_utility.py`, `test-convert-hf-to-gguf-options`.
+
+`convert_hf_to_gguf.py --remote-revision` pins the Hugging Face revision for every remote read, and remote range
+reads retry on 429 and 5xx. Most of the changed lines in `gguf-py/gguf/utility.py` are a reformat that only
+widens the difference from upstream.
+
+```paths
+convert_hf_to_gguf.py
+conversion/base.py
+conversion/deepseek.py
+gguf-py/gguf/utility.py
+gguf-py/tests/test_utility.py
+tests/test-convert-hf-to-gguf-options.cmake
+```
+
+### `pinned-ui-assets`: pinned prebuilt web UI
+
+- Class: FIX
+- Offer upstream: as an option.
+- Switch: `HF_UI_VERSION` selects another build.
+- Tests: none.
+
+The build downloads the prebuilt web UI at a fixed version and checks its sha256, instead of following the latest
+build.
+
+```paths
+ui/apps/chat/CMakeLists.txt
+scripts/ui-assets.cmake
+```
+
+## Repository
+
+### `public-repo`: community files, CI and documents
+
+- Class: INFRA
+
+The README, the contribution and security documents, the pull request template, the public workflows, and the
+edits to upstream documents (the build guide's sections on this tree's kernels, link fixes, notes on pages that
+describe upstream's releases). Upstream's own workflows, actions, issue templates and CODEOWNERS are absent
+because they run on upstream's infrastructure.
+
+```paths
+README.md
+CONTRIBUTING.md
+SECURITY.md
+AGENTS.md
+CLAUDE.md
+CODEOWNERS
+.github/
+media/actual-cpp-cover.jpg
+docs/build.md
+docs/docker.md
+docs/install.md
+docs/release.md
+docs/autoparser.md
+docs/development/HOWTO-add-model.md
+grammars/README.md
+```
+
+### `build-and-test-wiring`: build options and test registration
+
+- Class: INFRA
+
+`tests/CMakeLists.txt` registers the tests of the entries above, and `tests/test-backend-ops.cpp` holds their
+cases and the route counters they check. The root `CMakeLists.txt` adds the `ACI_TOKS` option and a fix for
+configuring the `llama` app without the tools.
+`.gitattributes` keeps the pre-tokenizer references byte-exact on checkout. `.gitignore` has three entries with
+nothing to ignore (`/.continuation.md`, `local-sdk/`, `/actual-cpp-*.tar.gz/`).
+
+```paths
+CMakeLists.txt
+.gitattributes
+.gitignore
+tests/.gitignore
+tests/CMakeLists.txt
+tests/test-backend-ops.cpp
+```
+
+### `model-policy`: retired test models
+
+- Class: INFRA
+
+One family of small test models is not used in this tree. The server tests, examples and documents that named it
+were edited or removed, and `test-thread-safety`, which needed one of those models, is built but no longer run.
+This costs coverage: fourteen upstream server test files are absent. The remaining server tests pass against a
+public Gemma 4 E2B model (tools/server/tests/README.md).
+
+```paths
+tools/server/tests/README.md
+tools/server/tests/conftest.py
+tools/server/tests/utils.py
+tools/server/tests/unit/test_basic.py
+tools/server/tests/unit/test_chat_completion.py
+tools/server/tests/unit/test_compat_anthropic.py
+tools/server/tests/unit/test_compat_gcp.py
+tools/server/tests/unit/test_compat_oai_speech.py
+tools/server/tests/unit/test_compat_oai_transcription.py
+tools/server/tests/unit/test_completion.py
+tools/server/tests/unit/test_ctx_shift.py
+tools/server/tests/unit/test_ignore_eos.py
+tools/server/tests/unit/test_infill.py
+tools/server/tests/unit/test_kv_keep_only_active.py
+tools/server/tests/unit/test_lora.py
+tools/server/tests/unit/test_proxy.py
+tools/server/tests/unit/test_realtime.py
+tools/server/tests/unit/test_router.py
+tools/server/tests/unit/test_security.py
+tools/server/tests/unit/test_sleep.py
+tools/server/tests/unit/test_slot_save.py
+tools/server/tests/unit/test_speculative.py
+tools/server/tests/unit/test_template.py
+tools/server/tests/unit/test_tokenize.py
+tools/server/tests/unit/test_tool_call.py
+tools/server/tests/unit/test_vision_api.py
+tests/test-model-resolution.cpp
+docs/backend/ET.md
+docs/function-calling.md
+examples/convert-llama2c-to-ggml/README.md
+examples/eval-callback/CMakeLists.txt
+examples/llama.swiftui/llama.swiftui/Models/LlamaState.swift
+examples/llama.swiftui/llama.swiftui/UI/DownloadButton.swift
+ui/apps/chat/tests/unit/model-families.test.ts
+```
+
+### `fork-manifest`: this file and its check
+
+- Class: INFRA
+
+```paths
+FORK.md
+scripts/check_fork_manifest.py
+scripts/check-fork-manifest.sh
+scripts/fork-delta.sh
+scripts/tests/test_fork_manifest.py
+```
+
+## Unjustified
+
+These differ from upstream and no reason was found. Each is a candidate for deletion or for taking upstream's
+file back.
+
+### `whitespace-only`: model files that differ by one blank line
+
+- Class: UNJUSTIFIED
+
+Thirteen files under `src/models` differ from upstream only by a removed trailing blank line. No fork commit
+outside merges touches them. Restoring upstream's bytes removes them from the delta.
+
+```paths
+src/models/deepseek2ocr.cpp
+src/models/granite-moe.cpp
+src/models/hunyuan-dense.cpp
+src/models/jina-bert-v2.cpp
+src/models/jina-bert-v3.cpp
+src/models/lfm2moe.cpp
+src/models/llama-embed.cpp
+src/models/mamba2.cpp
+src/models/minicpm.cpp
+src/models/mistral4.cpp
+src/models/nomic-bert-moe.cpp
+src/models/nomic-bert.cpp
+src/models/phimoe.cpp
+```
+
+### `orphaned-files`: scripts and fixtures nothing refers to
+
+- Class: UNJUSTIFIED
+
+- `examples/model-conversion/scripts/utils/tensor-info.py`: upstream deleted this file; it survives here and
+  nothing refers to it.
+- `scripts/bench-metal-prefill-regress.sh`, `scripts/run-dspark-smoke.sh` and
+  `scripts/benchmark-upstream-comparison.sh`: no document, test or workflow in the public tree refers to them.
+- `tests/laya/demo_input.json`: nothing refers to it.
+
+Deleting them needs no other change.
+
+```paths
+examples/model-conversion/scripts/utils/tensor-info.py
+scripts/bench-metal-prefill-regress.sh
+scripts/run-dspark-smoke.sh
+scripts/benchmark-upstream-comparison.sh
+tests/laya/demo_input.json
+```
+
+### `dropped-upstream-tests`: upstream tests absent without a recorded reason
+
+- Class: UNJUSTIFIED
+
+- `tools/server/tests/unit/test_compat_oai_responses.py` is an empty file here; upstream's has 243 lines. Taking
+  it back means checking which cases the `responses-store` entry changes.
+- `test_cache_disk.py`, `test_metrics.py`, `test_service.py` and `tests/test-quantize-be.sh` exist upstream and
+  were dropped in an upstream merge without a stated reason. Some may use the retired test models; that is a
+  guess, not a recorded reason.
+
+```paths
+tools/server/tests/unit/test_compat_oai_responses.py
+tools/server/tests/unit/test_cache_disk.py
+tools/server/tests/unit/test_metrics.py
+tools/server/tests/unit/test_service.py
+tests/test-quantize-be.sh
+```
+
+### `unexplained-hunks`: small differences with no purpose found
+
+- Class: UNJUSTIFIED
+
+- `src/llama-model-loader.cpp`: an explicit instantiation of `get_key<bool>` for a string key that nothing calls.
+- `tools/server/server-http.cpp`: one added debug log line.
+
+Both files can take upstream's bytes back.
+
+```paths
+src/llama-model-loader.cpp
+tools/server/server-http.cpp
+```
