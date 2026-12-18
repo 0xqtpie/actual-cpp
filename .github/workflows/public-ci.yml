@@ -68,7 +68,7 @@ jobs:
       - name: Test
         shell: bash
         run: |
-          ctest --test-dir build --output-on-failure -L main -C Release --timeout 900 \
+          ctest --test-dir build --output-on-failure -L 'main|behavior' -LE 'model|python' -C Release --timeout 900 \
             -E '${{ matrix.ctest_exclude || '^test-tokenizers-ggml-vocabs$' }}'
 
   cuda-compile:
