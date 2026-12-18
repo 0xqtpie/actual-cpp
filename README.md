@@ -1,37 +1,20 @@
-<div align="center">
-
 # actual-cpp
 
-**The inference engine inside the [Actual](https://actual.inc) client: a fork of llama.cpp**
+[![CI](https://github.com/actual-computer/actual-cpp/actions/workflows/public-ci.yml/badge.svg?branch=master)](https://github.com/actual-computer/actual-cpp/actions/workflows/public-ci.yml) [![license](https://img.shields.io/badge/license-MIT-blue)](LICENSE) [![fork of llama.cpp](https://img.shields.io/badge/fork%20of-llama.cpp-blue)](https://github.com/ggml-org/llama.cpp) [![platforms](https://img.shields.io/badge/platforms-Metal%20%C2%B7%20CUDA%20%C2%B7%20ROCm%20%C2%B7%20CPU-blue)](docs/build.md)
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+![actual-cpp](media/actual-cpp-cover.jpg)
 
-[Build guide](docs/build.md) · [In Search of Perfection](https://actual.inc/blog/in-search-of-perfection) · [Upstream llama.cpp](https://github.com/ggml-org/llama.cpp) · [Contributing](CONTRIBUTING.md)
-
-</div>
-
----
+**The inference engine inside the [Actual](https://actual.inc) client.**
 
 actual-cpp is Actual Computer's fork of [llama.cpp](https://github.com/ggml-org/llama.cpp). It is the engine the Actual
-client runs on Macs, on machines like the DGX Spark, on consumer NVIDIA cards and on other hardware, and this
-repository is its public home. llama.cpp is one of the best pieces of open-source software ever created, and we build
-on it rather than around it: where upstream ships a better kernel we take it, and where our users' workloads need
-something upstream does not do yet, we write it.
+client runs on Macs, on the DGX Spark and on consumer NVIDIA cards. It tracks upstream: the history here keeps every
+llama.cpp commit with its original hash, so merges and cherry-picks work in both directions.
 
-The history here keeps every upstream llama.cpp commit with its original hash, so merges and cherry-picks work in
-both directions, and anything here that upstream wants, upstream can take.
+[Build guide](docs/build.md) · [In Search of Perfection](https://actual.inc/blog/in-search-of-perfection) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
 
-## What is upstream's, and what we add
+## What we add
 
-Most of what makes this engine fast is llama.cpp's work, not ours. The int8 tensor-core matrix multiplies that run
-quantized weights straight from GGUF blocks, the chunked Gated DeltaNet kernels for Qwen3.8's linear attention, MTP and
-the DFlash/DSpark drafters are all upstream's. We carry them and keep them current.
-
-Upstream also has few-row multiplies, which verify several draft tokens at once. On CUDA this tree currently runs its
-own version of that kernel (`ggml/src/ggml-cuda/mmq-few.cu`) and does not yet have upstream's newer variants of it
-for NVFP4, F8_E4M3, BF16 and HIP; those cases take the regular kernels.
-
-What this fork adds on top:
+On top of upstream llama.cpp:
 
 - **Prefill on the DGX Spark and RTX Blackwell.** Asynchronously pipelined int8 GEMMs specialized for Q4_K, read in
   place, and for Q8_0, after a one-time repack (`ggml/src/ggml-cuda/mmq-q4k-gemm.cu`, `mmq-soa-gemm.cu`).
@@ -48,6 +31,11 @@ What this fork adds on top:
   uses the native tokenizer.
 - **`actual-server`**, the fork's llama-server (see [tools/server/README-actual.md](tools/server/README-actual.md)): a
   bounded `/v1/responses` store and strict memory fitting (`--fit-strict`).
+
+Everything else is llama.cpp's, including the int8 tensor-core multiplies, the Gated DeltaNet kernels, MTP and the
+DFlash/DSpark drafters. One gap: on CUDA this tree runs its own few-row multiply (`ggml/src/ggml-cuda/mmq-few.cu`) and
+does not yet have upstream's newer variants of it for NVFP4, F8_E4M3, BF16 and HIP; those cases take the regular
+kernels.
 
 Measurements against upstream, with the conditions for every number, are in
 [In Search of Perfection](https://actual.inc/blog/in-search-of-perfection). `scripts/fork-delta.sh <upstream-ref>` lists
