@@ -821,6 +821,7 @@ static int server_run_instance(common_params & params, server_role & role, commo
 
     // Actual fork: laya decision models never load a llama context; they serve
     // from a dedicated route table (tools/server/actual-engine.cpp)
+    const bool aci_laya_probed = !params.model.path.empty();
     if (aci_laya_model_file(params.model.path.c_str())) {
         return aci_server_run_laya(params, ctx_http);
     }
@@ -925,6 +926,16 @@ static int server_run_instance(common_params & params, server_role & role, commo
             ctx_http.join();
             return 1;
         }
+    }
+
+    // Actual fork: with -hf / docker the laya check above ran before the path was known, and by now the
+    // routes of a llama model are registered and served
+    if (!aci_laya_probed && aci_laya_model_file(params.model.path.c_str())) {
+        SRV_ERR("%s: laya decision models are served from a local file only, pass it with -m\n", params.model.path.c_str());
+        notify_status(SERVER_MODEL_STATUS_UNLOADED, {{"exit_code", 1}});
+        clean_up();
+        ctx_http.join();
+        return 1;
     }
 
     // setup communication child --> router, or to the SSE clients

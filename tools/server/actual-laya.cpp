@@ -5,6 +5,9 @@
 #include "server-task.h"
 
 bool aci_laya_model_file(const char * path) {
+    if (path == nullptr || path[0] == '\0') {
+        return false; // -hf / docker: no local path yet
+    }
     gguf_init_params params {};
     params.no_alloc = true;
     gguf_context_ptr meta(gguf_init_from_file(path, params));

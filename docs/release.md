@@ -1,5 +1,7 @@
 # Release process
 
+> This page describes upstream llama.cpp's release process. actual-cpp does not publish its own releases yet.
+
 llama.cpp uses [semantic versioning](https://semver.org) (`MAJOR.MINOR.PATCH`).
 
 ## Version bump guidelines

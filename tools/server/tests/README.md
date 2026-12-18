@@ -18,12 +18,10 @@ To mitigate it, you can increase values in `n_predict`, `kv_size`.
 ```shell
 cd ../../..
 cmake -B build
-cmake --build build --target actual-server
+cmake --build build --target llama-server
 ```
 
-2. Start the test: `LLAMA_SERVER_BIN_PATH=../../../build/bin/actual-server ./tests.sh`
-
-The server binary is named `actual-server` in this tree. The tests still look for `llama-server` by default, so set `LLAMA_SERVER_BIN_PATH` as shown.
+2. Start the test: `./tests.sh`
 
 It's possible to override some scenario steps values with environment variables:
 
@@ -104,7 +102,7 @@ To run a single test:
 Hint: You can compile and run test in single command, useful for local development:
 
 ```shell
-cmake --build build -j --target actual-server && LLAMA_SERVER_BIN_PATH=$PWD/build/bin/actual-server ./tools/server/tests/tests.sh
+cmake --build build -j --target llama-server && ./tools/server/tests/tests.sh
 ```
 
 To see all available arguments, please refer to [pytest documentation](https://docs.pytest.org/en/stable/how-to/usage.html)

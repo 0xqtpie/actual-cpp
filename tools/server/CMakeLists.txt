@@ -95,6 +95,20 @@ install(TARGETS ${TARGET} RUNTIME)
 target_link_libraries(${TARGET} PRIVATE llama-server-impl)
 target_compile_features(${TARGET} PRIVATE cxx_std_17)
 
+# llama-server: upstream's name for the same executable, next to actual-server, so that upstream's docs,
+# scripts and server tests work unchanged. A symlink, or a copy on Windows.
+set(LLAMA_SERVER_ALIAS "$<TARGET_FILE_DIR:actual-server>/llama-server${CMAKE_EXECUTABLE_SUFFIX}")
+if (WIN32)
+    set(LLAMA_SERVER_ALIAS_CMD copy_if_different "$<TARGET_FILE:actual-server>" "${LLAMA_SERVER_ALIAS}")
+else()
+    set(LLAMA_SERVER_ALIAS_CMD create_symlink "$<TARGET_FILE_NAME:actual-server>" "${LLAMA_SERVER_ALIAS}")
+endif()
+add_custom_target(llama-server ALL
+    COMMAND ${CMAKE_COMMAND} -E ${LLAMA_SERVER_ALIAS_CMD}
+    VERBATIM)
+add_dependencies(llama-server actual-server)
+install(PROGRAMS "${LLAMA_SERVER_ALIAS}" TYPE BIN)
+
 # Actual fork: portable Linux engine bundles (set by the Actual client's SDK
 # build). The bundle is built on a newer distro than the
 # oldest one the Actual client supports (Ubuntu 22.04, glibc 2.35), so the

@@ -1,5 +1,7 @@
 # Install pre-built version of llama.cpp
 
+> This page describes upstream llama.cpp's pre-built packages. actual-cpp does not publish its own packages yet; to run this tree, [build it from source](build.md).
+
 | Install via | Windows | Mac  | Linux |
 |-------------|---------|------|-------|
 | conda-forge | ✅      | ✅   | ✅   |

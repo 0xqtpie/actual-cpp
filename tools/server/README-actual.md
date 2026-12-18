@@ -1,6 +1,7 @@
 # actual-server: the managed-engine contract
 
-`actual-server` is the fork's llama-server. The Actual client
+`actual-server` is the fork's llama-server. The build also provides it as
+`llama-server`, the same binary under upstream's name. The Actual client
 runs it as a managed child process and passes every inference request to it
 unchanged, so everything model-facing lives here: templates, sampling,
 grammar, tool parsing, reasoning, prompt caching, speculative decoding,

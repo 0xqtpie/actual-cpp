@@ -1,5 +1,7 @@
 # Docker
 
+> This page describes upstream llama.cpp's Docker images. actual-cpp does not publish its own images yet; to run this tree, [build it from source](build.md).
+
 ## Prerequisites
 * Docker must be installed and running on your system.
 * Create a folder to store big models & intermediate files (ex. /llama/models)
