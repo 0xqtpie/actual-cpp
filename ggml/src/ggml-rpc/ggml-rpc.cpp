@@ -494,9 +494,18 @@ static bool recv_msg(socket_ptr sock, void * msg, size_t msg_size) {
     return sock->recv_data(msg, msg_size);
 }
 
+// Fork delta: the largest message that is received into one buffer; recv_msg refuses a longer one. The length
+// prefix is checked before the buffer is sized. Tensor data does not need more:
+// SET_TENSOR is received in chunks and never passes through here, and the client splits SET_TENSOR_2D.
+static constexpr uint64_t GGML_RPC_MAX_MSG_SIZE = 256ull * 1024ull * 1024ull;
+
 static bool recv_msg(socket_ptr sock, std::vector<uint8_t> & input) {
     uint64_t size;
     if (!sock->recv_data(&size, sizeof(size))) {
+        return false;
+    }
+    if (size > GGML_RPC_MAX_MSG_SIZE || size > input.max_size()) {
+        LOG_ERROR("RPC message size %" PRIu64 " exceeds maximum allowed (%" PRIu64 ")\n", size, GGML_RPC_MAX_MSG_SIZE);
         return false;
     }
     try {
@@ -506,6 +515,9 @@ static bool recv_msg(socket_ptr sock, std::vector<uint8_t> & input) {
         return false;
     } catch (const std::bad_alloc &) {
         LOG_ERROR("Failed to allocate input buffer of size %" PRIu64 "\n", size);
+        return false;
+    } catch (const std::exception & e) {
+        LOG_ERROR("Exception allocating input buffer of size %" PRIu64 ": %s\n", size, e.what());
         return false;
     }
     return sock->recv_data(input.data(), size);
@@ -1067,13 +1079,26 @@ static void ggml_backend_rpc_buffer_set_tensor_2d(ggml_backend_buffer_t buffer, 
     ggml_backend_rpc_buffer_context * ctx = (ggml_backend_rpc_buffer_context *)buffer->context;
     LOG_DBG2("[%s] tensor: %s, offset: %zu, size: %s, n_copies: %zu, stride: %zu\n", __func__,
              rpc_log_format_tensor(tensor).c_str(), offset, rpc_log_format_size(size).c_str(), n_copies, stride_tensor);
-    // | rpc_msg_tensor_2d_req | data (size * n_copies bytes) |
-    rpc_writer writer(sizeof(rpc_msg_tensor_2d_req) + size*n_copies);
-    writer.write(rpc_msg_tensor_2d_req{ serialize_tensor(tensor), offset, size, n_copies, stride_tensor });
-    for (size_t i = 0; i < n_copies; i++) {
-        writer.write_bytes((const char *) data + i*stride_data, size);
+    // Fork delta: the server refuses a message above GGML_RPC_MAX_MSG_SIZE, so rows are sent in groups that fit, and
+    // a row that does not fit by itself goes through SET_TENSOR, which the server receives in chunks.
+    const size_t max_data = GGML_RPC_MAX_MSG_SIZE - sizeof(rpc_msg_tensor_2d_req);
+    if (size > max_data) {
+        for (size_t i = 0; i < n_copies; i++) {
+            ggml_backend_rpc_buffer_set_tensor(buffer, tensor, (const char *) data + i*stride_data, offset + i*stride_tensor, size);
+        }
+        return;
     }
-    ctx->dispatcher->send(RPC_CMD_SET_TENSOR_2D, writer.data(), writer.size(), nullptr, 0, nullptr, 0);
+    const size_t n_max = size == 0 ? n_copies : std::max<size_t>(1, max_data / size);
+    for (size_t first = 0; first < n_copies; first += n_max) {
+        const size_t n = std::min(n_max, n_copies - first);
+        // | rpc_msg_tensor_2d_req | data (size * n bytes) |
+        rpc_writer writer(sizeof(rpc_msg_tensor_2d_req) + size*n);
+        writer.write(rpc_msg_tensor_2d_req{ serialize_tensor(tensor), offset + first*stride_tensor, size, n, stride_tensor });
+        for (size_t i = first; i < first + n; i++) {
+            writer.write_bytes((const char *) data + i*stride_data, size);
+        }
+        ctx->dispatcher->send(RPC_CMD_SET_TENSOR_2D, writer.data(), writer.size(), nullptr, 0, nullptr, 0);
+    }
 }
 
 static void ggml_backend_rpc_buffer_get_tensor_2d(ggml_backend_buffer_t buffer, const ggml_tensor * tensor, void * data,
