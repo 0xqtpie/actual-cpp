@@ -1,12 +1,10 @@
-// The RPC server refuses a message whose length prefix is above its cap (256 MiB). The cap is
-// GGML_RPC_MAX_MSG_SIZE in ggml-rpc.cpp. Tensor data is sent in chunks and in groups of rows, so the cap does not
-// limit it.
+// The RPC server refuses a message whose length prefix is above its cap (256 MiB).
 //
 // The test runs a real RPC server on 127.0.0.1 with the CPU device and speaks the wire protocol over a TCP socket:
 //   [cmd: u8] [size: u64] [size bytes]
-// For each command that is received into one buffer it sends a prefix one byte above the cap and no data. A server
-// with the cap closes the connection at once. If the connection stays open instead, the test fails on its
-// receive timeout.
+// For each command that is received into one buffer it sends a prefix one byte above the cap and no data, and
+// expects the server to close the connection at once. If the connection stays open the test fails on its receive
+// timeout.
 
 #include "ggml.h"
 #include "ggml-backend.h"

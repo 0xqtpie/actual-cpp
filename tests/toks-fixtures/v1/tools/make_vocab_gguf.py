@@ -6,7 +6,7 @@ usage: make_vocab_gguf.py <model shard 1 .gguf> <out .gguf>
 import os
 import sys
 
-sys.path.insert(0, os.path.expanduser("~/aci-cpp-toks/gguf-py"))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "..", "gguf-py"))
 import gguf  # noqa: E402
 
 src, dst = sys.argv[1], sys.argv[2]

@@ -494,9 +494,9 @@ static bool recv_msg(socket_ptr sock, void * msg, size_t msg_size) {
     return sock->recv_data(msg, msg_size);
 }
 
-// Fork delta: the largest message that is received into one buffer; recv_msg refuses a longer one. The length
-// prefix is checked before the buffer is sized. Tensor data does not need more:
-// SET_TENSOR is received in chunks and never passes through here, and the client splits SET_TENSOR_2D.
+// Fork delta: the largest message that is received into one buffer; recv_msg refuses a longer one. Tensor data
+// does not need more: SET_TENSOR is received in chunks and never passes through here, and the client splits
+// SET_TENSOR_2D.
 static constexpr uint64_t GGML_RPC_MAX_MSG_SIZE = 256ull * 1024ull * 1024ull;
 
 static bool recv_msg(socket_ptr sock, std::vector<uint8_t> & input) {

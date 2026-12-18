@@ -22,7 +22,7 @@ git -C <toks checkout> archive <commit> include src LICENSE THIRD_PARTY_NOTICES.
 
 Then update the commit above and run the tokenizer tests (`ctest -R test-tokenizer`), including the toks challenge.
 
-## How aci-cpp uses it
+## How actual-cpp uses it
 
 `src/llama-toks.cpp` rebuilds a `tokenizer.json` from the GGUF's tokenizer metadata (vocab, merges, token types) plus a
 per-family template, loads it with `toks_load_mem_copy`, and checks it against the native tokenizer on fixed probe texts

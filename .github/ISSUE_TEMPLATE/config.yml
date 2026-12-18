@@ -1,11 +1,12 @@
-blank_issues_enabled: false
+# Issues are turned off in the public repository, so this only matters where they are on.
+blank_issues_enabled: true
 contact_links:
-  - name: Got an idea?
-    url: https://github.com/ggml-org/llama.cpp/discussions/categories/ideas
-    about: Pop it there. It may then become an enhancement ticket.
-  - name: Got a question?
-    url: https://github.com/ggml-org/llama.cpp/discussions/categories/q-a
-    about: Ask a question there!
-  - name: Want to contribute?
-    url: https://github.com/ggml-org/llama.cpp/wiki/contribute
-    about: Head to the contribution guide page of the wiki for areas you can help with
+  - name: Questions and proposals
+    url: https://github.com/actual-computer/actual-cpp/discussions
+    about: Issues are off in this repository. Ask questions and propose changes in Discussions.
+  - name: Report a security vulnerability
+    url: https://github.com/actual-computer/actual-cpp/security/advisories/new
+    about: Report vulnerabilities privately (Security tab, "Report a vulnerability"). See SECURITY.md.
+  - name: General llama.cpp bugs and features
+    url: https://github.com/ggml-org/llama.cpp/issues
+    about: Anything that is not specific to this fork belongs upstream.

@@ -12,7 +12,9 @@
 
 ## Reporting a vulnerability
 
-If you have found a security vulnerability in this project that falls inside the [covered topics](#covered-topics), please report it privately through a [GitHub security advisory](https://github.com/actual-computer/actual-cpp/security/advisories/new). **Do not disclose it in a public discussion or pull request.** This gives us time to fix it, including in the Actual client that ships this engine, before it is public.
+If you have found a security vulnerability in this project that falls inside the [covered topics](#covered-topics), report it with GitHub's private vulnerability reporting: open the **Security** tab of [actual-computer/actual-cpp](https://github.com/actual-computer/actual-cpp/security) and choose **Report a vulnerability** ([direct link](https://github.com/actual-computer/actual-cpp/security/advisories/new)). The report is visible only to you and the maintainers.
+
+**Never report a vulnerability in a public issue, discussion or pull request.** Private reporting gives us time to fix it, including in the Actual client that ships this engine, before it is public.
 
 Please give us at least 90 days before public disclosure. Vulnerabilities that also affect upstream llama.cpp should be reported to [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp/security) as well.
 
@@ -28,7 +30,7 @@ Maintainers reserve the right to close the report if these requirements are not 
 
 ### Covered Topics
 
-Only vulnerabilities that fall within these parts of the project are considered valid. For problems falling outside of this list, please report them as issues.
+Only vulnerabilities that fall within these parts of the project are considered valid. Problems outside this list are not handled as vulnerabilities: raise them in [Discussions](https://github.com/actual-computer/actual-cpp/discussions), or upstream in [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) when they are not specific to this fork.
 
 - `src/**/*`
 - `ggml/**/*`

@@ -12,7 +12,7 @@ import sys
 import time
 import unicodedata
 
-sys.path.insert(0, os.path.expanduser("~/aci-cpp-toks-families2/gguf-py"))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "..", "gguf-py"))
 import gguf  # noqa: E402
 from tokenizers import Tokenizer  # noqa: E402
 

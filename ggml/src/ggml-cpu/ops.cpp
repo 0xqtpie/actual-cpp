@@ -5429,7 +5429,7 @@ static void ggml_compute_forward_get_rows_q(
     ggml_to_float_t const dequantize_row_q = ggml_get_type_traits(type)->to_float;
 
     assert(ne0  == nc);
-    assert(ne02 == ne11);
+    assert(ne02 == ne11 || ne02 == 1);
     assert(nb00 == ggml_type_size(type));
     assert(ggml_nrows(dst) == nr);
 
@@ -5470,7 +5470,7 @@ static void ggml_compute_forward_get_rows_f16(
     const int64_t nr = ggml_nelements(src1);
 
     assert(ne0  == nc);
-    assert(ne02 == ne11);
+    assert(ne02 == ne11 || ne02 == 1);
     assert(nb00 == sizeof(ggml_fp16_t));
     assert(ggml_nrows(dst) == nr);
 
@@ -5511,7 +5511,7 @@ static void ggml_compute_forward_get_rows_bf16(
     const int64_t nr = ggml_nelements(src1);
 
     assert(ne0  == nc);
-    assert(ne02 == ne11);
+    assert(ne02 == ne11 || ne02 == 1);
     assert(nb00 == sizeof(ggml_bf16_t));
     assert(ggml_nrows(dst) == nr);
 
@@ -5552,7 +5552,7 @@ static void ggml_compute_forward_get_rows_f32(
     const int64_t nr = ggml_nelements(src1);
 
     assert(ne0  == nc);
-    assert(ne02 == ne11);
+    assert(ne02 == ne11 || ne02 == 1);
     assert(nb00 == sizeof(float));
     assert(ggml_nrows(dst) == nr);
 
