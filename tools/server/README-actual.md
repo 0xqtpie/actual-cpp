@@ -35,7 +35,6 @@ with the per-spawn API key in `LLAMA_API_KEY`. Fork flags:
 | `--parent-pid PID` | exit as soon as process PID exits (every mode, including `--rpc-serve`), so a crashed or SIGKILLed daemon never leaves the engine holding model memory |
 | `--responses-store-mib N` | size of the bounded `/v1/responses` store (default 64; 0 disables storing and chaining) |
 | `--rpc-serve PORT` (`--rpc-serve-cache-dir DIR`) | run as a ggml RPC worker for a cluster leader instead of serving HTTP |
-| `--rpc-topology hub\|ring` | RPC topology (ring only in builds with `ACI_RPC_RING`) |
 
 ## Readback
 

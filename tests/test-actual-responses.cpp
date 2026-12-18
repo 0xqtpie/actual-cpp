@@ -7,7 +7,7 @@
 #include <iostream>
 #include <string>
 
-using json = nlohmann::ordered_json;
+using json = common_json;
 
 static int failures = 0;
 

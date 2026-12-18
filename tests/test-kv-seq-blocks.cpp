@@ -74,10 +74,51 @@ static void set_tensor_data(struct ggml_tensor * tensor, void * userdata) {
     }
 }
 
+// writes arch-resolved GGUF keys into the fixture context, the test-side equivalent of llama_model_saver
+struct kv_writer {
+    struct gguf_context * gguf_ctx;
+    const llm_arch        arch;
+
+    kv_writer(enum llm_arch arch, struct gguf_context * gguf_ctx) : gguf_ctx(gguf_ctx), arch(arch) {}
+
+    void add_kv(enum llm_kv key, uint32_t     value) { gguf_set_val_u32 (gguf_ctx, llama_arch_kv_name(arch, key).c_str(), value); }
+    void add_kv(enum llm_kv key, int32_t      value) { gguf_set_val_i32 (gguf_ctx, llama_arch_kv_name(arch, key).c_str(), value); }
+    void add_kv(enum llm_kv key, uint64_t     value) { gguf_set_val_u64 (gguf_ctx, llama_arch_kv_name(arch, key).c_str(), value); }
+    void add_kv(enum llm_kv key, float        value) { gguf_set_val_f32 (gguf_ctx, llama_arch_kv_name(arch, key).c_str(), value); }
+    void add_kv(enum llm_kv key, bool         value) { gguf_set_val_bool(gguf_ctx, llama_arch_kv_name(arch, key).c_str(), value); }
+    void add_kv(enum llm_kv key, const char * value) { gguf_set_val_str (gguf_ctx, llama_arch_kv_name(arch, key).c_str(), value); }
+
+    template <typename T>
+    void add_kv(enum llm_kv key, const std::vector<T> & value) {
+        if (value.empty()) {
+            return;
+        }
+        if (std::is_same<T, uint32_t>::value) {
+            gguf_set_arr_data(gguf_ctx, llama_arch_kv_name(arch, key).c_str(), GGUF_TYPE_UINT32, value.data(), value.size());
+        } else if (std::is_same<T, int32_t>::value) {
+            gguf_set_arr_data(gguf_ctx, llama_arch_kv_name(arch, key).c_str(), GGUF_TYPE_INT32, value.data(), value.size());
+        } else if (std::is_same<T, uint64_t>::value) {
+            gguf_set_arr_data(gguf_ctx, llama_arch_kv_name(arch, key).c_str(), GGUF_TYPE_UINT64, value.data(), value.size());
+        } else if (std::is_same<T, float>::value) {
+            gguf_set_arr_data(gguf_ctx, llama_arch_kv_name(arch, key).c_str(), GGUF_TYPE_FLOAT32, value.data(), value.size());
+        } else {
+            GGML_ABORT("fatal error");
+        }
+    }
+
+    void add_kv(enum llm_kv key, const std::vector<std::string> & value) {
+        std::vector<const char *> tmp(value.size());
+        for (size_t i = 0; i < value.size(); ++i) {
+            tmp[i] = value[i].c_str();
+        }
+        gguf_set_arr_str(gguf_ctx, llama_arch_kv_name(arch, key).c_str(), tmp.data(), tmp.size());
+    }
+};
+
 // Same fixture hyperparameters test-llama-archs / test-rs-rollback-exact use.
 static gguf_context_ptr get_gguf_ctx(llm_arch arch, const uint32_t n_head, const uint32_t n_head_kv, const float f_max_alibi_bias) {
     gguf_context_ptr ret(gguf_init_empty());
-    llama_model_saver ms(arch, ret.get());
+    kv_writer ms(arch, ret.get());
 
     const uint32_t n_ctx   = 128;
     const uint32_t n_vocab = 128;
@@ -218,14 +259,13 @@ struct fixture {
 
     // n[s] tokens of each sequence, sequence 0 first; returns llama_decode's result
     int32_t decode(const std::vector<uint32_t> & n) {
-        llama_batch batch = llama_batch_init(1024, 0, 1);
+        common_batch batch(lctx.get());
         for (uint32_t s = 0; s < n_seq; ++s) {
             for (uint32_t i = 0; i < n[s]; ++i) {
-                common_batch_add(batch, (llama_token) ((s*31 + pos[s] + i) % 128), pos[s] + i, { (llama_seq_id) s }, false);
+                batch.add((llama_token) ((s*31 + pos[s] + i) % 128), pos[s] + i, (llama_seq_id) s, false);
             }
         }
-        const int32_t ret = llama_decode(lctx.get(), batch);
-        llama_batch_free(batch);
+        const int32_t ret = llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get());
         if (ret == 0) {
             for (uint32_t s = 0; s < n_seq; ++s) {
                 pos[s] += n[s];

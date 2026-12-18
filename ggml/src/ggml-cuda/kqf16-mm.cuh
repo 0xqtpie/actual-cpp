@@ -1,6 +1,12 @@
 #pragma once
 
-#include "common.cuh"
+#include "common-arch.cuh"
+#include "common-context.cuh"
+#include "common-fastdiv.cuh"
+#include "common-float.cuh"
+#include "common-launch.cuh"
+#include "common-math.cuh"
+#include "common-reduce.cuh"
 
 // Fused Q4_K / Q6_K -> f16 mma prefill GEMM (kqf16.cuh) for prefill batches (ggml_cuda_kqf16_min_ne11), on by default on GB10 (DGX Spark), where
 // it replaces MMQ's q8_1 activations, and on sm_120, where it replaces the dequant-to-f16 + cuBLAS route. GGML_CUDA_Q4K_F16_FUSED unset or empty means the default, "0", "off" or "false"

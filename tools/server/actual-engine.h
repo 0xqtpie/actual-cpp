@@ -1,5 +1,5 @@
 // Actual fork: actual-server engine wiring. Owns the fork-specific startup policy
-// (speculative decoding, RPC ring), the laya decision-model serving mode, the
+// (speculative decoding), the laya decision-model serving mode, the
 // /props "aci" object, the /metrics extension and the /v1/responses/compact
 // route. See tools/server/README-actual.md (managed-engines contract).
 
@@ -7,10 +7,11 @@
 
 #include "server-context.h"
 
-#include <nlohmann/json.hpp>
+#include "json.h"
+
 #include <string>
 
-using json = nlohmann::ordered_json;
+using json = common_json;
 
 struct common_params;
 
@@ -22,10 +23,6 @@ struct common_params;
 // retry when the load with it fails.
 bool aci_server_configure_speculative(
         common_params & params, std::string & dspark_status, common_params & fallback_params);
-
-// Register the RPC ring topology when --rpc-topology ring is requested
-// (hub peers are registered at --rpc parse time).
-bool aci_server_register_rpc_ring(const common_params & params, std::string & error);
 
 // Layers on accelerators after the fit, and how many a full offload places.
 // llama.cpp counts the output layer, so a full offload is n_layer + 1; a

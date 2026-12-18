@@ -4,16 +4,17 @@
 
 #pragma once
 
+#include "json.h"
+
 #include <cstdint>
 #include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
-#include <nlohmann/json.hpp>
 #include <string>
 #include <unordered_map>
 
-using json = nlohmann::ordered_json;
+using json = common_json;
 
 struct aci_responses_store_limits {
     size_t max_entries = 1024;

@@ -6,10 +6,6 @@
 #include "llama.h"
 #include "log.h"
 
-#ifdef GGML_USE_RPC
-#include "ggml-rpc.h"
-#endif
-
 #include <algorithm>
 #include <cstring>
 #include <limits>
@@ -190,18 +186,6 @@ bool aci_model_path_has_mtp_head(const std::string & path) {
 
     gguf_free(ctx);
     return has_mtp;
-}
-
-bool aci_model_path_layer_count(const std::string & path, uint32_t & n_layers) {
-    gguf_context_ptr ctx;
-    if (!aci_gguf_open(path, ctx)) {
-        return false;
-    }
-
-    std::string arch;
-    const bool ok = aci_gguf_get_string_kv(ctx.get(), "general.architecture", arch) &&
-                    aci_gguf_get_u32_kv(ctx.get(), arch + ".block_count", n_layers);
-    return ok;
 }
 
 bool aci_has_local_cuda_device() {
@@ -505,71 +489,6 @@ bool aci_configure_dspark(
     params.speculative.draft.n_min = 0;
     status = "enabled";
     return true;
-}
-
-// ---------------------------------------------------------------------------
-// RPC registration
-// ---------------------------------------------------------------------------
-
-static std::vector<std::string> aci_split_csv(const std::string & input) {
-    std::vector<std::string> out;
-    size_t start = 0;
-    while (start <= input.size()) {
-        const size_t comma = input.find(',', start);
-        std::string item = input.substr(start, comma == std::string::npos ? std::string::npos : comma - start);
-        item = string_strip(item);
-        if (!item.empty()) {
-            out.push_back(std::move(item));
-        }
-        if (comma == std::string::npos) {
-            break;
-        }
-        start = comma + 1;
-    }
-    return out;
-}
-
-bool aci_register_rpc_servers(const common_params & params, std::string & error) {
-    if (params.rpc_servers.empty()) {
-        return true;
-    }
-
-#ifdef GGML_USE_RPC
-    for (const auto & server : aci_split_csv(params.rpc_servers)) {
-        ggml_backend_reg_t reg = ggml_backend_rpc_add_server(server.c_str());
-        if (reg == nullptr) {
-            error = "failed to register RPC server: " + server;
-            return false;
-        }
-    }
-    return true;
-#else
-    (void) aci_split_csv;
-    error = "RPC backend not available; build with GGML_RPC=ON";
-    return false;
-#endif
-}
-
-bool aci_register_rpc_ring(const common_params & params, uint32_t n_layers, std::string & error) {
-    if (params.rpc_servers.empty() || params.rpc_topology != RPC_TOPOLOGY_RING) {
-        return true;
-    }
-
-#if defined(GGML_USE_RPC) && defined(ACI_RPC_RING)
-    if (!ggml_backend_rpc_init_ring(params.rpc_servers.c_str(), n_layers)) {
-        error = "failed to initialize RPC ring topology";
-        return false;
-    }
-    return true;
-#else
-    (void) n_layers;
-#  ifndef GGML_USE_RPC
-    error = "RPC ring topology requested but RPC backend is not available";
-#  else
-    error = "RPC ring topology requested but this build was compiled without ring support (rebuild with -DACI_RPC_RING=ON)";
-#  endif
-    return false;
-#endif
 }
 
 // ---------------------------------------------------------------------------

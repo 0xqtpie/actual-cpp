@@ -9,8 +9,9 @@
 //     the context state of the last committed token, and SWA layers with a
 //     block-uniform mask
 // and for --spec-draft-backend-sampling both on and off
-// (common_params_speculative_draft::backend_sampling; commit 3345a030e made the
-// block drafters always run CPU samplers, so both settings must behave the same).
+// (common_params_speculative_draft::backend_sampling; with it on, the block
+// drafters sample every block position on the backend and the draft context
+// needs n_outputs_max_per_seq = n_max + 1; both settings must behave the same).
 //
 // Fixture design (all weights are deterministic, no RNG in the accept path):
 //
@@ -65,7 +66,8 @@
 
 // fixture dimensions
 static constexpr uint32_t N_VOCAB  = 32;
-static constexpr uint32_t N_EMBD   = 32;
+// the DSpark markov head packs [token, n_cand, ids, probs] into a state row: 2 + 2*min(64, N_VOCAB) <= N_EMBD
+static constexpr uint32_t N_EMBD   = 128;
 static constexpr uint32_t N_LAYER  = 2;
 static constexpr uint32_t N_HEAD    = 4;
 static constexpr uint32_t N_FF      = 64;
@@ -126,6 +128,7 @@ static void set_tokenizer_kv(gguf_context * g) {
     gguf_set_val_str(g, "tokenizer.ggml.model", "llama");
     std::vector<std::string> tokens;
     std::vector<const char *> token_ptrs;
+    tokens.reserve(N_VOCAB); // token_ptrs points into the strings
     for (uint32_t i = 0; i < N_VOCAB; ++i) {
         tokens.push_back("t" + std::to_string(i));
         token_ptrs.push_back(tokens.back().c_str());
@@ -176,13 +179,15 @@ static void fill_target_tensor(struct ggml_tensor * tensor, void *) {
 
     if (name == "token_embd.weight") {
         // identity: embd(t) = one-hot(t) (row t, contiguous dim n_embd)
-        for (int64_t i = 0; i < N_EMBD; ++i) {
-            v[i * N_EMBD + i] = 1.0f;
+        const int64_t n_embd = tensor->ne[0];
+        for (int64_t i = 0; i < N_VOCAB; ++i) {
+            v[i * n_embd + i] = 1.0f;
         }
     } else if (name == "output.weight") {
         // logits[v] = output.weight[t, v]; row t holds f(t) = t + 1 (mod V)
+        const int64_t n_embd = tensor->ne[0];
         for (int64_t t = 0; t < N_VOCAB; ++t) {
-            v[((t + 1) % N_VOCAB) * N_EMBD + t] = 1.0f;
+            v[((t + 1) % N_VOCAB) * n_embd + t] = 1.0f;
         }
     } else if (name == "output_norm.weight" || name.find("attn_norm") != std::string::npos ||
                name.find("ffn_norm") != std::string::npos) {
@@ -312,7 +317,7 @@ static llama_model * load_draft_model(draft_mode mode, temp_file & file) {
         { "output_norm.weight",            { N_EMBD, 1, 1, 1 } },
     };
     if (!markov_ctx) {
-        defs.push_back({ "fc.weight",              { N_VOCAB, N_EMBD, 1, 1 } });
+        defs.push_back({ "fc.weight",              { N_EMBD, N_EMBD, 1, 1 } });
         defs.push_back({ "enc.output_norm.weight", { N_EMBD, 1, 1, 1 } });
     }
     for (uint32_t i = 0; i < N_LAYER; ++i) {
@@ -408,13 +413,17 @@ static llama_context * make_target_ctx(llama_model * model) {
     return llama_init_from_model(model, cparams);
 }
 
-static llama_context * make_draft_ctx(llama_model * model, llama_context * ctx_tgt) {
+static llama_context * make_draft_ctx(llama_model * model, llama_context * ctx_tgt, bool backend_sampling = false) {
     llama_context_params cparams = llama_context_default_params();
     cparams.n_ctx = N_CTX;
     cparams.n_batch = 128;
     cparams.n_ubatch = 128;
     cparams.n_seq_max = 1;
     cparams.n_outputs_max = 32; // the whole noise block decodes as outputs
+    if (backend_sampling) {
+        // one backend sampler chain per block position, as common_speculative sizes the draft context
+        cparams.n_outputs_max_per_seq = N_DRAFT + 1;
+    }
     cparams.n_threads = 4;
     cparams.n_threads_batch = 4;
     cparams.ctx_other = ctx_tgt; // share the target's token_embd / output
@@ -438,21 +447,22 @@ static std::vector<llama_token> plain_greedy(llama_model * model_tgt) {
 
     std::vector<llama_token> out;
 
-    llama_batch batch = llama_batch_init((int32_t) PROMPT.size(), 0, 1);
-    for (size_t i = 0; i < PROMPT.size(); ++i) {
-        common_batch_add(batch, PROMPT[i], (llama_pos) i, { 0 }, i + 1 == PROMPT.size());
+    {
+        common_batch batch(ctx);
+        for (size_t i = 0; i < PROMPT.size(); ++i) {
+            batch.add(PROMPT[i], (llama_pos) i, 0, i + 1 == PROMPT.size());
+        }
+        if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+            llama_free(ctx);
+            return {};
+        }
     }
-    if (llama_decode(ctx, batch) != 0) {
-        llama_batch_free(batch);
-        llama_free(ctx);
-        return {};
-    }
-    llama_batch_free(batch);
 
     llama_token t = argmax_logits(ctx, (int32_t) PROMPT.size() - 1);
     while ((int32_t) out.size() < (int32_t) N_GEN && t >= 0) {
         out.push_back(t);
-        if (llama_decode(ctx, llama_batch_get_one(&t, 1)) != 0) {
+        common_batch one = common_batch_get_one(ctx, &t, 1);
+        if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, one.get()) != 0) {
             llama_free(ctx);
             return {};
         }
@@ -481,11 +491,11 @@ static bool run_speculative(
         uint32_t seed,
         run_result & result) {
     llama_context * ctx_tgt = make_target_ctx(model_tgt);
-    llama_context * ctx_dft = ctx_tgt ? make_draft_ctx(model_dft, ctx_tgt) : nullptr;
+    llama_context * ctx_dft = ctx_tgt ? make_draft_ctx(model_dft, ctx_tgt, backend_sampling) : nullptr;
     if (ctx_tgt == nullptr || ctx_dft == nullptr) {
         fprintf(stderr, "failed to create contexts\n");
+        llama_free(ctx_dft); // the draft is a child of the target
         llama_free(ctx_tgt);
-        llama_free(ctx_dft);
         return false;
     }
 
@@ -501,8 +511,8 @@ static bool run_speculative(
     common_speculative * spec = common_speculative_init(spec_params, 1);
     if (spec == nullptr) {
         fprintf(stderr, "common_speculative_init failed\n");
+        llama_free(ctx_dft); // the draft is a child of the target
         llama_free(ctx_tgt);
-        llama_free(ctx_dft);
         return false;
     }
 
@@ -517,18 +527,17 @@ static bool run_speculative(
 
     // prompt prefill: full prompt on the target, KV injected into the draft
     {
-        llama_batch batch = llama_batch_init((int32_t) PROMPT.size(), 0, 1);
+        common_batch batch(ctx_tgt);
         for (size_t i = 0; i < PROMPT.size(); ++i) {
-            common_batch_add(batch, PROMPT[i], (llama_pos) i, { 0 }, i + 1 == PROMPT.size());
+            batch.add(PROMPT[i], (llama_pos) i, 0, i + 1 == PROMPT.size());
         }
-        const int rc = llama_decode(ctx_tgt, batch);
+        const int rc = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.get());
         const bool proc_ok = rc == 0 && common_speculative_process(spec, batch);
-        llama_batch_free(batch);
         if (!proc_ok) {
             fprintf(stderr, "prompt prefill failed (decode rc=%d)\n", rc);
             common_speculative_free(spec);
+            llama_free(ctx_dft); // the draft is a child of the target
             llama_free(ctx_tgt);
-            llama_free(ctx_dft);
             return false;
         }
     }
@@ -547,7 +556,7 @@ static bool run_speculative(
         common_speculative_get_draft_params(spec, 0) = {
             /* .drafting = */ true,
             /* .n_max    = */ (int32_t) N_DRAFT,
-            /* .n_past   = */ n_past,
+            /* .pos0     = */ n_past,
             /* .id_last  = */ id_last,
             /* .prompt   = */ &committed,
             /* .result   = */ &draft,
@@ -562,25 +571,24 @@ static bool run_speculative(
         if (!llama_memory_seq_rm(llama_get_memory(ctx_dft), 0, n_past, -1)) {
             fprintf(stderr, "draft KV rollback failed at n_past=%d\n", n_past);
             common_speculative_free(spec);
+            llama_free(ctx_dft); // the draft is a child of the target
             llama_free(ctx_tgt);
-            llama_free(ctx_dft);
             return false;
         }
 
         // verify: decode [id_last, draft...] on the target, inject into the draft
-        llama_batch batch = llama_batch_init(1 + N_DRAFT, 0, 1);
-        common_batch_add(batch, id_last, n_past, { 0 }, true);
+        common_batch batch(ctx_tgt);
+        batch.add(id_last, n_past, 0, true);
         for (size_t i = 0; i < draft.size(); ++i) {
-            common_batch_add(batch, draft[i], n_past + 1 + (llama_pos) i, { 0 }, true);
+            batch.add(draft[i], n_past + 1 + (llama_pos) i, 0, true);
         }
-        const int rc = llama_decode(ctx_tgt, batch);
+        const int rc = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.get());
         const bool proc_ok = rc == 0 && common_speculative_process(spec, batch);
-        llama_batch_free(batch);
         if (!proc_ok) {
             fprintf(stderr, "verify decode failed (rc=%d, draft=%zu)\n", rc, draft.size());
             common_speculative_free(spec);
+            llama_free(ctx_dft); // the draft is a child of the target
             llama_free(ctx_tgt);
-            llama_free(ctx_dft);
             return false;
         }
 
@@ -589,8 +597,8 @@ static bool run_speculative(
         if (ids.empty()) {
             fprintf(stderr, "speculative sampling produced no tokens\n");
             common_speculative_free(spec);
+            llama_free(ctx_dft); // the draft is a child of the target
             llama_free(ctx_tgt);
-            llama_free(ctx_dft);
             return false;
         }
 
@@ -612,8 +620,8 @@ static bool run_speculative(
             !llama_memory_seq_rm(llama_get_memory(ctx_dft), 0, n_past, -1)) {
             fprintf(stderr, "KV trim failed at n_past=%d\n", n_past);
             common_speculative_free(spec);
+            llama_free(ctx_dft); // the draft is a child of the target
             llama_free(ctx_tgt);
-            llama_free(ctx_dft);
             return false;
         }
     }
@@ -621,8 +629,8 @@ static bool run_speculative(
     result.tokens.resize(N_GEN);
 
     common_speculative_free(spec);
+    llama_free(ctx_dft); // the draft is a child of the target
     llama_free(ctx_tgt);
-    llama_free(ctx_dft);
     return true;
 }
 

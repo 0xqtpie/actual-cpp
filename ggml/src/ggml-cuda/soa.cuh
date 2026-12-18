@@ -33,7 +33,13 @@
 
 #pragma once
 
-#include "common.cuh"
+#include "common-arch.cuh"
+#include "common-context.cuh"
+#include "common-fastdiv.cuh"
+#include "common-float.cuh"
+#include "common-launch.cuh"
+#include "common-math.cuh"
+#include "common-reduce.cuh"
 
 // True when there is exactly one CUDA device, the build is CUDA (not HIP/MUSA) without forced
 // cuBLAS and has an sm_80+ image for it, and the device is GB10 (cc 1210) or sm_120 (cc 1200); on by
@@ -99,7 +105,7 @@ static __device__ __forceinline__ int soa_x_quant_block_sum(int8_t q) {
     int sum = q;
 #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
-        sum += __shfl_xor_sync(0xFFFFFFFFu, sum, offset, 32);
+        sum += ggml_cuda_shfl_xor(sum, offset, 32);
     }
     return sum;
 }

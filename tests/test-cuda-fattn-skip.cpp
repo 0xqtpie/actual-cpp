@@ -121,7 +121,7 @@ struct fa_graph {
         gf = ggml_new_graph(ctx);
         outs.push_back(ggml_flash_attn_ext(ctx, q0, k, v, m, 1.0f/16.0f, 0.0f, c.softcap));
         ggml_flash_attn_ext_add_sinks(outs.back(), s);
-        ggml_flash_attn_ext_set_prec(outs.back(), GGML_PREC_F32);
+        ggml_prec_set_acc(outs.back(), GGML_PREC_F32);
         ggml_build_forward_expand(gf, outs.back());
         if (c.kind == GRAPH_REWRITE) {
             // the copy is a view of m: the second reader gets the same mask tensor with new bytes
@@ -130,7 +130,7 @@ struct fa_graph {
         if (c.kind != GRAPH_SINGLE) {
             outs.push_back(ggml_flash_attn_ext(ctx, q1, k, v, m, 1.0f/16.0f, 0.0f, c.softcap));
             ggml_flash_attn_ext_add_sinks(outs.back(), s);
-            ggml_flash_attn_ext_set_prec(outs.back(), GGML_PREC_F32);
+            ggml_prec_set_acc(outs.back(), GGML_PREC_F32);
             ggml_build_forward_expand(gf, outs.back());
         }
         buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);

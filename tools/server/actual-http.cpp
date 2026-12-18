@@ -187,7 +187,7 @@ int aci_server_run_laya(common_params & params, server_http_context & ctx_http) 
             // one output string per next() call; the final call carries [DONE]
             auto chunks = std::make_shared<std::vector<std::string>>();
             for (const auto & payload : sse_events) {
-                const json event = json::parse(payload, nullptr, false);
+                const json event = json::parse_no_throw(payload);
                 if (responses && !event.is_discarded() && event.is_object() &&
                         event.contains("event") && event.contains("data")) {
                     chunks->push_back(string_format("event: %s\ndata: %s\n\n",
@@ -307,9 +307,7 @@ int aci_server_run_laya(common_params & params, server_http_context & ctx_http) 
     } catch (const std::exception & e) {
         SRV_ERR("failed to load laya model: %s\n", e.what());
         ctx_http.stop();
-        if (ctx_http.thread.joinable()) {
-            ctx_http.thread.join();
-        }
+        ctx_http.join();
         server_stream_session_manager_stop();
         return 1;
     }
@@ -318,7 +316,9 @@ int aci_server_run_laya(common_params & params, server_http_context & ctx_http) 
 
     ctx_http.is_ready.store(true);
     SRV_INF("%s", "model loaded\n");
-    SRV_INF("listening on %s\n", ctx_http.listening_address.c_str());
+    for (const auto & address : ctx_http.listening_addresses) {
+        SRV_INF("listening on %s\n", address.c_str());
+    }
 
     // clean shutdown on SIGINT / SIGTERM (console Ctrl+C on Windows), the
     // same registration server.cpp uses for the llama serving mode
@@ -348,9 +348,7 @@ int aci_server_run_laya(common_params & params, server_http_context & ctx_http) 
     SetConsoleCtrlHandler(reinterpret_cast<PHANDLER_ROUTINE>(console_ctrl_handler), true);
 #endif
 
-    if (ctx_http.thread.joinable()) {
-        ctx_http.thread.join(); // keep the main thread alive until shutdown
-    }
+    ctx_http.join(); // keep the main thread alive until shutdown
 
     server_stream_session_manager_stop();
     SRV_INF("%s: cleaning up before exit...\n", __func__);

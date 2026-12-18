@@ -1,6 +1,12 @@
 #pragma once
 
-#include "common.cuh"
+#include "common-arch.cuh"
+#include "common-context.cuh"
+#include "common-fastdiv.cuh"
+#include "common-float.cuh"
+#include "common-launch.cuh"
+#include "common-math.cuh"
+#include "common-reduce.cuh"
 
 // int8 mma.sync Q4_K prefill GEMM (default on GB10 and sm_120, GGML_CUDA_Q4K_SOA=0 disables it; see mmq-q4k-gemm.cu).
 // Reads the GGUF Q4_K bytes in place: 144-B superblocks are 16-B aligned, so no repack exists.

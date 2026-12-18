@@ -39,7 +39,7 @@ static tokens_by_step generate(llama_model * model, const common_params_sampling
     for (int s = 0; s < N_SEQ; ++s) {
         common_params_sampling p = sparams;
         p.seed = 1000 + s;
-        smpl.emplace_back(common_sampler_init(model, p, cparams.n_ctx));
+        smpl.emplace_back(common_sampler_init(model, p));
         if (backend == BACKEND_CHAIN) {
             llama_set_sampler(ctx.get(), s, common_sampler_get(smpl.back().get()));
         }
@@ -47,7 +47,7 @@ static tokens_by_step generate(llama_model * model, const common_params_sampling
 
     const llama_vocab * vocab = llama_model_get_vocab(model);
 
-    llama_batch batch = llama_batch_init(512, 0, 1);
+    common_batch batch(ctx.get());
     std::vector<int> out_idx(N_SEQ);
     std::vector<llama_pos> pos(N_SEQ, 0);
 
@@ -55,14 +55,14 @@ static tokens_by_step generate(llama_model * model, const common_params_sampling
         const std::string prompt = "Story " + std::to_string(s) + ": once upon a time, in a city by the sea, there lived";
         const auto toks = common_tokenize(vocab, prompt, true, false);
         for (size_t i = 0; i < toks.size(); ++i) {
-            common_batch_add(batch, toks[i], pos[s]++, { s }, i + 1 == toks.size());
+            batch.add(toks[i], pos[s]++, s, i + 1 == toks.size());
         }
-        out_idx[s] = batch.n_tokens - 1;
+        out_idx[s] = batch.size() - 1;
     }
 
     tokens_by_step result;
     for (int step = 0; step < N_STEPS; ++step) {
-        if (llama_decode(ctx.get(), batch) != 0) {
+        if (llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
             fprintf(stderr, "decode failed at step %d\n", step);
             exit(EXIT_FAILURE);
         }
@@ -82,17 +82,15 @@ static tokens_by_step generate(llama_model * model, const common_params_sampling
             }
         }
 
-        common_batch_clear(batch);
+        batch.clear();
         std::vector<llama_token> ids(N_SEQ);
         for (int s = 0; s < N_SEQ; ++s) {
             ids[s] = jobs[s].result.at(0);
-            common_batch_add(batch, ids[s], pos[s]++, { s }, true);
+            batch.add(ids[s], pos[s]++, s, true);
             out_idx[s] = s;
         }
         result.push_back(ids);
     }
-
-    llama_batch_free(batch);
 
     return result;
 }
@@ -125,7 +123,7 @@ static tokens_by_seq generate_draft(llama_model * model, const common_params_sam
     for (int s = 0; s < N_SEQ; ++s) {
         common_params_sampling p = sparams;
         p.seed = 2000 + s;
-        smpl.emplace_back(common_sampler_init(model, p, cparams.n_ctx));
+        smpl.emplace_back(common_sampler_init(model, p));
         const std::string prompt = "Story " + std::to_string(s) + ": once upon a time, in a city by the sea, there lived";
         hist[s] = common_tokenize(vocab, prompt, true, false);
     }
@@ -138,11 +136,11 @@ static tokens_by_seq generate_draft(llama_model * model, const common_params_sam
     }();
 
     tokens_by_seq result(N_SEQ);
-    llama_batch batch = llama_batch_init(cparams.n_batch, 0, 1);
+    common_batch batch(ctx.get());
 
     for (int round = 0; round < N_ROUNDS; ++round) {
         llama_memory_clear(llama_get_memory(ctx.get()), true);
-        common_batch_clear(batch);
+        batch.clear();
 
         std::vector<common_sampler_job> jobs(N_SEQ);
         std::vector<common_sampler_ptr> save(N_SEQ);
@@ -159,19 +157,19 @@ static tokens_by_seq generate_draft(llama_model * model, const common_params_sam
             for (size_t i = 0; i < hist[s].size(); ++i) {
                 const bool last = i + 1 == hist[s].size();
                 if (last) {
-                    jobs[s].idxs.push_back(batch.n_tokens);
+                    jobs[s].idxs.push_back(batch.size());
                 }
-                common_batch_add(batch, hist[s][i], pos++, { s }, last);
+                batch.add(hist[s][i], pos++, s, last);
             }
             for (const llama_token t : jobs[s].draft) {
-                jobs[s].idxs.push_back(batch.n_tokens);
-                common_batch_add(batch, t, pos++, { s }, true);
+                jobs[s].idxs.push_back(batch.size());
+                batch.add(t, pos++, s, true);
             }
             jobs[s].smpl      = smpl[s].get();
             jobs[s].smpl_save = &save[s];
         }
 
-        if (llama_decode(ctx.get(), batch) != 0) {
+        if (llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
             fprintf(stderr, "decode failed at round %d\n", round);
             exit(EXIT_FAILURE);
         }
@@ -203,8 +201,6 @@ static tokens_by_seq generate_draft(llama_model * model, const common_params_sam
             result[s].push_back(-1);
         }
     }
-
-    llama_batch_free(batch);
 
     return result;
 }

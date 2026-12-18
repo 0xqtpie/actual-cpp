@@ -33,7 +33,8 @@ void llama_model_inkling2_loop::load_arch_hparams(llama_model_loader & ml) {
         hparams.n_head_arr[il]        = hparams.n_head_arr[p];
         hparams.n_head_kv_arr[il]     = hparams.n_head_kv_arr[p];
         hparams.n_ff_arr[il]          = hparams.n_ff_arr[p];
-        n_ff_exp_arr[il]              = n_ff_exp_arr[p];
+        hparams.n_ff_exp_arr[il]      = hparams.n_ff_exp_arr[p];
+        hparams.n_expert_used_arr[il] = hparams.n_expert_used_arr[p];
         hparams.is_swa_impl[il]       = hparams.is_swa_impl[p];
         hparams.is_recr_impl[il]      = hparams.is_recr_impl[p];
     }
@@ -52,7 +53,7 @@ void llama_model_inkling2_loop::load_arch_tensors(llama_model_loader & ml) {
     for (uint32_t il = core_start; il < core_end; ++il) {
         auto & l = loop_layers[il - core_start];
         // the q, k, v and ffn message queries
-        l.msg_query = create_tensor(tn(LLM_TENSOR_LOOP_MSG_QUERY, "weight", il), {n_embd, LOOP_CTRL_COUNT}, 0);
+        l.msg_query = create_tensor(tn(LLM_TENSOR_LOOP_MSG_QUERY, "weight", il), {n_embd, LOOP_CTRL_COUNT}, TENSOR_NO_SCALE);
         for (int c = 0; c < LOOP_CTRL_COUNT; ++c) {
             l.ctrl_down[c]   = create_tensor(tn(down[c],   "weight", il), {2*n_embd, rank}, 0);
             l.ctrl_gain[c]   = create_tensor(tn(gain[c],   "weight", il), {rank, n_embd}, 0);
@@ -69,10 +70,10 @@ void llama_model_inkling2_loop::post_arch_tensors(llama_model_loader &) {
 }
 
 std::unique_ptr<llm_graph_context> llama_model_inkling2_loop::build_arch_graph(const llm_graph_params & params) const {
-    return std::make_unique<graph>(*this, params);
+    return std::make_unique<graph>(params);
 }
 
-llama_model_inkling2_loop::graph::graph(const llama_model & model, const llm_graph_params & params) : llama_model_inkling2::graph(model, params, no_build{}) {
+llama_model_inkling2_loop::graph::graph(const llm_graph_params & params) : llama_model_inkling2::graph(params, no_build{}) {
     const auto & m = static_cast<const llama_model_inkling2_loop &>(model);
     const int start = m.core_start;
     const int end   = m.core_end;

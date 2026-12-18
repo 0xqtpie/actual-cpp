@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common.h"
+#include "json.h"
 #include "laya-decision.h"
 
 #include <functional>

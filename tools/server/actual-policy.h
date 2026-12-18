@@ -1,5 +1,5 @@
 // Actual fork: engine-side policy shared by actual-server startup, /props and
-// /metrics: the MTP / DSpark / DFlash / RPC-ring rules.
+// /metrics: the MTP / DSpark / DFlash rules.
 
 #pragma once
 
@@ -10,9 +10,6 @@
 // True when the GGUF carries an embedded MTP head (a *.nextn_predict_layers
 // metadata key with a positive value).
 bool aci_model_path_has_mtp_head(const std::string & path);
-
-// general.architecture + *.block_count of a GGUF, for RPC ring layer mapping.
-bool aci_model_path_layer_count(const std::string & path, uint32_t & n_layers);
 
 // True when a CUDA backend device is registered locally.
 bool aci_has_local_cuda_device();
@@ -35,11 +32,6 @@ bool aci_configure_dspark(
         const std::string & draft_path,
         bool has_local_cuda_device,
         std::string & status);
-
-// Hub registration is done at --rpc parse time; the ring topology needs the
-// model layer count and must be registered before the model load.
-bool aci_register_rpc_servers(const common_params & params, std::string & error);
-bool aci_register_rpc_ring(const common_params & params, uint32_t n_layers, std::string & error);
 
 // "dspark" | "dflash" | "mtp" | "none" for /props, from the final parameters
 // and the DSpark activation status.

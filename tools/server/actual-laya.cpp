@@ -1,8 +1,8 @@
 #include "actual-laya.h"
 #include "gguf.h"
 #include "ggml-cpp.h"
-#include "oaicompat.h"
 #include "server-common.h"
+#include "server-task.h"
 
 bool aci_laya_model_file(const char * path) {
     gguf_init_params params {};
@@ -59,9 +59,9 @@ common_json aci_laya::chat(const common_json & body,
     const bool responses = body.value("__aci_response_format", "") == "responses";
     const auto text = aci_laya_request_text(body, responses);
     if (text.size() > 65536) throw std::invalid_argument("Laya input exceeds 64 KiB");
-    const auto request = common_json::parse(text);
+    const auto request = laya_json::parse(text);
     laya_validate_request(request);
-    common_json result;
+    laya_json result;
     {
         std::lock_guard<std::mutex> lock(mutex);
         if (should_stop()) return {{"error", "aborted"}};
@@ -70,48 +70,47 @@ common_json aci_laya::chat(const common_json & body,
     if (should_stop()) return {{"error", "aborted"}};
     common_chat_msg message;
     message.role = "assistant";
-    message.content = common_json{{"answers", result["answers"]}}.dump();
-    const common_oaicompat_usage usage {result["input_tokens"].get<int>(), 0, 0};
+    message.content = laya_json{{"answers", result["answers"]}}.dump();
     const auto name = body.value("model", std::string("laya-multilingual"));
-    const auto id = std::string(responses ? "resp_" : "chatcmpl-") + random_string();
-    const auto created = std::time(nullptr);
+    // the answer is one complete message: format it with the server's own result builders
+    server_task_result_cmpl_final final;
+    final.index                 = 0;
+    final.stream                = on_event != nullptr;
+    final.include_usage         = body.contains("stream_options") && body["stream_options"].is_object() &&
+                                  body["stream_options"].value("include_usage", false);
+    final.truncated             = false;
+    final.n_decoded             = 0;
+    final.n_prompt_tokens       = result["input_tokens"].get<int>();
+    final.n_prompt_tokens_cache = 0;
+    final.n_tokens_cached       = 0;
+    final.has_new_line          = false;
+    final.stop                  = STOP_TYPE_EOS;
+    final.post_sampling_probs   = false;
+    final.oaicompat_model       = name;
+    final.oaicompat_cmpl_id     = "chatcmpl-" + random_string();
+    final.oaicompat_msg         = message;
+    final.oai_resp_id           = "resp_" + random_string();
+    final.oai_resp_message_id   = "msg_" + random_string();
     if (!on_event) {
-        if (responses) {
-            common_oaicompat_responses_params params;
-            params.id = id; params.model = name; params.created = created; params.usage = usage;
-            return common_oaicompat_build_responses_response(params, message, random_string);
-        }
-        common_oaicompat_chat_completion_params params;
-        params.id = id; params.model = name; params.created = created; params.usage = usage;
-        return common_oaicompat_build_chat_completion(params, message);
+        return responses ? final.to_json_oaicompat_resp() : final.to_json_oaicompat_chat();
     }
-    const auto emit = [&](const common_json & event) {
-        if (should_stop()) return false;
-        const auto payload = event.dump();
-        return on_event(payload);
-    };
-    if (responses) {
-        common_oaicompat_response_stream_state state;
-        state.model = name; state.response_id = id; state.created = created;
-        state.message_id = "msg_" + random_string();
-        state.reasoning_id = "rs_" + random_string();
-        common_chat_msg_diff diff;
-        diff.content_delta = message.content;
-        for (const auto & event : common_oaicompat_build_response_partial_events(state, 1, {diff})) {
-            if (!emit(event)) return {{"error", "aborted"}};
-        }
-        for (const auto & event : common_oaicompat_build_response_final_events(state, message, usage)) {
-            if (!emit(event)) return {{"error", "aborted"}};
-        }
-    } else {
-        common_oaicompat_chat_stream_state state;
-        state.id = id; state.model = name; state.created = created;
-        if (!emit(common_oaicompat_build_chat_stream_chunk(state, {{"role", "assistant"}, {"content", message.content}}, nullptr)) ||
-                !emit(common_oaicompat_build_chat_stream_chunk(state, common_json::object(), "stop"))) return {{"error", "aborted"}};
-        if (body.contains("stream_options") && body["stream_options"].is_object() &&
-                body["stream_options"].value("include_usage", false) &&
-                !emit(common_oaicompat_build_chat_stream_usage_chunk(state, common_oaicompat_usage_json_chat(usage)))) {
-            return {{"error", "aborted"}};
+    server_task_result_cmpl_partial partial;
+    partial.index                 = 0;
+    partial.n_decoded             = 1;
+    partial.n_prompt_tokens       = final.n_prompt_tokens;
+    partial.n_prompt_tokens_cache = 0;
+    partial.post_sampling_probs   = false;
+    partial.oaicompat_model       = name;
+    partial.oaicompat_cmpl_id     = final.oaicompat_cmpl_id;
+    partial.oai_resp_id           = final.oai_resp_id;
+    partial.oai_resp_message_id   = final.oai_resp_message_id;
+    partial.oaicompat_msg_diffs.emplace_back();
+    partial.oaicompat_msg_diffs.back().content_delta = message.content;
+    const common_json head = responses ? partial.to_json_oaicompat_resp() : partial.to_json_oaicompat_chat();
+    const common_json tail = responses ? final.to_json_oaicompat_resp_stream() : final.to_json_oaicompat_chat_stream();
+    for (const auto * events : {&head, &tail}) {
+        for (const auto & event : *events) {
+            if (should_stop() || !on_event(event.dump())) return {{"error", "aborted"}};
         }
     }
     return {{"ok", true}};

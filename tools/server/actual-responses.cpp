@@ -155,7 +155,7 @@ struct aci_responses_expand_budget {
 // Estimate serialized JSON byte size without allocating a dumped string; stops early once over limit.
 static size_t aci_responses_estimate_json_bytes(const json & value, size_t limit) {
     if (value.is_string()) {
-        return value.get_ref<const std::string &>().size() + 2;
+        return value.get<std::string>().size() + 2;
     }
     if (value.is_array()) {
         size_t total = 2;
@@ -223,12 +223,12 @@ static bool aci_responses_resolve_items(
                 error = "compaction item requires a string 'encrypted_content'";
                 return false;
             }
-            const std::string & encrypted = item.at("encrypted_content").get_ref<const std::string &>();
+            const std::string encrypted = item.at("encrypted_content").get<std::string>();
             if (encrypted.size() > budget.max_bytes - budget.bytes_used) {
                 error = "Expanded input exceeds maximum size limit";
                 return false;
             }
-            const json decoded = json::parse(encrypted, nullptr, false);
+            const json decoded = json::parse_no_throw(encrypted);
             if (decoded.is_discarded() || !decoded.is_object() ||
                     !decoded.contains("input") || !decoded.at("input").is_array()) {
                 error = "compaction item 'encrypted_content' is not decodable";
@@ -238,7 +238,9 @@ static bool aci_responses_resolve_items(
             if (!aci_responses_resolve_items(decoded.at("input"), ids, expanded, budget, depth + 1, error)) {
                 return false;
             }
-            out.insert(out.end(), expanded.begin(), expanded.end());
+            if (expanded.is_array()) {
+                out.insert(expanded);
+            }
             continue;
         }
 
@@ -316,7 +318,9 @@ bool aci_responses_expand_request(
             aci_responses_collect_ids(prev_input, ids);
             aci_responses_collect_ids(prev_output, ids);
             chain = prev_input;
-            chain.insert(chain.end(), prev_output.begin(), prev_output.end());
+            if (prev_output.is_array()) {
+                chain.insert(prev_output);
+            }
         }
     }
 
@@ -337,7 +341,9 @@ bool aci_responses_expand_request(
     }
 
     expanded_input = chain;
-    expanded_input.insert(expanded_input.end(), new_items.begin(), new_items.end());
+    if (new_items.is_array()) {
+        expanded_input.insert(new_items);
+    }
 
     out = body;
     out.erase("previous_response_id");

@@ -120,10 +120,51 @@ static void set_tensor_data(struct ggml_tensor * tensor, void * userdata) {
     }
 }
 
+// writes arch-resolved GGUF keys into the fixture context, the test-side equivalent of llama_model_saver
+struct kv_writer {
+    struct gguf_context * gguf_ctx;
+    const llm_arch        arch;
+
+    kv_writer(enum llm_arch arch, struct gguf_context * gguf_ctx) : gguf_ctx(gguf_ctx), arch(arch) {}
+
+    void add_kv(enum llm_kv key, uint32_t     value) { gguf_set_val_u32 (gguf_ctx, llama_arch_kv_name(arch, key).c_str(), value); }
+    void add_kv(enum llm_kv key, int32_t      value) { gguf_set_val_i32 (gguf_ctx, llama_arch_kv_name(arch, key).c_str(), value); }
+    void add_kv(enum llm_kv key, uint64_t     value) { gguf_set_val_u64 (gguf_ctx, llama_arch_kv_name(arch, key).c_str(), value); }
+    void add_kv(enum llm_kv key, float        value) { gguf_set_val_f32 (gguf_ctx, llama_arch_kv_name(arch, key).c_str(), value); }
+    void add_kv(enum llm_kv key, bool         value) { gguf_set_val_bool(gguf_ctx, llama_arch_kv_name(arch, key).c_str(), value); }
+    void add_kv(enum llm_kv key, const char * value) { gguf_set_val_str (gguf_ctx, llama_arch_kv_name(arch, key).c_str(), value); }
+
+    template <typename T>
+    void add_kv(enum llm_kv key, const std::vector<T> & value) {
+        if (value.empty()) {
+            return;
+        }
+        if (std::is_same<T, uint32_t>::value) {
+            gguf_set_arr_data(gguf_ctx, llama_arch_kv_name(arch, key).c_str(), GGUF_TYPE_UINT32, value.data(), value.size());
+        } else if (std::is_same<T, int32_t>::value) {
+            gguf_set_arr_data(gguf_ctx, llama_arch_kv_name(arch, key).c_str(), GGUF_TYPE_INT32, value.data(), value.size());
+        } else if (std::is_same<T, uint64_t>::value) {
+            gguf_set_arr_data(gguf_ctx, llama_arch_kv_name(arch, key).c_str(), GGUF_TYPE_UINT64, value.data(), value.size());
+        } else if (std::is_same<T, float>::value) {
+            gguf_set_arr_data(gguf_ctx, llama_arch_kv_name(arch, key).c_str(), GGUF_TYPE_FLOAT32, value.data(), value.size());
+        } else {
+            GGML_ABORT("fatal error");
+        }
+    }
+
+    void add_kv(enum llm_kv key, const std::vector<std::string> & value) {
+        std::vector<const char *> tmp(value.size());
+        for (size_t i = 0; i < value.size(); ++i) {
+            tmp[i] = value[i].c_str();
+        }
+        gguf_set_arr_str(gguf_ctx, llama_arch_kv_name(arch, key).c_str(), tmp.data(), tmp.size());
+    }
+};
+
 // Same fixture hyperparameters test-llama-archs uses (tests/test-llama-archs.cpp get_gguf_ctx).
 static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe) {
     gguf_context_ptr ret(gguf_init_empty());
-    llama_model_saver ms(arch, ret.get());
+    kv_writer ms(arch, ret.get());
     const uint32_t n_ctx = 128;
 
     uint32_t n_vocab = 128;
@@ -396,10 +437,9 @@ static std::vector<uint8_t> dump_state(llama_context * ctx, llama_seq_id seq) {
 }
 
 static void decode_one(llama_context * ctx, const llama_token tok, const llama_pos pos) {
-    llama_batch batch = llama_batch_init(1, 0, 1);
-    common_batch_add(batch, tok, pos, { 0 }, false);
-    const bool ok = llama_decode(ctx, batch) == 0;
-    llama_batch_free(batch);
+    common_batch batch(ctx);
+    batch.add(tok, pos, 0, false);
+    const bool ok = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0;
     if (!ok) {
         throw std::runtime_error("decode failed at pos " + std::to_string(pos));
     }
@@ -428,13 +468,11 @@ static void state_f32_diff(const std::vector<uint8_t> & a, const std::vector<uin
 // Batch-decode n tokens taken from toks[start .. start+n) at positions start .. start+n-1.
 static void decode_batch_at(llama_context * ctx, const std::vector<llama_token> & toks,
         const uint32_t start, const uint32_t n) {
-    llama_batch batch = llama_batch_init(n, 0, 1);
+    common_batch batch(ctx);
     for (uint32_t k = 0; k < n; ++k) {
-        common_batch_add(batch, toks[start + k], (llama_pos) (start + k), { 0 }, false);
+        batch.add(toks[start + k], (llama_pos) (start + k), 0, false);
     }
-    batch.n_tokens = (int32_t) n;
-    const bool ok = llama_decode(ctx, batch) == 0;
-    llama_batch_free(batch);
+    const bool ok = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0;
     if (!ok) {
         throw std::runtime_error("batch decode failed at pos " + std::to_string(start));
     }
@@ -629,7 +667,7 @@ static const std::vector<arch_case> rs_rollback_archs = {
     { LLM_ARCH_DEEPSEEK4,     true  },
     { LLM_ARCH_NEMOTRON_H,    false },
     { LLM_ARCH_NEMOTRON_H_MOE, true },
-    { LLM_ARCH_KIMI_LINEAR,   true  },
+    // kimi-linear is no longer on the rollback list (n_rs_seq resolves to 0)
 };
 
 int main(int argc, char ** argv) {
