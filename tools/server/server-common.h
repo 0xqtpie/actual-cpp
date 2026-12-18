@@ -397,13 +397,17 @@ struct server_chat_params {
     int  reasoning_budget = -1;
     std::string reasoning_budget_message;
     std::string media_path;
-    // when false, http(s) media URLs are rejected instead of downloaded
-    // (data: URLs remain accepted) — the embedded Actual engine disables this
-    bool allow_remote_media = true;
     bool media_allow_private_urls = false;
     bool force_pure_content = false;
     std::string json_schema;
+    // Fork field, last so that the aggregate initialization in server-context.cpp stays upstream's: when false,
+    // http(s) media URLs are rejected instead of downloaded (data: URLs remain accepted).
+    bool allow_remote_media = true;
 };
+
+// Applies --no-media-remote-fetch to the chat options. A function so that a test can follow the flag from the
+// command line to a refused request.
+void server_chat_params_set_remote_media(server_chat_params & chat_params, const common_params & params);
 
 // used by /completions endpoint
 json oaicompat_completion_params_parse(const json & body);

@@ -1,5 +1,6 @@
 #include "../src/llama-memory.h"
 #include "../ggml/src/ggml-backend-impl.h"
+#include "arg.h"
 #include "fit.h"
 #include "ggml-cpu.h"
 #include "gguf.h"
@@ -869,8 +870,22 @@ static void test_draft_fit_context_references_target_context(testing & t) {
     t.assert_equal("draft fitting must not allocate recurrent speculative sequences", uint32_t(0), cparams.n_rs_seq);
 }
 
+// The server's parameters for a command line, parsed as the server parses it.
+static common_params server_params_from_args(std::vector<std::string> args) {
+    args.insert(args.begin(), "actual-server");
+    std::vector<char *> argv;
+    for (std::string & arg : args) {
+        argv.push_back(arg.data());
+    }
+    common_params params;
+    if (!common_params_parse((int) argv.size(), argv.data(), params, LLAMA_EXAMPLE_SERVER)) {
+        throw std::runtime_error("the server command line did not parse");
+    }
+    return params;
+}
+
 // Build chat parse options with image input enabled and remote media fetch
-// DISABLED — the embedded Actual engine posture (data: URLs only).
+// DISABLED the way a deployment disables it: with --no-media-remote-fetch (data: URLs only).
 static server_chat_params chat_params_remote_media_disabled() {
     server_chat_params opt;
     opt.use_jinja          = false;
@@ -879,8 +894,19 @@ static server_chat_params chat_params_remote_media_disabled() {
     opt.tmpls              = common_chat_templates_init(nullptr, "chatml");
     opt.allow_image        = true;
     opt.allow_audio        = false;
-    opt.allow_remote_media = false;
+    server_chat_params_set_remote_media(opt, server_params_from_args({"--no-media-remote-fetch"}));
     return opt;
+}
+
+static void test_remote_media_fetch_follows_command_line(testing & t) {
+    server_chat_params opt;
+    t.assert_true("remote media fetch is on unless the server is told otherwise", opt.allow_remote_media);
+    server_chat_params_set_remote_media(opt, server_params_from_args({"--no-media-remote-fetch"}));
+    t.assert_true("--no-media-remote-fetch turns remote media fetch off", !opt.allow_remote_media);
+    server_chat_params_set_remote_media(opt, server_params_from_args({"--media-remote-fetch"}));
+    t.assert_true("--media-remote-fetch turns it back on", opt.allow_remote_media);
+    server_chat_params_set_remote_media(opt, server_params_from_args({}));
+    t.assert_true("the default command line allows remote media fetch", opt.allow_remote_media);
 }
 
 static json image_chat_body(const std::string & url) {
@@ -1288,6 +1314,7 @@ int main() {
     t.test("sidecar fit reservations grow monotonically", test_sidecar_fit_reservations_grow_monotonically);
     t.test("MTP fit context references target context", test_mtp_fit_context_references_target_context);
     t.test("draft fit context references target context", test_draft_fit_context_references_target_context);
+    t.test("remote media fetch follows the command line", test_remote_media_fetch_follows_command_line);
     t.test("remote media URLs rejected when fetch disabled", test_remote_media_urls_rejected_when_fetch_disabled);
     t.test("data: URLs accepted when remote fetch disabled", test_data_urls_still_accepted_when_remote_fetch_disabled);
     t.test("standard reasoning effort fields are normalized", test_standard_reasoning_effort_fields_are_normalized);

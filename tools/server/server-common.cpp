@@ -1543,6 +1543,10 @@ server_tokens tokenize_oai_content_array(const llama_vocab * vocab, mtmd_context
 }
 
 // used by /chat/completions endpoint
+void server_chat_params_set_remote_media(server_chat_params & chat_params, const common_params & params) {
+    chat_params.allow_remote_media = params.media_remote_fetch;
+}
+
 json oaicompat_chat_params_parse(
     const llama_vocab * vocab,
     json & body, /* openai api json semantics */
