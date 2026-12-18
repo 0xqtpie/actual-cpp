@@ -152,7 +152,7 @@ int main(int argc, char ** argv) {
             require(response.at("usage").at("completion_tokens") == 0, "decision model must not report generated tokens");
         }
 
-        // chat streaming: role/content chunk, stop chunk, optional usage, [DONE]
+        // chat streaming: role chunk, content chunk, stop chunk, optional usage, [DONE]
         {
             request["stream"] = true;
             request["stream_options"] = { { "include_usage", true } };
@@ -180,9 +180,10 @@ int main(int argc, char ** argv) {
             require(res && res->status == 200, "chat stream failed");
             require(events.back() == "[DONE]", "chat stream must end with [DONE]");
             events.pop_back();
-            require(events.size() == 3, "chat stream event count");
-            const json first = json::parse(events[0]);
-            require(first.at("choices").at(0).at("delta").at("content") == answer.dump(), "stream content differs");
+            require(events.size() == 4, "chat stream event count");
+            require(json::parse(events[0]).at("choices").at(0).at("delta").at("role") == "assistant", "stream role chunk missing");
+            const json content = json::parse(events[1]);
+            require(content.at("choices").at(0).at("delta").at("content") == answer.dump(), "stream content differs");
             const json last = json::parse(events.back());
             require(last.at("usage").at("completion_tokens") == 0, "stream usage differs");
             request.erase("stream");

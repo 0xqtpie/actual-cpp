@@ -535,7 +535,6 @@ void server_response_reader::post_task(server_task && task, bool front) {
     task.index = 0;
     id_tasks.insert(task.id);
     states.push_back(task_result_state());
-    states.back().tools_in_request = task.params.tools_in_request;
     queue_results.add_waiting_task_id(task.id);
     queue_tasks.post(std::move(task), front);
 }
@@ -548,12 +547,10 @@ void server_response_reader::post_tasks(std::vector<server_task> && tasks, const
     for (auto & task : tasks) {
         task.index = index++;
         states.push_back(task_result_state(session));
-        states.back().tools_in_request = task.params.tools_in_request;
         // for child tasks
         for (auto & child_task : task.child_tasks) {
             child_task.index = index++;
             states.push_back(task_result_state(session));
-            states.back().tools_in_request = child_task.params.tools_in_request;
         }
     }
     GGML_ASSERT(states.size() == id_tasks.size());

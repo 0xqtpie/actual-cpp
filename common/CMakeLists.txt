@@ -101,8 +101,6 @@ add_library(${TARGET}
     ngram-map.h
     ngram-mod.cpp
     ngram-mod.h
-    oaicompat.cpp
-    oaicompat.h
     peg-parser.cpp
     peg-parser.h
     preset.cpp

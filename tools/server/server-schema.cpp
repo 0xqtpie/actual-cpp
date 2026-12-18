@@ -317,9 +317,6 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
             ctx.params.reasoning_format = common_reasoning_format_from_name(data.at("reasoning_format").get<std::string>());
         }));
 
-    add((new field_bool("tools_in_request", params.tools_in_request))
-        ->set_desc("Whether the request declared usable tools (set internally by the chat/responses handlers)"));
-
     add((new field_json("continue_final_message"))
         ->set_desc("Whether to continue the final message of the chat template")
         ->set_handler([&](field_eval_context &, const json & data) {

@@ -132,13 +132,6 @@ struct task_params {
     common_chat_format      chat_format      = COMMON_CHAT_FORMAT_CONTENT_ONLY;
     common_reasoning_format reasoning_format = COMMON_REASONING_FORMAT_NONE;
 
-    // whether the REQUEST declared usable tools (tools present and
-    // tool_choice != none). Distinct from chat_parser_params.parse_tool_calls,
-    // which defaults to true so the parser can always recognize tool syntax:
-    // response-shaping decisions (e.g. deferring text deltas in the Responses
-    // stream) must key on the request, not the parser default.
-    bool tools_in_request = false;
-
     // message spans for checkpointing
     common_chat_msg_spans message_spans;
 
@@ -154,7 +147,6 @@ struct task_result_state {
     // tracking diffs for partial tool calls
     std::vector<common_chat_msg_diff> diffs;
     common_chat_session chat_session; // owns all parsing for this generation
-    bool tools_in_request = false; // see task_params::tools_in_request
     common_chat_msg chat_msg;
     std::vector<std::string> generated_tool_call_ids;
     std::unordered_set<size_t> sent_tool_call_names;
@@ -468,7 +460,6 @@ struct server_task_result_cmpl_final : server_task_result {
     std::string oai_resp_id;
     std::string oai_resp_reasoning_id;
     std::string oai_resp_message_id;
-    bool        oai_resp_text_block_started = false;
 
     virtual bool is_stop() override {
         return true; // in stream mode, final responses are considered stop
@@ -483,7 +474,6 @@ struct server_task_result_cmpl_final : server_task_result {
         oai_resp_id = state.oai_resp_id;
         oai_resp_reasoning_id = state.oai_resp_reasoning_id;
         oai_resp_message_id = state.oai_resp_message_id;
-        oai_resp_text_block_started = state.text_block_started;
     }
 
     json to_json_non_oaicompat();
@@ -544,7 +534,6 @@ struct server_task_result_cmpl_partial : server_task_result {
     std::string oai_resp_reasoning_id;
     std::string oai_resp_message_id;
     std::string oai_resp_fc_id;
-    bool        oai_resp_tool_calls_enabled = false;
 
     // for Anthropic API: track if any reasoning content has been generated
     bool anthropic_has_reasoning = false;

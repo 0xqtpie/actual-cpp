@@ -1690,7 +1690,6 @@ json oaicompat_chat_params_parse(
             // only a few models natively support response_format and tools, but none have support yet
             throw std::invalid_argument("Cannot use response_format or json_schema with tools.");
         }
-        llama_params["tools_in_request"] = true;
     }
 
     // merge the template args provided from command line with the args provided in the user request
