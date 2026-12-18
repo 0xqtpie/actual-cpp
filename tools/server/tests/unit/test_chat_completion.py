@@ -1,4 +1,4 @@
-"""Chat contracts against an explicitly supplied approved model or external daemon."""
+"""Chat contracts against an approved model: a public Gemma 4 E2B GGUF by default, or OAICOMPAT_MODEL_PATH."""
 
 import os
 from pathlib import Path
@@ -6,6 +6,8 @@ from pathlib import Path
 import pytest
 
 from utils import ServerProcess
+
+DEFAULT_MODEL_HF_REPO = "ggml-org/gemma-4-E2B-it-GGUF:Q4_0"
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -19,17 +21,20 @@ def chat_server():
     server = ServerProcess()
     if not server.external_server:
         configured = os.environ.get("OAICOMPAT_MODEL_PATH")
-        if not configured:
-            pytest.fail("Set OAICOMPAT_MODEL_PATH to an approved model or configure DEBUG_EXTERNAL.")
-        path = Path(configured)
-        name = path.name.lower()
-        approved = ("gemma" in name and "4" in name and "e2b" in name) or (
-            "qwen3.8" in name and "27b" in name
-        )
-        if not path.is_file() or not approved:
-            pytest.fail("The chat fixture requires Gemma4 E2B or Qwen3.8 27B.")
-        server.model_file = str(path)
+        if configured:
+            path = Path(configured)
+            name = path.name.lower()
+            approved = ("gemma" in name and "4" in name and "e2b" in name) or (
+                "qwen3.8" in name and "27b" in name
+            )
+            if not path.is_file() or not approved:
+                pytest.fail("The chat fixture requires Gemma4 E2B or Qwen3.8 27B.")
+            server.model_file = str(path)
+        else:
+            # downloaded once into LLAMA_CACHE (2.8 GB)
+            server.model_hf_repo = DEFAULT_MODEL_HF_REPO
         server.model_alias = "approved-fixture"
+        server.jinja = True  # the chat templates of both models need it
         server.n_ctx = 4096
     server.start(timeout_seconds=600)
     models = server.make_request("GET", "/v1/models")

@@ -728,8 +728,10 @@ class ServerPreset:
         servers += [ServerPreset.tinydecision(decision_type) for decision_type in TINY_DECISION_MODELS]
         for server in servers:
             server.offline = False
-            server.start()
-            server.stop()
+            try:
+                server.start()
+            finally:
+                server.stop() # also when the start times out, or the server keeps its port for the whole session
 
 
     @staticmethod

@@ -28,7 +28,7 @@ def test_router_props():
 @pytest.mark.parametrize(
     "model,success",
     [
-        ("ggml-org/tinygemma3-GGUF:Q8_0", True),
+        ("ggml-org-dev/tinygemma3-GGUF:Q8_0", True),
         ("non-existent/model", False),
     ]
 )
@@ -71,8 +71,8 @@ def _get_model_ids(is_reload: bool) -> set[str]:
     return {item["id"] for item in res.body.get("data", [])}
 
 
-def _get_model_status(model_id: str) -> str:
-    res = server.make_request("GET", "/models")
+def _get_model_status(model_id: str, headers: dict | None = None) -> str:
+    res = server.make_request("GET", "/models", headers=headers)
     assert res.status_code == 200
     for item in res.body.get("data", []):
         if item.get("id") == model_id or item.get("model") == model_id:
@@ -80,11 +80,11 @@ def _get_model_status(model_id: str) -> str:
     raise AssertionError(f"Model {model_id} not found in /models response")
 
 
-def _wait_for_model_status(model_id: str, desired: set[str], timeout: int = 60) -> str:
+def _wait_for_model_status(model_id: str, desired: set[str], timeout: int = 60, headers: dict | None = None) -> str:
     deadline = time.time() + timeout
     last_status = None
     while time.time() < deadline:
-        last_status = _get_model_status(model_id)
+        last_status = _get_model_status(model_id, headers=headers)
         if last_status in desired:
             return last_status
         time.sleep(1)
@@ -102,13 +102,13 @@ def _load_model_and_wait(
     assert load_res.status_code == 200
     assert isinstance(load_res.body, dict)
     assert load_res.body.get("success") is True
-    _wait_for_model_status(model_id, {"loaded"}, timeout=timeout)
+    _wait_for_model_status(model_id, {"loaded"}, timeout=timeout, headers=headers)
 
 
 def test_router_unload_model():
     global server
     server.start()
-    model_id = "ggml-org/tinygemma3-GGUF:Q8_0"
+    model_id = "ggml-org-dev/tinygemma3-GGUF:Q8_0"
 
     _load_model_and_wait(model_id)
 
@@ -122,7 +122,7 @@ def test_router_no_models_autoload():
     global server
     server.no_models_autoload = True
     server.start()
-    model_id = "ggml-org/tinygemma3-GGUF:Q8_0"
+    model_id = "ggml-org-dev/tinygemma3-GGUF:Q8_0"
 
     res = server.make_request(
         "POST",
@@ -156,7 +156,7 @@ def test_router_api_key_required():
     server.api_key = "sk-router-secret"
     server.start()
 
-    model_id = "ggml-org/tinygemma3-GGUF:Q8_0"
+    model_id = "ggml-org-dev/tinygemma3-GGUF:Q8_0"
     auth_headers = {"Authorization": f"Bearer {server.api_key}"}
 
     res = server.make_request(
@@ -187,7 +187,7 @@ def test_router_api_key_required():
     assert "error" not in authed.body
 
 
-MODEL_DOWNLOAD_ID = "ggml-org/test-model-router-download:F16"
+MODEL_DOWNLOAD_ID = "ggml-org-dev/test-model-router-download:F16"
 MODEL_DOWNLOAD_TIMEOUT = 30
 
 

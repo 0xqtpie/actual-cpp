@@ -32,6 +32,17 @@ It's possible to override some scenario steps values with environment variables:
 | `DEBUG`                  | to enable steps and server verbose mode `--verbose`                                       |
 | `N_GPU_LAYERS`           | number of model layers to offload to VRAM `-ngl --n-gpu-layers`                                |
 | `LLAMA_CACHE`            | by default server tests re-download models to the `tmp` subfolder. Set this to your cache (e.g. `$HOME/Library/Caches/llama.cpp` on Mac or `$HOME/.cache/llama.cpp` on Unix) to avoid this |
+| `OAICOMPAT_MODEL_PATH`   | local GGUF for `unit/test_chat_completion.py` instead of its default download (see Models below) |
+
+### Models
+
+The tests download their models from Hugging Face into `LLAMA_CACHE` (the `tmp` subfolder by default). Before the first test, every model preset in `utils.py` is started once to fill the cache, so the first run needs network access and takes longer.
+
+All presets are small test models, with one exception: `unit/test_chat_completion.py` runs against a full chat model. By default it downloads `ggml-org/gemma-4-E2B-it-GGUF:Q4_0` (2.8 GB). Set `OAICOMPAT_MODEL_PATH` to use a local file instead; the test accepts Gemma 4 E2B and Qwen3.8 27B GGUFs only.
+
+Hugging Face rate-limits anonymous clients, and every worker checks each preset at the start of a run. If servers fail to start with `GET failed (429)`, wait a few minutes, set `HF_TOKEN`, or use fewer workers (`PYTEST_WORKERS=1`).
+
+`./tests.sh unit/test_security.py` is a quick check: its tests run against a server without a model.
 
 To run slow tests (will download many models, make sure to set `LLAMA_CACHE` if needed):
 
