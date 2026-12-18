@@ -1,5 +1,5 @@
 // Actual fork: engine-side policy shared by actual-server startup, /props and
-// /metrics: the MTP / DSpark / DFlash / RPC-ring rules.
+// /metrics: the MTP / DSpark / DFlash rules.
 
 #pragma once
 

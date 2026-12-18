@@ -550,7 +550,7 @@ struct common_params {
 
     struct common_params_model model;
 
-    std::string rpc_servers;  // comma-separated list of RPC servers (for ring init)
+    std::string rpc_servers;  // comma-separated list of RPC servers
     int rpc_serve_port = 0;       // if > 0, run as RPC server on this port instead of HTTP server
     bool rpc_serve_cache = false; // enable local cache for RPC server mode
     std::string rpc_serve_cache_dir; // override cache dir for RPC server mode (implies the cache is on)

@@ -6,10 +6,6 @@
 #include "llama.h"
 #include "log.h"
 
-#ifdef GGML_USE_RPC
-#include "ggml-rpc.h"
-#endif
-
 #include <algorithm>
 #include <cstring>
 #include <limits>
@@ -493,28 +489,6 @@ bool aci_configure_dspark(
     params.speculative.draft.n_min = 0;
     status = "enabled";
     return true;
-}
-
-// ---------------------------------------------------------------------------
-// RPC registration
-// ---------------------------------------------------------------------------
-
-static std::vector<std::string> aci_split_csv(const std::string & input) {
-    std::vector<std::string> out;
-    size_t start = 0;
-    while (start <= input.size()) {
-        const size_t comma = input.find(',', start);
-        std::string item = input.substr(start, comma == std::string::npos ? std::string::npos : comma - start);
-        item = string_strip(item);
-        if (!item.empty()) {
-            out.push_back(std::move(item));
-        }
-        if (comma == std::string::npos) {
-            break;
-        }
-        start = comma + 1;
-    }
-    return out;
 }
 
 // ---------------------------------------------------------------------------
