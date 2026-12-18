@@ -25,8 +25,11 @@ both directions, and anything here that upstream wants, upstream can take.
 
 Most of what makes this engine fast is llama.cpp's work, not ours. The int8 tensor-core matrix multiplies that run
 quantized weights straight from GGUF blocks, the chunked Gated DeltaNet kernels for Qwen3.8's linear attention, MTP and
-the DFlash/DSpark drafters, and the few-row multiplies that verify several draft tokens at once are all upstream's. We
-carry them and keep them current.
+the DFlash/DSpark drafters are all upstream's. We carry them and keep them current.
+
+Upstream also has few-row multiplies, which verify several draft tokens at once. On CUDA this tree currently runs its
+own version of that kernel (`ggml/src/ggml-cuda/mmq-few.cu`) and does not yet have upstream's newer variants of it
+for NVFP4, F8_E4M3, BF16 and HIP; those cases take the regular kernels.
 
 What this fork adds on top:
 
@@ -34,10 +37,12 @@ What this fork adds on top:
   place, and for Q8_0, after a one-time repack (`ggml/src/ggml-cuda/mmq-q4k-gemm.cu`, `mmq-soa-gemm.cu`).
 - **Serving many streams.** Sampling runs in parallel across slots and returns the same tokens; prefill is scheduled by
   token budget across slots; the MTP draft length follows load.
-- **Apple GPUs.** The few-row multiply extended to 17 to 64 rows on pre-M5 chips, and tensor-API GEMMs on M5-class
-  GPUs (`mul_mm_q4kt.metal`, `mul_mm_q8i.metal`), each gated by an on-device self-test.
-- **Long context.** Flash attention that skips masked blocks, per-sequence KV blocks in shared caches, and a row-list
-  KV read path on Apple GPUs. Upstream solves the same problem a different way, with per-row KV indexing.
+- **Apple GPUs.** The few-row multiply extended to 17 to 64 rows on pre-M5 chips. On M5-class GPUs, a tensor-API
+  GEMM for Q4_K, Q6_K and Q8_0 (`mul_mm_q4kt.metal`) is the default once its on-device self-test passes. An int8 GEMM
+  for Q8_0 (`mul_mm_q8i.metal`) is opt-in with `GGML_METAL_Q8_0_INT8=1`.
+- **Long context.** Flash attention that skips masked blocks, and per-sequence KV blocks in shared caches. The tree
+  has upstream's per-row KV indexing as well. A row-list KV read path on Apple GPUs is the default only on the M3
+  Ultra class (head size 256, long caches) and opt-in elsewhere with `GGML_METAL_FA_VEC_ROW_LIST=1`.
 - **Tokenization.** [toks](https://github.com/actual-computer/toks) is vendored under `vendor/toks` (Apache-2.0). It
   serves the vocabularies it reproduces exactly against Hugging Face tokenizers, checked at load, and everything else
   uses the native tokenizer.
