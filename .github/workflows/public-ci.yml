@@ -93,6 +93,8 @@ jobs:
           persist-credentials: false
       - name: Dependencies
         run: apt-get update && apt-get install -y --no-install-recommends cmake ninja-build git libssl-dev
+      # The container has the CUDA toolkit but no driver, so libcuda.so.1 is absent at link time.
+      # --allow-shlib-undefined lets the executables link against libggml-cuda anyway, as upstream's CUDA build does.
       - name: Build
         run: |
           cmake -B build -G Ninja \
@@ -100,6 +102,7 @@ jobs:
             -DGGML_CUDA=ON \
             -DGGML_NATIVE=OFF \
             -DGGML_CUDA_NCCL=OFF \
+            -DCMAKE_EXE_LINKER_FLAGS=-Wl,--allow-shlib-undefined \
             "-DCMAKE_CUDA_ARCHITECTURES=89;120;121" \
             -DLLAMA_BUILD_TESTS=ON \
             -DLLAMA_BUILD_UI=OFF \
