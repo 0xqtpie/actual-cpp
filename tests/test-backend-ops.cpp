@@ -15220,6 +15220,43 @@ struct test_mul_mat_fusion_w4a4_req : public test_mul_mat_fusion {
     }
 };
 
+// CUDA: expert gate and up mat-muls with their GLU at a token count that few-row MMQ takes for MUL_MAT_ID on every
+// device that has the kernel (above MMVQ's batch limit, at most 32). The three nodes must run as one few-row launch
+// with the gate and the GLU in its write-back: unfused they are two launches, and in another fused kernel none.
+struct test_mul_mat_id_few_glu : public test_mul_mat_fusion {
+    int64_t expected = 0;
+
+    test_mul_mat_id_few_glu(ggml_type type, ggml_glu_op op, int64_t n_tokens, int64_t n, int64_t k, int n_mats, int n_used, bool b)
+        : test_mul_mat_fusion(type, op, n_tokens, n, k, true, n_mats, n_used, b) {}
+
+    std::string vars() override { return "mmq_few_glu," + test_mul_mat_fusion::vars(); }
+
+    // selected by the few-row ctests, which filter on -o MUL_MAT
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT";
+    }
+
+    const char * unsupported_reason(ggml_backend_t backend) override {
+        enum { OFF = 0, ALL = 2 };
+        // with every supported mat-mul routed, the device query is 1 exactly when the device has the kernel
+        const int     prev       = cuda_mmq_few_set_mode(backend, ALL);
+        const int64_t has_kernel = cuda_mmq_few_routed(backend, type, k, n, 4);
+        cuda_mmq_few_set_mode(backend, prev);
+
+        ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+        ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+        using parse_t = int (*)(const char *);
+        auto parse = reg ? (parse_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_mmq_few_parse_mode") : nullptr;
+        const bool off = parse && parse(getenv("GGML_CUDA_MMQ_FEW")) == OFF;
+
+        expected = has_kernel == 1 && !off ? 1 : 0;
+        return nullptr;
+    }
+
+    std::pair<const char *, int64_t> cuda_fusion_runs() override { return { "mmq_few", expected }; }
+};
+
 // GGML_OP_SUM
 struct test_sum : public test_case {
     const ggml_type type;
@@ -20321,6 +20358,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_few_routes());
     test_cases.emplace_back(new test_mul_mat_few_unaligned_view(1000,  4, 5120));
     test_cases.emplace_back(new test_mul_mat_few_unaligned_view(1000, 13, 5120));
+    // MUL_MAT_ID gate and up with the GLU in the few-row kernel: per-token and broadcast input, 12 and 32 tokens
+    test_cases.emplace_back(new test_mul_mat_id_few_glu(GGML_TYPE_Q4_K, GGML_GLU_OP_SWIGLU,     12, 128, 2048, 16, 4, false));
+    test_cases.emplace_back(new test_mul_mat_id_few_glu(GGML_TYPE_Q4_K, GGML_GLU_OP_SWIGLU,     12, 128, 2048, 16, 4, true));
+    test_cases.emplace_back(new test_mul_mat_id_few_glu(GGML_TYPE_Q8_0, GGML_GLU_OP_GEGLU,      32, 128, 2048, 16, 8, false));
+    test_cases.emplace_back(new test_mul_mat_id_few_glu(GGML_TYPE_Q6_K, GGML_GLU_OP_SWIGLU_OAI, 12, 128, 2048, 16, 4, true));
     // the src1 image of a few-row batch is shared by the mat-muls of one input with the same layout, and is neither kept
     // across an in-graph write into the input nor across graph evaluations
     for (int64_t t : {4, 13, 21}) {

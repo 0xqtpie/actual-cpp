@@ -3085,8 +3085,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 break;
             }
 
-#ifdef GGML_CUDA_MMQ_FEW_GLU_FUSION
-            // few-row MMQ with the gate and the GLU in its write-back (MUL_MAT_ID), only with a few-row kernel that takes fusion->gate
+            // few-row MMQ with the gate and the GLU in its write-back (MUL_MAT_ID)
             if (op == GGML_OP_MUL_MAT_ID &&
                     ggml_get_op_params_i32(up, 1) == GGML_HINT_NONE && ggml_get_op_params_i32(gate, 1) == GGML_HINT_NONE &&
                     ggml_get_src_scale(up, 0) == nullptr && ggml_get_src_scale(gate, 0) == nullptr &&
@@ -3108,7 +3107,6 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                     break;
                 }
             }
-#endif // GGML_CUDA_MMQ_FEW_GLU_FUSION
 
             if (ggml_cuda_should_fuse_mul_mat_q(up, gate, glu) && ggml_cuda_soa_fusable(*cuda_ctx, src0, gate->src[0], ids)) {
                 ggml_cuda_mm_fusion_args_host fusion_data{};
