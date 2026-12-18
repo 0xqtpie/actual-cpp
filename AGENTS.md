@@ -2,8 +2,10 @@
 
 actual-cpp is a fork of llama.cpp. The upstream instructions below apply here too, with these differences:
 
-- Pull requests go through the weekly salvage process in [CONTRIBUTING.md](CONTRIBUTING.md): include the hardware,
-  commands, correctness and performance evidence the pull request template asks for, and sign off every commit.
+- Pull requests go through the process in [CONTRIBUTING.md](CONTRIBUTING.md): include the hardware, commands,
+  correctness and performance evidence the pull request template asks for, and sign off every commit.
+- Issues are off in this repository. Where the text below says to open or search issues, use
+  [Discussions](https://github.com/actual-computer/actual-cpp/discussions) here.
 - Work that is not specific to this fork belongs upstream in ggml-org/llama.cpp.
 
 ---
