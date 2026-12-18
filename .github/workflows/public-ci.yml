@@ -43,7 +43,11 @@ jobs:
             # Hosted macOS runners expose a paravirtualized Metal device, and upstream llama.cpp does not run its
             # whole-model tests on one. test-qwen4exp-mtp-metal is this tree's model-on-device run of
             # test-llama-archs; the test-generate-* tests of that binary only write model files and stay in.
-            ctest_exclude: '^(test-tokenizers-ggml-vocabs|test-llama-context|test-speculative-rejection-sampling|test-qwen4exp-mtp-metal)$'
+            # The paravirtual device also lacks the GPU features this tree's own Metal kernels need
+            # (no simdgroup matrix multiply, no tensor API), so the tests that drive those kernels cannot
+            # run here: test-backend-ops-metal-*, test-metal-*, test-kv-seq-blocks-auto and
+            # test-ssm-beta-alpha-cat. They run on Apple silicon hardware before every release.
+            ctest_exclude: '^(test-tokenizers-ggml-vocabs|test-llama-context|test-speculative-rejection-sampling|test-qwen4exp-mtp-metal|test-backend-ops-metal-.*|test-metal-.*|test-kv-seq-blocks-auto|test-ssm-beta-alpha-cat)$'
           - name: windows-x64-cpu
             os: windows-2025
             cmake_args: -DGGML_NATIVE=OFF -DLLAMA_CURL=OFF
