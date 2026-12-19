@@ -2212,7 +2212,8 @@ struct llama_vocab::impl {
 
     std::vector<char> precompiled_charsmap;
 
-    // BPE encode through the vendored toks library (exact hf ids) when this vocab's family is verified
+    // encode through the vendored toks library (exact hf ids): a vocab whose GGUF embeds its tokenizer.json, or a BPE
+    // vocab of a verified family
     llama_toks_ptr toks;
 
     impl(const llama_vocab & vocab) : vocab(vocab) {
@@ -2226,6 +2227,8 @@ struct llama_vocab::impl {
 
     void init_toks(const gguf_context * ctx, const LLM_KV & kv);
     void init_toks_impl(const gguf_context * ctx, const LLM_KV & kv);
+    bool init_toks_embedded(const gguf_context * ctx, const LLM_KV & kv);
+    std::vector<std::string> toks_native_probes() const;
 
     enum llama_vocab_type get_type() const;
 
@@ -3585,7 +3588,7 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
         }
     }
 
-    if (type == LLAMA_VOCAB_TYPE_BPE) {
+    if (type == LLAMA_VOCAB_TYPE_BPE || gguf_find_key(ctx, kv(LLM_KV_TOKENIZER_HF_JSON).c_str()) >= 0) {
         init_toks(ctx, kv);
     }
 }
@@ -3609,8 +3612,114 @@ void llama_vocab::impl::init_toks(const gguf_context * ctx, const LLM_KV & kv) {
     }
 }
 
+// The vocab types the embedded route serves. toks reads the whole text, so the type's own steps before its session
+// (whitespace escaping, the prefix space, the special-token partition) are the embedded tokenizer.json's to do;
+// tokenize() still adds BOS / EOS / SEP itself. A type is listed once tests/toks-fixtures/embedded proves that
+// llama_tokenize returns hf's ids for it.
+// SPM is not listed: toks reproduces such a file exactly too, but for sentencepiece BPE models the file is often not
+// the model's tokenizer (transformers rebuilds the Llama tokenizer's pipeline when it loads one, and its ids differ
+// from the file's around special tokens and leading whitespace), and nothing in a GGUF tells the two cases apart.
+static bool toks_embedded_serves(enum llama_vocab_type type) {
+    switch (type) {
+        case LLAMA_VOCAB_TYPE_BPE:
+        case LLAMA_VOCAB_TYPE_WPM:
+        case LLAMA_VOCAB_TYPE_UGM:
+            return true;
+        default:
+            return false;
+    }
+}
+
+// the canary texts for a comparison with the native tokenizer: the fixed probes, and the special tokens inside text
+std::vector<std::string> llama_vocab::impl::toks_native_probes() const {
+    std::vector<std::string> probes(std::begin(k_toks_probes), std::end(k_toks_probes));
+    std::string specials;
+    size_t n_specials = 0;
+    for (const llama_token id : cache_special_tokens) {
+        const std::string & text = id_to_token[id].text;
+        const bool plain = !text.empty() && text.size() <= 64 &&
+            std::all_of(text.begin(), text.end(), [](char c) { return c > ' ' && c < 0x7f; });
+        if (plain && n_specials++ < 64) {
+            specials += "x" + text + "y " + text + " ";
+        }
+    }
+    if (!specials.empty()) {
+        probes.push_back(specials);
+    }
+    return probes;
+}
+
+// The GGUF carries its model's tokenizer.json: serve it through toks once llama_toks_init_embedded's checks and a
+// canary pass. The canary compares toks with the hf ids the converter recorded in the GGUF; a GGUF without them is
+// served only if toks agrees with the native tokenizer on every probe, since nothing else says which of the two is
+// right. Returns false, with the reason logged, when the vocab is left to the other routes.
+bool llama_vocab::impl::init_toks_embedded(const gguf_context * ctx, const LLM_KV & kv) {
+    const int64_t t_start_us = ggml_time_us();
+
+    std::string why;
+    llama_toks_ptr candidate;
+    if (!toks_embedded_serves(type)) {
+        why = "vocab type " + type_name() + " is not served through toks";
+    } else {
+        llama_toks_embedded_keys keys;
+        keys.json          = kv(LLM_KV_TOKENIZER_HF_JSON);
+        keys.token_type    = kv(LLM_KV_TOKENIZER_TOKEN_TYPE);
+        keys.canary_texts  = kv(LLM_KV_TOKENIZER_HF_CANARY_TEXTS);
+        keys.canary_ids    = kv(LLM_KV_TOKENIZER_HF_CANARY_IDS);
+        keys.canary_source = kv(LLM_KV_TOKENIZER_HF_CANARY_SOURCE);
+        const std::vector<std::string> required(std::begin(k_toks_probes), std::end(k_toks_probes));
+        candidate = llama_toks_init_embedded(type, id_to_token, ctx, keys, required, why);
+    }
+
+    std::string canary;
+    if (candidate && llama_toks_canary_recorded(*candidate)) {
+        const std::string source = llama_toks_canary_source(*candidate);
+        canary = "hf ids recorded in the GGUF" + (source.empty() ? "" : " by " + source);
+    } else if (candidate) {
+        const std::vector<std::string> probes = toks_native_probes();
+        for (size_t i = 0; i < probes.size() && candidate; ++i) {
+            for (const bool parse_special : { true, false }) {
+                const std::vector<llama_token> native = tokenize(probes[i], false, parse_special); // toks is not set yet
+                std::vector<llama_token> got;
+                if (!llama_toks_encode(*candidate, probes[i], parse_special, got) || got != native) {
+                    why = format("toks disagrees with the native tokenizer on probe %zu (parse_special = %d) and the GGUF "
+                                 "records no hf ids to decide between them", i, parse_special);
+                    candidate.reset();
+                    break;
+                }
+            }
+        }
+        canary = "the native tokenizer";
+    }
+
+    if (!candidate) {
+        LLAMA_LOG_WARN("%s: embedded tokenizer.json not used (%s)\n", __func__, why.c_str());
+        return false;
+    }
+
+    toks = std::move(candidate);
+    LLAMA_LOG_INFO("%s: tokenizer backend = %s (canary: %s), ready in %.1f ms\n", __func__,
+            llama_toks_describe(*toks).c_str(), canary.c_str(), (ggml_time_us() - t_start_us) / 1000.0);
+    return true;
+}
+
 void llama_vocab::impl::init_toks_impl(const gguf_context * ctx, const LLM_KV & kv) {
     const int64_t t_start_us = ggml_time_us();
+
+    // a GGUF that embeds its tokenizer.json is served from it; any failure leaves the vocab to the routes below
+    if (gguf_find_key(ctx, kv(LLM_KV_TOKENIZER_HF_JSON).c_str()) >= 0) {
+        if (llama_toks_disabled()) {
+            LLAMA_LOG_INFO("%s: tokenizer backend = native (disabled by ACI_TOKS=0)\n", __func__);
+            return;
+        }
+        if (init_toks_embedded(ctx, kv)) {
+            return;
+        }
+        if (type != LLAMA_VOCAB_TYPE_BPE) {
+            LLAMA_LOG_INFO("%s: tokenizer backend = native (the embedded tokenizer.json was not used)\n", __func__);
+            return;
+        }
+    }
 
     std::string why;
     llama_toks_ptr candidate = llama_toks_init(tokenizer_pre, id_to_token, ctx, kv(LLM_KV_TOKENIZER_MERGES), why);
@@ -3971,7 +4080,8 @@ std::vector<llama_token> llama_vocab::impl::tokenize(
     std::vector<llama_token> output;
     std::forward_list<fragment_buffer_variant> fragment_buffer;
 
-    // toks encodes the whole text, added tokens included; on a toks error the text takes the native path
+    // toks encodes the whole text, added tokens included; on a toks error the text takes the native path. Every type
+    // toks can be set for (BPE, WPM, UGM: toks_embedded_serves) puts toks_ids where its fragments' ids would go.
     std::vector<llama_token> toks_ids;
     const bool by_toks = toks && !raw_text.empty() && llama_toks_encode(*toks, raw_text, parse_special, toks_ids);
 
@@ -4082,6 +4192,7 @@ std::vector<llama_token> llama_vocab::impl::tokenize(
                     GGML_ASSERT(special_bos_id != LLAMA_TOKEN_NULL);
                     output.push_back(special_bos_id);
                 }
+                output.insert(output.end(), toks_ids.begin(), toks_ids.end());
 
                 llm_tokenizer_wpm_session session(vocab);
 
@@ -4109,6 +4220,7 @@ std::vector<llama_token> llama_vocab::impl::tokenize(
                     GGML_ASSERT(special_bos_id != LLAMA_TOKEN_NULL);
                     output.push_back(special_bos_id);
                 }
+                output.insert(output.end(), toks_ids.begin(), toks_ids.end());
                 // TODO: honor metaspace_prepend_scheme
                 llm_tokenizer_ugm_session session(vocab, *static_cast<const llm_tokenizer_ugm *>(tokenizer.get()));
 

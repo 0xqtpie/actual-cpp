@@ -1,6 +1,6 @@
 // Judges llama_tokenize against a frozen toks challenge (tests/toks-fixtures/v1/README.md).
 //
-// usage: test-tokenizer-toks <challenge dir> <family> <vocab gguf> <toks|native-fails>
+// usage: test-tokenizer-toks <challenge dir> <family> <vocab gguf> <expectation> [<reason> [<fallback>]]
 //
 //   toks          the vocab must load with the toks backend and match every expected id in every mode; a planted
 //                 corruption of one expected id must be caught
@@ -8,6 +8,12 @@
 //                 can tell the two apart
 //   golden-rejects ACI_TOKS_CORRUPT_GOLDEN=1: for a vocab with golden canary probes, one wrong golden id must keep the
 //                 vocab on the native tokenizer
+//   embedded      as toks, and the backend must be the GGUF's embedded tokenizer.json
+//                 (tests/toks-fixtures/embedded/README.md)
+//   embedded-refused  the GGUF embeds a tokenizer.json that must not be used: the load must log the refusal with
+//                 <reason> in it and fall back to <fallback>: "native", or "family" for the rebuilt toks route, where
+//                 every id must still be exact
+//   native        ACI_TOKS=0: the vocab must load with the native tokenizer
 //
 // The ctest wrapper (check.cmake) verifies the challenge's pinned root and checksums before this runs.
 
@@ -23,6 +29,7 @@
 #include <vector>
 
 static std::string g_backend;
+static std::string g_refusal;
 
 static void log_capture(enum ggml_log_level level, const char * text, void * /*user_data*/) {
     const char * key = "tokenizer backend = ";
@@ -31,6 +38,14 @@ static void log_capture(enum ggml_log_level level, const char * text, void * /*u
         g_backend = p + strlen(key);
         while (!g_backend.empty() && (g_backend.back() == '\n' || g_backend.back() == '\r')) {
             g_backend.pop_back();
+        }
+    }
+    const char * refused = "embedded tokenizer.json not used (";
+    const char * r = strstr(text, refused);
+    if (r && g_refusal.empty()) {
+        g_refusal = r + strlen(refused);
+        while (!g_refusal.empty() && (g_refusal.back() == '\n' || g_refusal.back() == '\r' || g_refusal.back() == ')')) {
+            g_refusal.pop_back();
         }
     }
     if (level == GGML_LOG_LEVEL_ERROR) {
@@ -113,21 +128,25 @@ static size_t count_misses(const std::vector<std::vector<llama_token>> & got, co
 }
 
 int main(int argc, char ** argv) {
-    if (argc != 5) {
-        fprintf(stderr, "usage: %s <challenge dir> <family> <vocab gguf> <toks|native-fails|golden-rejects>\n", argv[0]);
+    if (argc < 5 || argc > 7) {
+        fprintf(stderr, "usage: %s <challenge dir> <family> <vocab gguf> "
+                "<toks|native-fails|golden-rejects|embedded|embedded-refused|native> [<reason> [<fallback>]]\n", argv[0]);
         return 2;
     }
     const std::string dir = argv[1];
     const std::string fam = argv[2];
     const std::string gguf = argv[3];
     const std::string expect = argv[4];
-    if (expect != "toks" && expect != "native-fails" && expect != "golden-rejects") {
+    const std::string reason = argc > 5 ? argv[5] : "";
+    const std::string fallback = argc > 6 ? argv[6] : "native";
+    if (expect != "toks" && expect != "native-fails" && expect != "golden-rejects" && expect != "embedded" &&
+        expect != "embedded-refused" && expect != "native") {
         fprintf(stderr, "unknown expectation '%s'\n", expect.c_str());
         return 2;
     }
-    if (expect == "native-fails" || expect == "golden-rejects") {
-        const char * key = expect == "native-fails" ? "ACI_TOKS" : "ACI_TOKS_CORRUPT_GOLDEN";
-        const char * val = expect == "native-fails" ? "0" : "1";
+    if (expect == "native-fails" || expect == "golden-rejects" || expect == "native") {
+        const char * key = expect == "golden-rejects" ? "ACI_TOKS_CORRUPT_GOLDEN" : "ACI_TOKS";
+        const char * val = expect == "golden-rejects" ? "1" : "0";
 #ifdef _WIN32
         _putenv_s(key, val);
 #else
@@ -204,8 +223,23 @@ int main(int argc, char ** argv) {
     llama_model_free(model);
     llama_backend_free();
 
-    if (expect == "toks") {
-        const bool on_toks = g_backend.rfind("toks ", 0) == 0;
+    const bool embedded = g_backend.rfind("toks ", 0) == 0 && g_backend.find("embedded tokenizer.json") != std::string::npos;
+    if (expect == "embedded-refused") {
+        const bool refused  = !embedded && !g_refusal.empty() && g_refusal.find(reason) != std::string::npos;
+        const bool rebuilt  = g_backend.rfind("toks ", 0) == 0 && g_backend.find("family ") != std::string::npos;
+        const bool fell     = fallback == "family" ? rebuilt && total_misses == 0 : g_backend.rfind("native", 0) == 0;
+        printf("%s: embedded tokenizer.json %s (%s), fallback to %s %s\n", fam.c_str(),
+                refused ? "refused" : "NOT REFUSED as expected", g_refusal.c_str(),
+                fallback == "family" ? "the rebuilt toks route with every id exact" : "native", fell ? "as expected" : "DID NOT HAPPEN");
+        return refused && fell ? 0 : 1;
+    }
+    if (expect == "native") {
+        const bool on_native = g_backend.rfind("native", 0) == 0;
+        printf("%s: native backend %s\n", fam.c_str(), on_native ? "loaded" : "NOT loaded");
+        return on_native ? 0 : 1;
+    }
+    if (expect == "toks" || expect == "embedded") {
+        const bool on_toks = expect == "embedded" ? embedded : g_backend.rfind("toks ", 0) == 0;
         printf("%s: %s, %s, planted corruption %s\n", fam.c_str(),
                 on_toks ? "toks backend" : "NOT on the toks backend",
                 total_misses == 0 ? "every id exact" : "MISSES",

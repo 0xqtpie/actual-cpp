@@ -128,6 +128,8 @@ jobs:
           persist-credentials: false
       - name: Checker tests
         run: python3 -B scripts/tests/test_fork_manifest.py
+      - name: toks canary probes
+        run: python3 -B scripts/tests/test_toks_canary_probes.py
       - name: Check FORK.md against upstream
         run: |
           git fetch --no-tags --filter=blob:none https://github.com/ggml-org/llama.cpp master

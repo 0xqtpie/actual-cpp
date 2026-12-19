@@ -53,6 +53,12 @@ def parse_args() -> argparse.Namespace:
         help="extract only the vocab",
     )
     parser.add_argument(
+        "--no-tokenizer-json", action="store_true",
+        help="do not embed the model's tokenizer.json. By default it is written to tokenizer.huggingface.json, with "
+             "hf tokenizers' ids for a few probe texts, when the model has one and transformers' tokenizer for the "
+             "model agrees with it; llama.cpp then tokenizes through toks from the embedded file",
+    )
+    parser.add_argument(
         "--outfile", type=Path,
         help="path to write to; default: based on input. {ftype} will be replaced by the outtype.",
     )
@@ -306,6 +312,9 @@ def main() -> None:
             else:
                 from conversion.deepseek import DeepseekV4DSparkModel
                 model_class = DeepseekV4DSparkModel
+
+        if args.no_tokenizer_json:
+            model_class.embed_tokenizer_json = False
 
         if args.mtp or args.no_mtp:
             if not model_class.supports_mtp_export:

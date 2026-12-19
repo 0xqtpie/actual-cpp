@@ -164,6 +164,7 @@ endforeach()
 # llama_tokenize against the frozen toks challenges (tests/toks-fixtures/v1 and tests/toks-fixtures/families); pinned roots
 if (TARGET toks)
     llama_build(test-tokenizer-toks.cpp)
+    llama_build(test-tokenizer-toks-embed.cpp)
 
     set(TOKS_CHALLENGE      ${CMAKE_CURRENT_SOURCE_DIR}/toks-fixtures/v1)
     set(TOKS_CHALLENGE_ROOT d3d02618f83ce31afb0a9ceb48f8ad5f9bca9d8a5619413c08efd6bbf31eb37f)
@@ -294,6 +295,74 @@ if (TARGET toks)
             set_property(TEST test-tokenizer-toks-laya-${expect} PROPERTY ENVIRONMENT ACI_TOKS_CHUNK_BYTES=1024)
         endif()
     endforeach()
+
+    # the embedded route: vocab-only GGUFs built here that carry their model's tokenizer.json
+    # (tests/toks-fixtures/embedded/README.md). Arguments after the base vocab: the expected ids to judge by, the
+    # tokenizer.json to embed, the recorded canary to add (or none), the edits that make a variant (or none), the
+    # expectation, and for embedded-refused the text the refusal must contain and where the vocab must fall back to.
+    set(TOKS_EMBEDDED      ${CMAKE_CURRENT_SOURCE_DIR}/toks-fixtures/embedded)
+    set(TOKS_EMBEDDED_ROOT eddd2ed5cb4f28dba364e3a7868dcad7670a2055d64c47cff3e160de7a1d1aea)
+    set(TOKS_VOCAB_GPT2 ggml-vocab-gpt-2.gguf    cedc56ca6e2e89f63e781696d1fd76b4b1d49e6720dee86463e915f6e90016ac)
+    set(TOKS_VOCAB_BERT ggml-vocab-bert-bge.gguf fbcbe22278fb302694d5f4a41bfe48c5f90e8e3554eab1c0435387dff654a854)
+    set(TOKS_VOCAB_T5   ggml-vocab-t5-small.gguf c92b375b715e6a81c16edc91295c45d73e45f22070faddec10cf5f399ef6ca7f)
+    set(TOKS_VOCAB_SPM  ggml-vocab-llama-spm.gguf 16c3724582d59aa8bf84711894e833f916ee46a31d80e21312759c48bf8d0e69)
+
+    function(llama_test_toks_embedded name vocab vocab_sha256 family tokenizer canary edits expect)
+        set(TEST_NAME test-tokenizer-toks-embedded-${name})
+        set(REASON "")
+        set(FALLBACK native)
+        if (ARGC GREATER 8)
+            set(REASON ${ARGV8})
+        endif()
+        if (ARGC GREATER 9)
+            set(FALLBACK ${ARGV9})
+        endif()
+        add_test(NAME ${TEST_NAME} COMMAND ${CMAKE_COMMAND}
+            -DDIR=${TOKS_EMBEDDED} -DROOT=${TOKS_EMBEDDED_ROOT}
+            -DGGUF=${PROJECT_SOURCE_DIR}/models/${vocab} -DGGUF_SHA256=${vocab_sha256}
+            -DFAMILY=${family} -DTOKENIZER=${tokenizer} -DCANARY=${canary} -DEDITS=${edits}
+            -DEXPECT=${expect} "-DREASON=${REASON}" -DFALLBACK=${FALLBACK}
+            -DEMBED=$<TARGET_FILE:test-tokenizer-toks-embed> -DBIN=$<TARGET_FILE:test-tokenizer-toks>
+            -DWORK=${CMAKE_CURRENT_BINARY_DIR}/toks-embedded/${name}
+            -P ${TOKS_EMBEDDED}/check.cmake)
+        set_property(TEST ${TEST_NAME} PROPERTY LABELS main)
+    endfunction()
+
+    # served from the embedded file, every id exact: byte-level BPE, WordPiece, Unigram
+    llama_test_toks_embedded(gpt2     ${TOKS_VOCAB_GPT2} gpt2     gpt2              gpt2              none embedded)
+    llama_test_toks_embedded(bert-bge ${TOKS_VOCAB_BERT} bert-bge bge-small-en-v1.5 bge-small-en-v1.5 none embedded)
+    llama_test_toks_embedded(t5-small ${TOKS_VOCAB_T5}   t5-small t5-small          t5-small          none embedded)
+    # the same with every text over 1 KiB encoded in parts at toks's certified cut points
+    llama_test_toks_embedded(gpt2-chunked     ${TOKS_VOCAB_GPT2} gpt2     gpt2              gpt2              none embedded)
+    llama_test_toks_embedded(bert-bge-chunked ${TOKS_VOCAB_BERT} bert-bge bge-small-en-v1.5 bge-small-en-v1.5 none embedded)
+    llama_test_toks_embedded(t5-small-chunked ${TOKS_VOCAB_T5}   t5-small t5-small          t5-small          none embedded)
+    set_property(TEST test-tokenizer-toks-embedded-gpt2-chunked test-tokenizer-toks-embedded-bert-bge-chunked
+        test-tokenizer-toks-embedded-t5-small-chunked PROPERTY ENVIRONMENT ACI_TOKS_CHUNK_BYTES=1024)
+
+    # parse_special == false follows the GGUF token types, not the file's special flags, in both directions:
+    # [MASK] user-defined in the GGUF and special in the file must be matched in user text (its own expected ids);
+    # [MASK] control in the GGUF and non-special in the file must not be (the unedited vocab's expected ids)
+    llama_test_toks_embedded(bert-bge-retyped   ${TOKS_VOCAB_BERT} bert-bge-retyped bge-small-en-v1.5 bge-small-en-v1.5 retype:103:4 embedded)
+    llama_test_toks_embedded(bert-bge-unflagged ${TOKS_VOCAB_BERT} bert-bge         bge-small-en-v1.5 bge-small-en-v1.5 unspecial:103: embedded)
+
+    # a GGUF that records no hf ids is served only if toks agrees with the native tokenizer on the probes: gpt2's
+    # does, t5-small's native tokenizer differs from hf on them, and nothing says which is right
+    llama_test_toks_embedded(gpt2-no-canary     ${TOKS_VOCAB_GPT2} gpt2     gpt2     none none embedded)
+    llama_test_toks_embedded(t5-small-no-canary ${TOKS_VOCAB_T5}   t5-small t5-small none none embedded-refused "the native tokenizer on probe")
+
+    # negative controls: an embedded file that does not describe the GGUF's vocab, or that fails its canary, is not
+    # used. gpt2 then falls back to the rebuilt route (still exact) unless the vocab itself changed.
+    llama_test_toks_embedded(gpt2-token-edited ${TOKS_VOCAB_GPT2} gpt2     gpt2              gpt2 rename:1000:zzzz embedded-refused "token 1000 is" native)
+    llama_test_toks_embedded(gpt2-token-retyped ${TOKS_VOCAB_GPT2} gpt2    gpt2              gpt2 retype:1000:3    embedded-refused "is not an added token" native)
+    llama_test_toks_embedded(gpt2-wrong-file   ${TOKS_VOCAB_GPT2} gpt2     bge-small-en-v1.5 gpt2 none             embedded-refused "in the embedded tokenizer" family)
+    llama_test_toks_embedded(gpt2-canary-wrong ${TOKS_VOCAB_GPT2} gpt2     gpt2              gpt2 canary-flip      embedded-refused "the hf ids recorded in the GGUF on probe 0" family)
+    llama_test_toks_embedded(bert-bge-token-edited ${TOKS_VOCAB_BERT} bert-bge bge-small-en-v1.5 bge-small-en-v1.5 rename:2000:zzzz embedded-refused "token 2000 is" native)
+    # sentencepiece BPE vocabs are not served from an embedded file (toks_embedded_serves in src/llama-vocab.cpp)
+    llama_test_toks_embedded(spm-not-served ${TOKS_VOCAB_SPM} gpt2 gpt2 none none embedded-refused "is not served through toks" native)
+    # ACI_TOKS=0 keeps an embedding GGUF native, and the native tokenizers miss the challenge, so it tells them apart
+    llama_test_toks_embedded(bert-bge-aci-toks-0   ${TOKS_VOCAB_BERT} bert-bge bge-small-en-v1.5 bge-small-en-v1.5 none native)
+    llama_test_toks_embedded(bert-bge-native-fails ${TOKS_VOCAB_BERT} bert-bge bge-small-en-v1.5 bge-small-en-v1.5 none native-fails)
+    llama_test_toks_embedded(t5-small-native-fails ${TOKS_VOCAB_T5}   t5-small t5-small          t5-small          none native-fails)
 
     # every pre-tokenizer in src/llama-toks.cpp's k_verified must be judged by one of the challenge tests above, so a
     # family cannot be switched on without CI coverage

@@ -134,6 +134,10 @@ files, checked in CI against every file that differs from upstream.
 - [toks](https://github.com/actual-computer/toks) is vendored under `vendor/toks` (Apache-2.0). It serves the
   vocabularies it reproduces exactly against Hugging Face tokenizers, checked at load; everything else uses the
   native tokenizer.
+- `convert_hf_to_gguf.py` embeds the model's `tokenizer.json` in the GGUF (`tokenizer.huggingface.json`;
+  `--no-tokenizer-json` leaves it out), and a GGUF that carries it is tokenized by toks from that file with no
+  per-model code: BPE, WordPiece and Unigram vocabularies, after the loader has checked the file against the GGUF's
+  vocab and against the Hugging Face ids the converter recorded.
 
 **Fixes upstream does not have yet**
 

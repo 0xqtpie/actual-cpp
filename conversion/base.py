@@ -118,6 +118,9 @@ class ModelBase:
     disable_mistral_community_chat_template: bool = False
     sentence_transformers_dense_modules: bool = False
 
+    # embed the model's tokenizer.json (tokenizer.huggingface.json) when it has one; --no-tokenizer-json clears it
+    embed_tokenizer_json: bool = True
+
     # MTP (multi-token prediction) export modes; set by main() before instantiation.
     # Architectures that implement the filtering/export behavior opt in by
     # setting supports_mtp_export = True on their model class or a mixin.
@@ -2017,6 +2020,39 @@ class TextModel(ModelBase):
         if not self.ple_only:
             logger.info("Set model tokenizer")
             self.set_vocab()
+            if self.embed_tokenizer_json:
+                self._embed_tokenizer_json()
+
+    def _embed_tokenizer_json(self) -> None:
+        """Write the model's tokenizer.json and hf tokenizers' ids for the canary probes into the GGUF, so llama.cpp
+        tokenizes through toks from the file itself (gguf-py/gguf/hf_tokenizer_json.py). The file is embedded only when
+        the tokenizer transformers loads for the model returns the same ids as the file alone: a tokenizer class that
+        changes the file's pipeline at load, or does not use the file, keeps the GGUF as it was."""
+        from gguf import hf_tokenizer_json
+
+        path = self.dir_model / "tokenizer.json"
+        kv = self.gguf_writer.kv_data[0]
+        if not path.is_file() or gguf.Keys.Tokenizer.LIST not in kv:
+            return
+        # llama.cpp does not serve a sentencepiece BPE vocab from an embedded file (src/llama-vocab.cpp)
+        if (model := kv.get(gguf.Keys.Tokenizer.MODEL)) is not None and model.value == "llama":
+            return
+        data = path.read_bytes()
+        try:
+            texts, ids, source = hf_tokenizer_json.record_canary(data)
+            raw = hf_tokenizer_json.hf_tokenizer(json.loads(data))
+            from transformers import AutoTokenizer
+            reference = AutoTokenizer.from_pretrained(self.dir_model)
+            for text in texts:
+                if list(reference.encode(text, add_special_tokens=False)) != hf_tokenizer_json.encode(raw, text, True):
+                    logger.warning(f"tokenizer.json not embedded: the tokenizer transformers loads for this model "
+                                   f"({type(reference).__name__}) and the file alone disagree on {text[:40]!r}")
+                    return
+        except Exception as e:
+            logger.warning(f"tokenizer.json not embedded: {type(e).__name__}: {e}")
+            return
+        hf_tokenizer_json.add_to_writer(self.gguf_writer, data, texts, ids, source)
+        logger.info(f"gguf: embedded tokenizer.json ({len(data)} bytes) with {len(texts)} canary probes from {source}")
 
     def set_gguf_parameters(self):
         self.gguf_writer.add_block_count(self.block_count)

@@ -1,0 +1,13 @@
+{
+ "families": [
+  {"name": "gpt2", "gguf": "ggml-vocab-gpt-2.gguf", "tokenizer": "gpt2",
+   "source": "openai-community/gpt2@607a30d783dfa663caf39e06633721c8d4cfcd7e"},
+  {"name": "bert-bge", "gguf": "ggml-vocab-bert-bge.gguf", "tokenizer": "bge-small-en-v1.5",
+   "source": "BAAI/bge-small-en-v1.5@5c38ec7c405ec4b44b94cc5a9bb96e735b38267a"},
+  {"name": "bert-bge-retyped", "gguf": "ggml-vocab-bert-bge.gguf", "tokenizer": "bge-small-en-v1.5",
+   "source": "BAAI/bge-small-en-v1.5@5c38ec7c405ec4b44b94cc5a9bb96e735b38267a",
+   "retype": [{"id": 103, "type": 4}]},
+  {"name": "t5-small", "gguf": "ggml-vocab-t5-small.gguf", "tokenizer": "t5-small",
+   "source": "google-t5/t5-small@df1b051c49625cf57a3d0d8d3863ed4d13564fe4"}
+ ]
+}

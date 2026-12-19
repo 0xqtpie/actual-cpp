@@ -367,6 +367,9 @@ struct llama_toks {
     uint64_t    chunk_bytes         = k_chunk_bytes;
     bool        canary_special_text = true;
     uint64_t    fingerprint         = 0;
+    uint32_t    encode_flags        = 0;      // TOKS_* flags added to every encode call
+    bool        canary_recorded     = false;  // embedded route: passed against the hf ids the GGUF records
+    std::string canary_source;
     std::string family;
     std::string backend;
 
@@ -533,14 +536,15 @@ llama_toks_ptr llama_toks_init(
     return t;
 }
 
-bool llama_toks_encode(const llama_toks & t, const std::string & text, bool parse_special, std::vector<llama_token> & out) {
+// added is the TOKS_ADDED_* mode: which added tokens are recognized
+static bool toks_encode_mode(const llama_toks & t, const std::string & text, uint32_t added, std::vector<llama_token> & out) {
     static_assert(sizeof(llama_token) == sizeof(uint32_t), "toks writes uint32_t ids into llama_token storage");
 
     if (text.size() > TOKS_MAX_TEXT) {
         return false;
     }
 
-    const uint32_t flags = TOKS_NO_POSTPROCESS | (parse_special ? TOKS_ADDED_ALL : TOKS_ADDED_NONSPECIAL);
+    const uint32_t flags = TOKS_NO_POSTPROCESS | t.encode_flags | added;
     const size_t   base  = out.size();
 
     try {
@@ -627,6 +631,10 @@ bool llama_toks_encode(const llama_toks & t, const std::string & text, bool pars
     }
 }
 
+bool llama_toks_encode(const llama_toks & t, const std::string & text, bool parse_special, std::vector<llama_token> & out) {
+    return toks_encode_mode(t, text, parse_special ? TOKS_ADDED_ALL : TOKS_ADDED_NONSPECIAL, out);
+}
+
 bool llama_toks_canary_special_text(const llama_toks & t) {
     return t.canary_special_text;
 }
@@ -659,6 +667,743 @@ std::string llama_toks_describe(const llama_toks & t) {
     return t.backend;
 }
 
+// ---- the embedded route: the GGUF carries its model's own tokenizer.json --------------------------------------------
+//
+// Nothing here reads k_families, k_verified or k_golden. What makes the route trustworthy without an allowlist:
+//   1. the file is scanned here, independently of toks, and every GGUF token must be the file's token of the same id
+//   2. toks loads the file (refusing whatever it cannot reproduce) and must report the same added tokens
+//   3. toks must reproduce the hf ids the converter recorded in the GGUF for the probe texts, or, when the GGUF
+//      records none, the native tokenizer on them (llama-vocab.cpp)
+
+namespace {
+
+struct hf_added {
+    int64_t     id          = -1;
+    std::string content;
+    bool        special     = false;
+    size_t      special_off = 0;  // byte offset of the special flag's true / false
+    bool        has_id      = false;
+    bool        has_content = false;
+    bool        has_special = false;
+};
+
+// what the consistency checks read from a tokenizer.json: every id's string and the added tokens
+struct hf_json {
+    std::vector<std::string> vocab;     // model.vocab by id, in hf's spelling
+    std::vector<uint8_t>     in_vocab;
+    std::vector<hf_added>    added;
+};
+
+// A one-pass scanner, not a DOM: a 30 MB tokenizer.json is read once without building its tree, and each added
+// token's special flag keeps its byte offset so the flag can be rewritten in place. It reads only the members named
+// in hf_json and skips every other value by its brackets; toks validates the whole file when it loads it.
+struct hf_scanner {
+    const char * begin;
+    const char * p;
+    const char * end;
+    std::string  err;
+
+    hf_scanner(const char * data, size_t len) : begin(data), p(data), end(data + len) {}
+
+    bool fail(const std::string & what) {
+        if (err.empty()) {
+            err = what + " at byte " + std::to_string(p - begin);
+        }
+        return false;
+    }
+
+    void ws() {
+        while (p < end && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')) {
+            ++p;
+        }
+    }
+
+    bool peek(char c) {
+        ws();
+        return p < end && *p == c;
+    }
+
+    bool eat(char c) {
+        if (peek(c)) {
+            ++p;
+            return true;
+        }
+        return false;
+    }
+
+    bool hex4(uint32_t & v) {
+        if (end - p < 4) {
+            return fail("truncated \\u escape");
+        }
+        v = 0;
+        for (int i = 0; i < 4; ++i) {
+            const char c = *p++;
+            v <<= 4;
+            if (c >= '0' && c <= '9') {
+                v |= c - '0';
+            } else if (c >= 'a' && c <= 'f') {
+                v |= c - 'a' + 10;
+            } else if (c >= 'A' && c <= 'F') {
+                v |= c - 'A' + 10;
+            } else {
+                return fail("bad \\u escape");
+            }
+        }
+        return true;
+    }
+
+    static void append_utf8(std::string & out, uint32_t cp) {
+        if (cp < 0x80) {
+            out += (char) cp;
+        } else if (cp < 0x800) {
+            out += (char) (0xc0 | (cp >> 6));
+            out += (char) (0x80 | (cp & 0x3f));
+        } else if (cp < 0x10000) {
+            out += (char) (0xe0 | (cp >> 12));
+            out += (char) (0x80 | ((cp >> 6) & 0x3f));
+            out += (char) (0x80 | (cp & 0x3f));
+        } else {
+            out += (char) (0xf0 | (cp >> 18));
+            out += (char) (0x80 | ((cp >> 12) & 0x3f));
+            out += (char) (0x80 | ((cp >> 6) & 0x3f));
+            out += (char) (0x80 | (cp & 0x3f));
+        }
+    }
+
+    // out == nullptr skips the string
+    bool string(std::string * out) {
+        ws();
+        if (p >= end || *p != '"') {
+            return fail("expected a string");
+        }
+        ++p;
+        if (out) {
+            out->clear();
+        }
+        while (p < end) {
+            const char * q = p;
+            while (q < end && *q != '"' && *q != '\\') {
+                ++q;
+            }
+            if (out) {
+                out->append(p, q - p);
+            }
+            p = q;
+            if (p >= end) {
+                break;
+            }
+            if (*p++ == '"') {
+                return true;
+            }
+            if (p >= end) {
+                break;
+            }
+            const char e = *p++;
+            uint32_t cp = 0;
+            switch (e) {
+                case '"':  cp = '"';  break;
+                case '\\': cp = '\\'; break;
+                case '/':  cp = '/';  break;
+                case 'b':  cp = '\b'; break;
+                case 'f':  cp = '\f'; break;
+                case 'n':  cp = '\n'; break;
+                case 'r':  cp = '\r'; break;
+                case 't':  cp = '\t'; break;
+                case 'u': {
+                    if (!hex4(cp)) {
+                        return false;
+                    }
+                    if (cp >= 0xd800 && cp <= 0xdbff) {
+                        uint32_t lo = 0;
+                        if (end - p < 2 || p[0] != '\\' || p[1] != 'u') {
+                            return fail("lone surrogate");
+                        }
+                        p += 2;
+                        if (!hex4(lo)) {
+                            return false;
+                        }
+                        if (lo < 0xdc00 || lo > 0xdfff) {
+                            return fail("lone surrogate");
+                        }
+                        cp = 0x10000 + ((cp - 0xd800) << 10) + (lo - 0xdc00);
+                    } else if (cp >= 0xdc00 && cp <= 0xdfff) {
+                        return fail("lone surrogate");
+                    }
+                } break;
+                default:
+                    return fail("bad escape");
+            }
+            if (out) {
+                append_utf8(*out, cp);
+            }
+        }
+        return fail("unterminated string");
+    }
+
+    bool integer(int64_t & v) {
+        ws();
+        const char * q = p;
+        if (q < end && *q == '-') {
+            ++q;
+        }
+        const char * digits = q;
+        uint64_t u = 0;
+        while (q < end && *q >= '0' && *q <= '9' && q - digits < 18) {
+            u = u * 10 + (uint64_t) (*q - '0');
+            ++q;
+        }
+        if (q == digits || (q < end && ((*q >= '0' && *q <= '9') || *q == '.' || *q == 'e' || *q == 'E'))) {
+            return fail("expected an integer");
+        }
+        v = *p == '-' ? -(int64_t) u : (int64_t) u;
+        p = q;
+        return true;
+    }
+
+    bool boolean(bool & v) {
+        ws();
+        if (end - p >= 4 && memcmp(p, "true", 4) == 0) {
+            v = true;
+            p += 4;
+            return true;
+        }
+        if (end - p >= 5 && memcmp(p, "false", 5) == 0) {
+            v = false;
+            p += 5;
+            return true;
+        }
+        return fail("expected true or false");
+    }
+
+    bool skip_value() {
+        ws();
+        if (p >= end) {
+            return fail("unexpected end");
+        }
+        if (*p == '"') {
+            return string(nullptr);
+        }
+        if (*p == '{' || *p == '[') {
+            size_t depth = 0;
+            while (p < end) {
+                const char c = *p;
+                if (c == '"') {
+                    if (!string(nullptr)) {
+                        return false;
+                    }
+                    continue;
+                }
+                ++p;
+                if (c == '{' || c == '[') {
+                    depth++;
+                } else if ((c == '}' || c == ']') && --depth == 0) {
+                    return true;
+                }
+            }
+            return fail("unterminated value");
+        }
+        const char * q = p;
+        while (p < end && *p != ',' && *p != '}' && *p != ']' && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r') {
+            ++p;
+        }
+        return p > q || fail("expected a value");
+    }
+
+    // on_member(key) reads the member's value
+    template <typename F>
+    bool object(F && on_member) {
+        if (!eat('{')) {
+            return fail("expected an object");
+        }
+        if (eat('}')) {
+            return true;
+        }
+        std::string key;
+        for (;;) {
+            if (!string(&key)) {
+                return false;
+            }
+            if (!eat(':')) {
+                return fail("expected ':'");
+            }
+            if (!on_member(key)) {
+                return false;
+            }
+            if (eat(',')) {
+                continue;
+            }
+            return eat('}') || fail("expected ',' or '}'");
+        }
+    }
+
+    // on_element(index) reads the element
+    template <typename F>
+    bool array(F && on_element) {
+        if (!eat('[')) {
+            return fail("expected an array");
+        }
+        if (eat(']')) {
+            return true;
+        }
+        for (size_t i = 0;; ++i) {
+            if (!on_element(i)) {
+                return false;
+            }
+            if (eat(',')) {
+                continue;
+            }
+            return eat(']') || fail("expected ',' or ']'");
+        }
+    }
+};
+
+bool hf_json_scan(const char * data, size_t len, size_t n_vocab, hf_json & out, std::string & why) {
+    hf_scanner s(data, len);
+    out.vocab.assign(n_vocab, std::string());
+    out.in_vocab.assign(n_vocab, 0);
+
+    const auto set_vocab = [&](int64_t id, std::string & text) {
+        if (id < 0 || (uint64_t) id >= n_vocab) {
+            return s.fail("vocabulary id " + std::to_string(id) + " is beyond the GGUF's " + std::to_string(n_vocab) + " tokens");
+        }
+        if (out.in_vocab[id]) {
+            return s.fail("two vocabulary tokens share id " + std::to_string(id));
+        }
+        out.in_vocab[id] = 1;
+        out.vocab[id].swap(text);
+        return true;
+    };
+
+    bool seen_added = false;
+    bool seen_model = false;
+    bool seen_vocab = false;
+    std::string text;
+
+    const bool ok = s.object([&](const std::string & key) {
+        if (key == "added_tokens" && s.peek('[')) {
+            if (seen_added) {
+                return s.fail("added_tokens repeats");
+            }
+            seen_added = true;
+            return s.array([&](size_t) {
+                hf_added a;
+                const bool read = s.object([&](const std::string & k) {
+                    if (k == "id") {
+                        return !a.has_id && (a.has_id = true) && s.integer(a.id);
+                    }
+                    if (k == "content") {
+                        return !a.has_content && (a.has_content = true) && s.string(&a.content);
+                    }
+                    if (k == "special") {
+                        s.ws();
+                        a.special_off = s.p - s.begin;
+                        return !a.has_special && (a.has_special = true) && s.boolean(a.special);
+                    }
+                    return s.skip_value();
+                });
+                if (!read || !a.has_id || !a.has_content || !a.has_special) {
+                    return s.fail("an added token without one id, content and special flag");
+                }
+                out.added.push_back(std::move(a));
+                return true;
+            });
+        }
+        if (key == "model" && s.peek('{')) {
+            if (seen_model) {
+                return s.fail("model repeats");
+            }
+            seen_model = true;
+            return s.object([&](const std::string & k) {
+                if (k != "vocab") {
+                    return s.skip_value();
+                }
+                if (seen_vocab) {
+                    return s.fail("model.vocab repeats");
+                }
+                seen_vocab = true;
+                if (s.peek('{')) {
+                    // BPE, WordPiece: { token: id }
+                    std::string tok;
+                    return s.object([&](const std::string & token) {
+                        int64_t id = -1;
+                        tok = token;
+                        return s.integer(id) && set_vocab(id, tok);
+                    });
+                }
+                // Unigram: [ [ piece, score ], ... ], the id is the position
+                return s.array([&](size_t id) {
+                    return s.array([&](size_t i) {
+                        if (i > 0) {
+                            return s.skip_value();
+                        }
+                        return s.string(&text) && set_vocab((int64_t) id, text);
+                    });
+                });
+            });
+        }
+        return s.skip_value();
+    });
+
+    if (ok) {
+        s.ws();
+        if (s.p != s.end) {
+            s.fail("bytes after the document");
+        } else if (!seen_model || !seen_vocab) {
+            s.fail("no model.vocab");
+        }
+    }
+    if (!s.err.empty()) {
+        why = "the embedded tokenizer.json is not usable: " + s.err;
+        return false;
+    }
+    return true;
+}
+
+// "[PAD<n>]": the filler the converter writes for an id whose token it did not find, either because hf defines none
+// or because it did not read the added tokens (a T5 vocab's <extra_id_N>). n is not always the id (XLM-R vocabs are
+// shifted by one after they are filled).
+bool is_pad_filler(const std::string & t) {
+    if (t.size() < 6 || t.compare(0, 4, "[PAD") != 0 || t.back() != ']') {
+        return false;
+    }
+    return std::all_of(t.begin() + 4, t.end() - 1, [](char c) { return c >= '0' && c <= '9'; });
+}
+
+const char k_metaspace[] = "\xe2\x96\x81";  // U+2581
+
+// the converter stores a user-defined added token with spaces for its U+2581s
+std::string despace(const std::string & s) {
+    std::string out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size();) {
+        if (s.compare(i, 3, k_metaspace) == 0) {
+            out += ' ';
+            i += 3;
+        } else {
+            out += s[i++];
+        }
+    }
+    return out;
+}
+
+// the converter stores a WordPiece vocab with phantom spaces: "##ing" as "ing", "the" as "\u2581the"
+std::string phantom(const std::string & s) {
+    return s.compare(0, 2, "##") == 0 ? s.substr(2) : k_metaspace + s;
+}
+
+std::string quoted(const std::string & s) {
+    std::string out;
+    append_json_string(out, s.size() <= 48 ? s : s.substr(0, 48) + "...");
+    return out;
+}
+
+// Every GGUF token must be the embedded tokenizer's token of the same id. Only the converter's own rewrites are
+// accepted as the same token: spaces for U+2581 in an added token, the phantom-space spelling of a WordPiece vocab,
+// and [PAD<n>] filler, which stands for whatever the tokenizer has at the id. added_of maps an id to its hf.added
+// index, or -1.
+bool embedded_vocab_matches(
+        enum llama_vocab_type                        type,
+        const std::vector<llama_vocab::token_data> & id_to_token,
+        const int32_t                              * file_types,  // tokenizer.ggml.token_type, or nullptr
+        const hf_json                              & hf,
+        std::vector<int32_t>                       & added_of,
+        std::string                                & why) {
+    const size_t n = id_to_token.size();
+    added_of.assign(n, -1);
+    for (size_t k = 0; k < hf.added.size(); ++k) {
+        const hf_added & a = hf.added[k];
+        if (a.id < 0 || (uint64_t) a.id >= n) {
+            why = "embedded added token " + quoted(a.content) + " has id " + std::to_string(a.id) + ", beyond the GGUF's " +
+                  std::to_string(n) + " tokens";
+            return false;
+        }
+        if (added_of[a.id] >= 0) {
+            why = "two embedded added tokens share id " + std::to_string(a.id);
+            return false;
+        }
+        if (hf.in_vocab[a.id] && hf.vocab[a.id] != a.content) {
+            why = "embedded added token " + quoted(a.content) + " and vocabulary token " + quoted(hf.vocab[a.id]) +
+                  " share id " + std::to_string(a.id);
+            return false;
+        }
+        added_of[a.id] = (int32_t) k;
+    }
+
+    for (size_t id = 0; id < n; ++id) {
+        const auto & g     = id_to_token[id];
+        const bool   added = added_of[id] >= 0;
+        if (is_pad_filler(g.text)) {
+            continue;
+        }
+        if (!added && !hf.in_vocab[id]) {
+            why = "GGUF token " + std::to_string(id) + " " + quoted(g.text) + " is not in the embedded tokenizer";
+            return false;
+        }
+        const std::string & j = added ? hf.added[added_of[id]].content : hf.vocab[id];
+        bool same = g.text == j;
+        if (!same && added) {
+            same = g.text == despace(j);
+        }
+        if (!same && type == LLAMA_VOCAB_TYPE_WPM) {
+            same = g.text == phantom(j) || (added && g.text == phantom(despace(j)));
+        }
+        if (!same) {
+            why = "token " + std::to_string(id) + " is " + quoted(g.text) + " in the GGUF and " + quoted(j) +
+                  " in the embedded tokenizer";
+            return false;
+        }
+        // A token the GGUF file types as unknown (2), control (3) or user-defined (4) is one the converter took for
+        // an added token: natively it is matched in the text before anything else, which hf does for added tokens
+        // only. A token the file types as normal and the loader retyped by its text (Qwen's vocabulary token "</s>")
+        // is no reason to refuse: hf tokenizes its text like any other.
+        if (!added && file_types && file_types[id] >= 2 && file_types[id] <= 4) {
+            why = "GGUF special token " + std::to_string(id) + " " + quoted(g.text) +
+                  " is not an added token in the embedded tokenizer";
+            return false;
+        }
+    }
+    return true;
+}
+
+// llama.cpp's parse_special == false matches user-defined tokens only, so the token type the loader ended up with
+// decides each added token's special flag (the rebuilt route writes the same flags). Filler is special whatever its
+// type: its text is not the token's. A token of another type keeps the file's flag.
+bool want_special(const llama_vocab::token_data & token, bool file_special) {
+    const uint32_t attr = token.attr;
+    if (is_pad_filler(token.text) ||
+        (attr & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_UNKNOWN | LLAMA_TOKEN_ATTR_UNUSED))) {
+        return true;
+    }
+    if (attr & LLAMA_TOKEN_ATTR_USER_DEFINED) {
+        return false;
+    }
+    return file_special;
+}
+
+// the hf ids the converter recorded: canary.texts is the probe texts, canary.ids is, for each text in order, the count
+// and the ids with every added token recognized, then the count and the ids with no added token recognized. Neither
+// depends on which added tokens are special, which the loader decides (want_special), not the file.
+// Returns 0 when the GGUF records none, 1 when read, -1 when malformed.
+int read_recorded_canary(
+        const gguf_context                    * gguf,
+        const llama_toks_embedded_keys        & keys,
+        std::vector<std::string>              & texts,
+        std::vector<std::vector<llama_token>> & ids,   // 2 per text: every added token recognized, then none
+        std::string                           & why) {
+    const int64_t texts_id = gguf_find_key(gguf, keys.canary_texts.c_str());
+    const int64_t ids_id   = gguf_find_key(gguf, keys.canary_ids.c_str());
+    if (texts_id < 0 && ids_id < 0) {
+        return 0;
+    }
+    why = "the hf canary recorded in the GGUF is malformed";
+    if (texts_id < 0 || ids_id < 0 ||
+        gguf_get_kv_type(gguf, texts_id) != GGUF_TYPE_ARRAY || gguf_get_arr_type(gguf, texts_id) != GGUF_TYPE_STRING ||
+        gguf_get_kv_type(gguf, ids_id) != GGUF_TYPE_ARRAY ||
+        (gguf_get_arr_type(gguf, ids_id) != GGUF_TYPE_INT32 && gguf_get_arr_type(gguf, ids_id) != GGUF_TYPE_UINT32)) {
+        return -1;
+    }
+    const size_t     n_texts = gguf_get_arr_n(gguf, texts_id);
+    const size_t     n_flat  = gguf_get_arr_n(gguf, ids_id);
+    const uint32_t * flat    = static_cast<const uint32_t *>(gguf_get_arr_data(gguf, ids_id));
+    size_t off = 0;
+    for (size_t i = 0; i < n_texts; ++i) {
+        texts.emplace_back(gguf_get_arr_str(gguf, texts_id, i));
+        for (int mode = 0; mode < 2; ++mode) {
+            if (off >= n_flat || flat[off] > n_flat - off - 1) {
+                return -1;
+            }
+            const uint32_t k = flat[off++];
+            ids.emplace_back(flat + off, flat + off + k);
+            off += k;
+        }
+    }
+    if (off != n_flat) {
+        return -1;
+    }
+    why.clear();
+    return 1;
+}
+
+} // namespace
+
+bool llama_toks_disabled() {
+    const char * env = getenv("ACI_TOKS");
+    return env && strcmp(env, "0") == 0;
+}
+
+llama_toks_ptr llama_toks_init_embedded(
+        enum llama_vocab_type                        type,
+        const std::vector<llama_vocab::token_data> & id_to_token,
+        const gguf_context                         * gguf,
+        const llama_toks_embedded_keys             & keys,
+        const std::vector<std::string>             & required_probes,
+        std::string                                & why) {
+    if (llama_toks_disabled()) {
+        why = "disabled by ACI_TOKS=0";
+        return nullptr;
+    }
+    const int64_t json_id = gguf_find_key(gguf, keys.json.c_str());
+    if (json_id < 0) {
+        why = "the GGUF has no " + keys.json;
+        return nullptr;
+    }
+    if (gguf_get_kv_type(gguf, json_id) != GGUF_TYPE_STRING) {
+        why = keys.json + " is not a string";
+        return nullptr;
+    }
+    const char * json     = gguf_get_val_str(gguf, json_id);
+    const size_t json_len = strlen(json);
+    if (json_len > TOKS_MAX_SOURCE_BYTES || id_to_token.size() > TOKS_MAX_IDS) {
+        why = "the tokenizer is beyond toks's limits";
+        return nullptr;
+    }
+
+    const int32_t * file_types = nullptr;
+    const int64_t   types_id   = gguf_find_key(gguf, keys.token_type.c_str());
+    if (types_id >= 0 && gguf_get_kv_type(gguf, types_id) == GGUF_TYPE_ARRAY &&
+        gguf_get_arr_type(gguf, types_id) == GGUF_TYPE_INT32 && gguf_get_arr_n(gguf, types_id) == id_to_token.size()) {
+        file_types = static_cast<const int32_t *>(gguf_get_arr_data(gguf, types_id));
+    }
+
+    hf_json hf;
+    std::vector<int32_t> added_of;
+    if (!hf_json_scan(json, json_len, id_to_token.size(), hf, why) ||
+        !embedded_vocab_matches(type, id_to_token, file_types, hf, added_of, why)) {
+        return nullptr;
+    }
+
+    // set each added token's special flag from its GGUF type; the file's bytes are used as they are when none differs
+    std::vector<uint8_t> special(hf.added.size());
+    std::vector<size_t>  flips;
+    for (size_t k = 0; k < hf.added.size(); ++k) {
+        special[k] = want_special(id_to_token[hf.added[k].id], hf.added[k].special);
+        if ((bool) special[k] != hf.added[k].special) {
+            flips.push_back(k);
+        }
+    }
+    std::string patched;
+    if (!flips.empty()) {
+        std::sort(flips.begin(), flips.end(), [&](size_t a, size_t b) { return hf.added[a].special_off < hf.added[b].special_off; });
+        patched.reserve(json_len + flips.size());
+        size_t at = 0;
+        for (const size_t k : flips) {
+            const hf_added & a = hf.added[k];
+            patched.append(json + at, a.special_off - at);
+            patched += special[k] ? "true" : "false";
+            at = a.special_off + (a.special ? 4 : 5);
+        }
+        patched.append(json + at, json_len - at);
+    }
+
+    toks_diag diag = {};
+    toks_load_opts opts = {};
+    opts.size = sizeof(opts);
+    opts.tier = TOKS_TIER_AUTO;
+    opts.diag = &diag;
+
+    toks_ctx * ctx = nullptr;
+    if (toks_load_mem_copy(&ctx, flips.empty() ? json : patched.data(), flips.empty() ? json_len : patched.size(), &opts) != 0) {
+        why = std::string("toks refused the embedded tokenizer.json: ") + diag.what;
+        return nullptr;
+    }
+
+    llama_toks_ptr t(new llama_toks);
+    t->ctx          = ctx;
+    t->owner        = g_next_owner.fetch_add(1);
+    t->family       = "embedded";
+    // an embedded file can carry truncation and padding settings; llama_tokenize returns the text's own ids
+    t->encode_flags = TOKS_NO_TRUNCATE | TOKS_NO_PAD;
+
+    toks_info info = {};
+    info.size = sizeof(info);
+    if (toks_get_info(ctx, &info) != 0 || info.n_ids > id_to_token.size()) {
+        why = "toks reports " + std::to_string(info.n_ids) + " ids for the embedded tokenizer, the GGUF has " +
+              std::to_string(id_to_token.size());
+        return nullptr;
+    }
+
+    // toks must have read the same added tokens, at the same ids, with the flags set above
+    size_t n_added = 0;
+    for (uint32_t i = 0;; ++i) {
+        const void * content = nullptr;
+        uint64_t     len     = 0;
+        uint32_t     id      = 0;
+        const int64_t flags = toks_added(ctx, i, &content, &len, &id);
+        if (flags < 0) {
+            break;
+        }
+        const int32_t k = id < added_of.size() ? added_of[id] : -1;
+        if (k < 0 || hf.added[k].content != std::string_view(static_cast<const char *>(content), len) ||
+            (bool) (flags & TOKS_ID_SPECIAL) != (bool) special[k]) {
+            why = "toks reads added token " + std::to_string(id) + " of the embedded tokenizer differently";
+            return nullptr;
+        }
+        n_added++;
+    }
+    if (n_added != hf.added.size()) {
+        why = "toks reads " + std::to_string(n_added) + " added tokens in the embedded tokenizer, the file lists " +
+              std::to_string(hf.added.size());
+        return nullptr;
+    }
+
+    const char * chunk = getenv("ACI_TOKS_CHUNK_BYTES");
+    if (chunk && strtoull(chunk, nullptr, 10) >= 256) {
+        t->chunk_bytes = strtoull(chunk, nullptr, 10);
+    }
+
+    std::vector<std::string>              texts;
+    std::vector<std::vector<llama_token>> want;
+    const int recorded = read_recorded_canary(gguf, keys, texts, want, why);
+    if (recorded < 0) {
+        return nullptr;
+    }
+    if (recorded > 0) {
+        for (const auto & probe : required_probes) {
+            if (std::find(texts.begin(), texts.end(), probe) == texts.end()) {
+                why = "the hf canary recorded in the GGUF lacks a required probe text";
+                return nullptr;
+            }
+        }
+        // parse_special == false recognizes the added tokens the GGUF types leave non-special, a set hf never saw; on
+        // a text where recognizing every added token and none give the same ids, it must give them too
+        for (size_t i = 0; i < texts.size(); ++i) {
+            const std::vector<llama_token> & every = want[2 * i];
+            const std::vector<llama_token> & none  = want[2 * i + 1];
+            std::vector<llama_token> got_every;
+            std::vector<llama_token> got_none;
+            std::vector<llama_token> got_nonspecial;
+            if (!toks_encode_mode(*t, texts[i], TOKS_ADDED_ALL, got_every) || got_every != every ||
+                !toks_encode_mode(*t, texts[i], TOKS_ADDED_NONE, got_none) || got_none != none ||
+                !toks_encode_mode(*t, texts[i], TOKS_ADDED_NONSPECIAL, got_nonspecial) ||
+                (every == none && got_nonspecial != every)) {
+                why = "toks disagrees with the hf ids recorded in the GGUF on probe " + std::to_string(i);
+                return nullptr;
+            }
+        }
+        t->canary_recorded = true;
+        const int64_t source_id = gguf_find_key(gguf, keys.canary_source.c_str());
+        if (source_id >= 0 && gguf_get_kv_type(gguf, source_id) == GGUF_TYPE_STRING) {
+            t->canary_source = gguf_get_val_str(gguf, source_id);
+        }
+    }
+
+    static const char * tiers[] = { "auto", "scalar", "neon", "avx2", "avx512" };
+    static const char * algos[] = { "unknown", "byte-level bpe", "sentencepiece bpe", "unigram", "wordpiece" };
+    const char * tier = info.tier < sizeof(tiers) / sizeof(tiers[0]) ? tiers[info.tier] : "unknown";
+    const char * algo = info.algorithm < sizeof(algos) / sizeof(algos[0]) ? algos[info.algorithm] : "unknown";
+    t->backend = std::string("toks ") + toks_version() + " (" + tier + ", embedded tokenizer.json, " + algo + ", " +
+                 std::to_string(info.n_ids) + " ids, " + std::to_string(flips.size()) + " special flags from the GGUF)";
+    return t;
+}
+
+bool llama_toks_canary_recorded(const llama_toks & t) {
+    return t.canary_recorded;
+}
+
+std::string llama_toks_canary_source(const llama_toks & t) {
+    return t.canary_source;
+}
+
 #else // LLAMA_USE_TOKS
 
 struct llama_toks {};
@@ -675,6 +1420,29 @@ llama_toks_ptr llama_toks_init(
         std::string                                & why) {
     why = "built without toks";
     return nullptr;
+}
+
+bool llama_toks_disabled() {
+    return false;
+}
+
+llama_toks_ptr llama_toks_init_embedded(
+        enum llama_vocab_type                        /*type*/,
+        const std::vector<llama_vocab::token_data> & /*id_to_token*/,
+        const gguf_context                         * /*gguf*/,
+        const llama_toks_embedded_keys             & /*keys*/,
+        const std::vector<std::string>             & /*required_probes*/,
+        std::string                                & why) {
+    why = "built without toks";
+    return nullptr;
+}
+
+bool llama_toks_canary_recorded(const llama_toks &) {
+    return false;
+}
+
+std::string llama_toks_canary_source(const llama_toks &) {
+    return "";
 }
 
 bool llama_toks_encode(const llama_toks &, const std::string &, bool, std::vector<llama_token> &) {

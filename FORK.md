@@ -756,15 +756,36 @@ tools/server/README.md
 - Class: FIX
 - Offer upstream: the cases where the native tokenizer differs from Hugging Face tokenizers should be reported;
   the library itself is a separate project.
-- Switch: `ACI_TOKS=0` at run time, `-DACI_TOKS=OFF` at build time.
+- Switch: `ACI_TOKS=0` at run time, `-DACI_TOKS=OFF` at build time. `convert_hf_to_gguf.py --no-tokenizer-json`
+  writes a GGUF without the embedded `tokenizer.json`.
 - Tests: `test-tokenizer-toks-*`, including a control that loads the Qwen 3.8 vocab with the native tokenizer
-  and must fail.
+  and must fail. `test-tokenizer-toks-embedded-*` builds vocab-only GGUFs that embed a `tokenizer.json` and
+  covers the embedded route, with controls for a file that does not describe the vocab, a wrong canary and
+  `ACI_TOKS=0`. `scripts/tests/test_toks_canary_probes.py` keeps the converter's probe texts equal to the loader's.
 
-[toks](https://github.com/actual-computer/toks) is vendored under `vendor/toks` (Apache-2.0). Vocabularies whose
-fingerprint is on a verified list are encoded by it after a load-time check; everything else uses the native
-tokenizer. The reason is correctness: for example, the native tokenizer skips Qwen 3.8's NFC normalization.
+[toks](https://github.com/actual-computer/toks) is vendored under `vendor/toks` (Apache-2.0). Two routes hand a
+vocabulary to it; everything else uses the native tokenizer. The reason is correctness: for example, the native
+tokenizer skips Qwen 3.8's NFC normalization.
+
+- Embedded: a GGUF that carries its model's `tokenizer.json` in `tokenizer.huggingface.json` (a key upstream defines
+  and never writes) is tokenized from that file, with no per-model code, for BPE, WordPiece (`bert`) and Unigram
+  (`t5`) vocabularies. `convert_hf_to_gguf.py` writes the key by default when the model has the file and the
+  tokenizer transformers loads for the model returns the same ids as the file alone, together with three keys this
+  fork adds: `tokenizer.huggingface.canary.texts`, `.ids` and `.source`, the ids Hugging Face tokenizers returns for a
+  few probe texts (`gguf-py/gguf/hf_tokenizer_json.py`). The loader uses the file only if every GGUF token is the
+  file's token of the same id, toks loads it, and toks reproduces the recorded ids; a GGUF without recorded ids must
+  agree with the native tokenizer on the probes instead. Each added token's special flag is taken from the GGUF token
+  type, so `parse_special = false` means what it means natively. Sentencepiece BPE (`llama`) vocabularies are left
+  out: for those models the file is often not the tokenizer transformers runs. The embedded file adds its own size to
+  the GGUF (12.8 MB for Qwen 3.8), and the other keys of a conversion are unchanged.
+- Rebuilt: without the key, a BPE vocabulary whose fingerprint is on a verified list is encoded from a
+  `tokenizer.json` rebuilt from the GGUF metadata and a per-family template, after a load-time check.
+
+A failed check logs its reason and leaves the vocabulary to the next route, then to the native tokenizer.
 `llama-vocab.cpp` also strips whitespace left of `<mask>` for ModernBERT vocabularies.
-`ACI_TOKS_CORRUPT_GOLDEN` is a fault injector for tests in production code.
+`ACI_TOKS_CORRUPT_GOLDEN` is a fault injector for tests in production code. The converter hook is in
+`conversion/base.py` and the keys are in `gguf-py/gguf/constants.py` and `src/llama-arch.cpp`, files other entries
+list.
 
 ```paths
 vendor/toks/
@@ -772,7 +793,10 @@ src/llama-toks.cpp
 src/llama-toks.h
 src/llama-vocab.cpp
 src/CMakeLists.txt
+gguf-py/gguf/hf_tokenizer_json.py
+scripts/tests/test_toks_canary_probes.py
 tests/test-tokenizer-toks.cpp
+tests/test-tokenizer-toks-embed.cpp
 tests/toks-coverage.cmake
 tests/toks-fixtures/
 tests/.gitattributes
