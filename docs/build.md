@@ -163,9 +163,11 @@ To disable the Metal build at compile time use the `-DGGML_METAL=OFF` cmake opti
 
 When built with Metal support, you can explicitly disable GPU inference with the `--n-gpu-layers 0` command-line argument.
 
-On GPUs with the Metal 4 tensor API (M5 and later), Q4_K, Q6_K and Q8_0 matmuls with 17 or more tokens (prefill and wide parallel decode) use a tensor-op GEMM with f16 activations. It runs only after an on-device self-test passes. Activation rows with a value of 2^40 or more, or a non-finite value, take an f32 operand; in other rows, values more than about 2^30 below the row's largest round to f16 subnormals or zero, so results can differ from the default kernel in the last bits. Set `GGML_METAL_Q4KT_EXACT=1` to send those rows to the f32 operand as well, which makes the results bit-identical to the default kernel. Set `GGML_METAL_Q4K_TENSOR=0` (Q4_K/Q6_K) or `GGML_METAL_Q8_0_TENSOR=0` (Q8_0) to turn it off. Batches of 17 to 63 tokens (parallel decode at 17 to 63 slots) take the same GEMM with 32- or 64-token tiles and always use the bit-identical conversion, so they match the default kernel bit for bit. `GGML_METAL_Q4KT_MIN_NE11` sets the smallest batch that takes it (a decimal integer from 9 to 64, default 17; other values are ignored with a warning); 64 restores the previous behavior, and batches of 16 or fewer tokens stay on the few-row kernels, which are faster there. `rpc-server` keeps it off unless these variables are set explicitly, because RPC clients on other platforms do not ask the server for its larger MUL_MAT allocation sizes. `GGML_METAL_Q8_0_INT8=1` selects a faster int8 Q8_0 GEMM that is less accurate; it is off by default. Prefill flash attention with f16 or bf16 K/V on these GPUs uses upstream's tensor-API kernel. `GGML_METAL_TENSOR_DISABLE=1` turns off every tensor-API kernel on the device, the GEMM above included. Flash-attention block maps scan the rows present in partial query tiles by default, so blocks hidden from all of those rows are skipped without changing outputs; set `GGML_METAL_FA_BLK_PART=0` to restore the full-cache walk for those tiles.
+On GPUs with the Metal 4 tensor API (M5 and later), Q4_K, Q6_K and Q8_0 matmuls with 17 or more tokens (prefill and wide parallel decode) use a tensor-op GEMM with f16 activations. It runs only after an on-device self-test passes. Activation rows with a value of 2^40 or more, or a non-finite value, take an f32 operand; in other rows, values more than about 2^30 below the row's largest round to f16 subnormals or zero, so results can differ from the default kernel in the last bits. Set `GGML_METAL_Q4KT_EXACT=1` to send those rows to the f32 operand as well, which makes the results bit-identical to the default kernel. Set `GGML_METAL_Q4K_TENSOR=0` (Q4_K/Q6_K) or `GGML_METAL_Q8_0_TENSOR=0` (Q8_0) to turn it off. Batches of 17 to 63 tokens (parallel decode at 17 to 63 slots) take the same GEMM with 32- or 64-token tiles and always use the bit-identical conversion, so they match the default kernel bit for bit. `GGML_METAL_Q4KT_MIN_NE11` sets the smallest batch that takes it (a decimal integer from 9 to 64, default 17; other values are ignored with a warning); 64 restores the previous behavior, and batches of 16 or fewer tokens stay on the few-row kernels, which are faster there. `rpc-server` keeps it off unless these variables are set explicitly, because RPC clients on other platforms do not ask the server for its larger MUL_MAT allocation sizes. `GGML_METAL_Q8_0_INT8=1` selects a faster int8 Q8_0 GEMM that is less accurate; it is off by default, and `GGML_METAL_Q8_0_INT8_GLU=0` turns off its fused gate/up + SwiGLU step. Prefill flash attention with f16 or bf16 K/V on these GPUs uses upstream's tensor-API kernel. `GGML_METAL_TENSOR_DISABLE=1` turns off every tensor-API kernel on the device, the GEMM above included. Flash-attention block maps scan the rows present in partial query tiles by default, so blocks hidden from all of those rows are skipped without changing outputs; set `GGML_METAL_FA_BLK_PART=0` to restore the full-cache walk for those tiles.
 
-On GPUs without the tensor API (M1 to M4), Q4_K, Q6_K and Q8_0 matmuls with 17 to 64 tokens (parallel decode at 17 to 64 slots) use the few-row MMA kernels, which previously stopped at 16 tokens. Results at those batch sizes differ from `kernel_mul_mm` in the last bits. Above 16 tokens, Q6_K weights with more than 5120 rows and Q8_0 weights with more than 17408 rows stay on `kernel_mul_mm`, which is faster for them. `GGML_METAL_MMA_ROWS_MAX` sets the largest batch the few-row kernels take (16 to 64; values outside that range are clamped); `GGML_METAL_MMA_ROWS_MAX=16` restores the previous behavior. Setting it above 16 on a GPU with the tensor API moves those batches from the tensor GEMM to the few-row kernels, which is meant for testing only.
+On GPUs without the tensor API (M1 to M4), Q4_K, Q6_K and Q8_0 matmuls with 17 to 64 tokens (parallel decode at 17 to 64 slots) use the few-row MMA kernels, which previously stopped at 16 tokens. Results at those batch sizes differ from `kernel_mul_mm` in the last bits. Above 16 tokens, Q6_K weights with more than 5120 rows and Q8_0 weights with more than 17408 rows stay on `kernel_mul_mm`, which is faster for them. `GGML_METAL_MMA_ROWS_MAX` sets the largest batch the few-row kernels take (16 to 64; values outside that range are clamped); `GGML_METAL_MMA_ROWS_MAX=16` restores the previous behavior. Setting it above 16 on a GPU with the tensor API moves those batches from the tensor GEMM to the few-row kernels, which is meant for testing only. `GGML_METAL_FEWROW_MMA=0` turns the few-row MMA kernels off altogether.
+
+Three more kernels are on by default on every Apple GPU and have a switch each: a row-blocked gated delta net kernel for head size 128 (`GGML_METAL_GDN_RB=0`), a time-major concat and convolution for the convolution state of recurrent layers during prompt processing (`GGML_METAL_CONV_CAT=0`), and a four-wide f32 copy (`GGML_METAL_CPY4=0`). `GGML_METAL_PROF=<path>` writes the GPU time of every op to a file; it runs one command buffer per op, so use it to see where time goes, not to measure throughput.
 
 ## SYCL
 
@@ -319,6 +321,10 @@ device and any other value enables it. An op the kernel declines (for example Q6
 1024, N not a multiple of 128, or `GGML_PREC_F32`) stays on MMQ on GB10 and on dequantize + cuBLAS or MMQ (depending on the reason) on sm_120. `GGML_CUDA_FORCE_CUBLAS` and
 `GGML_CUDA_FORCE_MMQ` builds never use it.
 
+On GB10 a Q6_K weight of 2048 or more rows takes it from 256 tokens, and a narrower one from 1536.
+`GGML_CUDA_KQF16_Q6K_MIN_NE11` sets one minimum for both (a decimal integer, never below 128; `2048` restores the
+general threshold).
+
 #### GGML_CUDA_Q4K_SOA
 
 int8 tensor-core Q4_K prefill GEMM on GB10 (DGX Spark) and sm_120 (RTX 50-series / RTX PRO 6000 Blackwell), on by
@@ -349,7 +355,8 @@ more (padded to whole 128-token tiles) on weights of 2048 or more rows, and 2048
 `GGML_CUDA_Q8_0_SOA_GEMM_MIN_NE11` overrides the minimum on every device, but no batch below one 128-token tile takes
 the GEMM, so decode and speculative-verification batches stay on MMVQ/MMQ. The layout is on by default on GB10 (DGX Spark) and sm_120 (cc 12.0); it needs
 exactly one CUDA device. Unset or empty means the default; `0`, `off` or `false` disables it on every device and any
-other value enables it. The repack runs once per weight at the first evaluation (about 0.4 s for a 27B Q8_0 model on
+other value enables it. `GGML_CUDA_Q8_0_SOA_GEMM_MAX_NE11` caps the batch the GEMM takes (unlimited by default; larger
+batches then use MMQ on the same layout); the tests use it. The repack runs once per weight at the first evaluation (about 0.4 s for a 27B Q8_0 model on
 GB10, about 0.24 s on an RTX PRO 6000). HIP, MUSA and `GGML_CUDA_FORCE_CUBLAS` builds never use it.
 
 #### GGML_CUDA_GEMM_RING
@@ -366,7 +373,8 @@ warp per block to force the widest drift the ring allows.
 Quantized mat-muls with 2 to 32 input rows (batched decode, speculative verify batches) can run a few-row int8
 tensor-core kernel (a port of upstream llama.cpp's `mul_mat_q_few`) instead of MMVQ and MMQ. It is on by default only on
 a DGX Spark (GB10), the one device where it was measured faster than MMVQ and MMQ; every other GPU keeps MMVQ and MMQ for
-every mat-mul unless the variable is set. On a DGX Spark it needs a build that contains the sm_121 image
+plain mat-muls unless the variable is set. The expert mat-muls of MoE models (`MUL_MAT_ID`) are the exception: on every
+NVIDIA GPU they take this kernel for batches above the MMVQ batch limit, up to 32 tokens. On a DGX Spark it needs a build that contains the sm_121 image
 (`-DCMAKE_CUDA_ARCHITECTURES=121` or a list that includes it) and takes Q8_0, Q4_K and Q6_K weights of 256 rows or
 more: every batch of 2 to 32 rows for row lengths under 8192, and for longer rows Q4_K at 2 to 24, Q8_0 at 2 to 16 and
 Q6_K at 9 to 32 rows. Q8_0 weights in the SoA layout are read in place. The outputs differ from MMVQ and MMQ in fp32
@@ -380,6 +388,18 @@ Ampere to Blackwell; they were tuned upstream on an RTX 5090 against upstream's 
 this tree's MMVQ and MMQ. `all` is for tests and measurements: it routes every mat-mul the kernel supports to it. Any
 other value (including one with surrounding whitespace) logs one warning and keeps the default. HIP, MUSA and
 `GGML_CUDA_FORCE_CUBLAS` builds never use it.
+
+#### GGML_CUDA_MMQ_XIMAGE
+
+DGX Spark (GB10) only, on by default. An MMQ mat-mul whose input was already quantized for one of the int8 GEMMs in
+the same graph evaluation reads that copy instead of quantizing the input again; the outputs are the same bits.
+`0`, `off` or `false` keeps the separate quantization.
+
+#### GGML_CUDA_FA_GQA_NOPAD
+
+DGX Spark (GB10) only, on by default. For models whose ratio of query heads to KV heads is 6 (even, above 4 and not a
+multiple of 8), the tensor-core flash attention kernel runs the grouped-query tiles without padding them to 8 columns
+when a batch has 1024 or more query rows. `0`, `off` or `false` restores the padded tiles.
 
 #### GGML_CUDA_FA_SKIP_MASKED
 The tensor-core flash attention kernel skips every 256-cell chunk of the KV cache that the mask drops for all rows of a

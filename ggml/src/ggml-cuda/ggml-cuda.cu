@@ -1224,27 +1224,10 @@ static const char * const ggml_cuda_soa_counter_names[GGML_CUDA_SOA_COUNTER_COUN
     "gemm_ffn", "mmq_few",
 };
 
-// Process-wide totals of the per-context counters, printed at exit with GGML_CUDA_SOA_DEBUG=1.
-static struct ggml_cuda_soa_debug_totals_t {
-    std::atomic<int64_t> n[GGML_CUDA_SOA_COUNTER_COUNT];
-    ~ggml_cuda_soa_debug_totals_t() {
-        const char * env = getenv("GGML_CUDA_SOA_DEBUG");
-        if (env == nullptr || std::atoi(env) == 0) {
-            return;
-        }
-        fprintf(stderr, "[soa-debug]");
-        for (int i = 0; i < GGML_CUDA_SOA_COUNTER_COUNT; ++i) {
-            fprintf(stderr, " %s=%lld", ggml_cuda_soa_counter_names[i], (long long) n[i].load());
-        }
-        fprintf(stderr, "\n");
-    }
-} ggml_cuda_soa_debug_totals;
-
 static std::atomic<uint64_t> ggml_cuda_soa_epoch{0};
 
 void ggml_cuda_soa_count(ggml_backend_cuda_context & ctx, ggml_cuda_soa_counter c, int64_t n) {
     ctx.soa_counters[c] += n;
-    ggml_cuda_soa_debug_totals.n[c] += n;
 }
 
 uint64_t ggml_cuda_soa_layout_epoch() {

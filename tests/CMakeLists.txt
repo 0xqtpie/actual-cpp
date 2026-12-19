@@ -605,8 +605,10 @@ if (NOT WIN32)
     target_link_libraries(test-actual-server-laya PRIVATE server-context cpp-httplib)
 endif()
 
-# no model download here (model policy): test-thread-safety is build-only
-llama_build(test-thread-safety.cpp)
+# runs on the generated llama-dense model (fixture speculative-model) instead of a downloaded one
+llama_build_and_test(test-thread-safety.cpp  LABEL "main backend"
+    ARGS -m "${SPEC_TARGET_DIR}/llama-dense.gguf" -ngl 99 -p "The meaning of life is" -n 128 -c 256 -ub 32 -np 4 -t 2)
+set_tests_properties(test-thread-safety PROPERTIES FIXTURES_REQUIRED speculative-model)
 
 llama_build_and_test(test-arg-parser.cpp  LABEL behavior)
 llama_build_and_test(test-quantize-target.cpp  LABEL quantize  LINK llama)
@@ -749,6 +751,11 @@ if (GGML_METAL)
     llama_test(test-backend-ops NAME test-backend-ops-metal-kq-min64
                ARGS test -b MTL0 -o MUL_MAT -p "type_a=q(4_K|6_K|8_0)")
     set_tests_properties(test-backend-ops-metal-kq-min64 PROPERTIES ENVIRONMENT GGML_METAL_Q4KT_MIN_NE11=64)
+    # the int8 Q8_0 GEMM and its fused FFN are opt-in (GGML_METAL_Q8_0_INT8); on a GPU without the tensor API the
+    # cases that require them report "not supported"
+    llama_test(test-backend-ops NAME test-backend-ops-metal-q8i
+               ARGS test -b MTL0 -o MUL_MAT -p "type_a=q8_0|q8_ffn")
+    set_tests_properties(test-backend-ops-metal-q8i PROPERTIES ENVIRONMENT GGML_METAL_Q8_0_INT8=1)
     # prefill flash attention runs on the tensor API by default; keep the simdgroup kernel covered for f16 K/V
     # (GGML_METAL_TENSOR_DISABLE turns every tensor-API kernel off, there is no switch for flash attention alone)
     llama_test(test-backend-ops NAME test-backend-ops-metal-fa-off
@@ -785,7 +792,9 @@ llama_build_and_test(test-tiled-mulmat.cpp  LABEL "main behavior backend"  LINK 
 llama_build_and_test(test-model-load-cancel.cpp LABEL "model behavior")
 llama_build_and_test(test-autorelease.cpp       LABEL "model behavior")
 llama_build_and_test(test-backend-sampler.cpp   LABEL "model behavior backend")
-llama_build_and_test(test-sampler-multi.cpp     LABEL "model")
+# parallel slot sampling against the serial path, on the generated llama-dense model (fixture speculative-model)
+llama_build_and_test(test-sampler-multi.cpp     LABEL "main behavior"  ARGS "${SPEC_TARGET_DIR}/llama-dense.gguf")
+set_tests_properties(test-sampler-multi PROPERTIES FIXTURES_REQUIRED speculative-model)
 
 if (APPLE)
     llama_build(test-rset-release.cpp)

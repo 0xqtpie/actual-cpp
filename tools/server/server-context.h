@@ -210,8 +210,8 @@ struct server_context {
     // not thread-safe, should only be used from the main thread
     server_context_meta get_meta() const;
 
-    // Thread-safe while the context is alive. Embedded callers keep context
-    // checkpoints disabled, so live_checkpoint_bytes is exactly zero.
+    // Thread-safe while the context is alive. live_checkpoint_bytes is not maintained and stays 0, which is the
+    // true value when context checkpoints are off (--ctx-checkpoints 0, as the Actual client runs the server).
     server_prompt_state_stats get_prompt_state_stats() const;
 
     server_kv_occupancy_stats get_kv_occupancy_stats() const;

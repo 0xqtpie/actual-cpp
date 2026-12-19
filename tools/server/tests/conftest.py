@@ -52,8 +52,45 @@ def _upstream_skip_entries() -> list[dict[str, str]]:
     return []
 
 
+def _parse_known_failures(path: Path) -> list[dict[str, str]]:
+    """known-failures.txt: [[xfail]] tables with pattern, reason and an optional strict = "true"."""
+    entries: list[dict[str, str]] = []
+    current: dict[str, str] | None = None
+    if not path.exists():
+        return entries
+    for raw_line in path.read_text().splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line == "[[xfail]]":
+            current = {}
+            entries.append(current)
+            continue
+        match = re.match(r'^(pattern|reason|strict)\s*=\s*"(.*)"\s*$', line)
+        if match is None or current is None:
+            raise pytest.UsageError(f"{path.name}: cannot read line: {raw_line}")
+        current[match.group(1)] = match.group(2)
+    for entry in entries:
+        if not entry.get("pattern") or not entry.get("reason"):
+            raise pytest.UsageError(f"{path.name}: every entry needs a pattern and a reason")
+    return entries
+
+
+def _apply_known_failures(items):
+    entries = _parse_known_failures(Path(__file__).resolve().parent / "known-failures.txt")
+    used = set()
+    for item in items:
+        for index, entry in enumerate(entries):
+            if fnmatch.fnmatchcase(item.nodeid, entry["pattern"]):
+                item.add_marker(pytest.mark.xfail(reason=entry["reason"], strict=entry.get("strict") == "true"))
+                used.add(index)
+                break
+    return [entry for index, entry in enumerate(entries) if index not in used]
+
+
 def pytest_collection_modifyitems(config, items):
     del config
+    _apply_known_failures(items)
     entries = _upstream_skip_entries()
     if not entries:
         return

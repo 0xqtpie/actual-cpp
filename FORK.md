@@ -42,8 +42,8 @@ Reading the entries:
 - Measurement in tree: none. A code comment cites a report that is not in the tree.
 
 An int8 tensor-core GEMM that reads Q4_K weights in place from the GGUF bytes, with a fused gate/up + SwiGLU arm
-for FFN blocks. On sm_120 it takes batches of whole 2048-token slices only. The source keeps three compile-time
-experiment switches that nothing sets (`GGML_CUDA_Q4K_GEMM_MINFFMA`, `Q4G_PROBE`, `GGML_CUDA_Q4K_GEMM_PLANT`).
+for FFN blocks. On sm_120 it takes batches of whole 2048-token slices only. `-DGGML_CUDA_Q4K_GEMM_PLANT=1` (and
+`GGML_CUDA_SOA_GEMM_PLANT` for the Q8_0 GEMM) builds a deliberately wrong kernel that the tests must catch.
 
 ```paths
 ggml/src/ggml-cuda/mmq-q4k-gemm.cu
@@ -54,8 +54,7 @@ ggml/src/ggml-cuda/mmq-q4k-gemm.cuh
 
 - Class: SPEED
 - Hardware: DGX Spark (GB10) and RTX Blackwell (sm_120), one CUDA device.
-- Switch: `GGML_CUDA_Q8_0_SOA=0`. `GGML_CUDA_Q8_0_SOA_GEMM_MIN_NE11` and `_MAX_NE11` move the GEMM's batch range;
-  the second one and `GGML_CUDA_SOA_DEBUG` are not documented.
+- Switch: `GGML_CUDA_Q8_0_SOA=0`. `GGML_CUDA_Q8_0_SOA_GEMM_MIN_NE11` and `_MAX_NE11` move the GEMM's batch range.
 - Tests: `test-backend-ops-cuda-q8soa`, `-q8soa-off`, `-q8soa-min-ne11`, `test-cuda-weight-lifecycle`.
 - Measurement in tree: the one-time repack cost only (docs/build.md: about 0.4 s for a 27B Q8_0 model on GB10,
   about 0.24 s on an RTX PRO 6000). No number against upstream.
@@ -81,7 +80,7 @@ tests/test-cuda-weight-lifecycle.cpp
 
 - Class: SPEED
 - Hardware: DGX Spark (GB10) and RTX Blackwell (sm_120).
-- Switch: `GGML_CUDA_Q4K_F16_FUSED=0`. `GGML_CUDA_KQF16_Q6K_MIN_NE11` (not documented) moves the Q6_K threshold.
+- Switch: `GGML_CUDA_Q4K_F16_FUSED=0`. `GGML_CUDA_KQF16_Q6K_MIN_NE11` moves the Q6_K threshold.
 - Tests: `test-backend-ops-cuda-kqf16`, `-kqf16-off`, `-cuda-q6k`.
 - Measurement in tree: a code comment in `kqf16.cu` gives the GB10 Q6_K crossover against MMQ (`ffn_down` 33% less
   time at 256 tokens, 39% less at 512). It compares with this tree's MMQ, not with upstream, and cites a report
@@ -125,9 +124,8 @@ tests/test-cuda-gemm-ring-gate.cpp
 Upstream has a few-row multiply as well. This tree's file adds a fourth column group (32 rows instead of 24), a
 reader for the Q8_0 SoA layout, a quantized input shared per context and a route table. It lacks what upstream's
 has gained since: the NVFP4, F8_E4M3 and BF16 variants, the tall-matrix launch and the HIP path. That is a loss
-against upstream on those cases. One mismatch with the documentation: in the default mode on GPUs other than GB10,
-`MUL_MAT_ID` is routed to this kernel above the MMVQ batch limit, while docs/build.md says every other GPU keeps
-MMVQ and MMQ for every mat-mul.
+against upstream on those cases. On GPUs other than GB10 the default keeps MMVQ and MMQ for plain mat-muls, but
+routes the expert mat-muls of MoE models (`MUL_MAT_ID`) to this kernel above the MMVQ batch limit.
 
 ```paths
 ggml/src/ggml-cuda/mmq-few.cu
@@ -139,7 +137,7 @@ ggml/src/ggml-cuda/mmq-few.cuh
 - Class: SPEED
 - Hardware: masked-chunk skip on every GPU that runs the tensor-core kernel; block alignment and unpadded GQA
   tiles on DGX Spark (GB10) only.
-- Switch: `GGML_CUDA_FA_SKIP_MASKED=0`, `GGML_CUDA_FA_ALIGN_BLOCKS=0`, `GGML_CUDA_FA_GQA_NOPAD` (not documented).
+- Switch: `GGML_CUDA_FA_SKIP_MASKED=0`, `GGML_CUDA_FA_ALIGN_BLOCKS=0`, `GGML_CUDA_FA_GQA_NOPAD=0`.
   Reading each sequence's stream by index (see `kv-streams`) has no switch.
 - Tests: `test-cuda-fattn-skip`, `test-cuda-fattn-align`, the `gqa_nopad` and `kv_streams` cases of
   `test-backend-ops`.
@@ -166,8 +164,8 @@ tests/test-cuda-fattn-align.cpp
 - Class: SPEED
 - Hardware: RTX Blackwell (sm_120) and DGX Spark (GB10); which fusion runs where is in
   docs/development/cuda-qwen-prefill.md.
-- Switch: `GGML_CUDA_DISABLE_FUSION=1` (upstream's switch for every fusion), `GGML_CUDA_MMQ_XIMAGE` (not
-  documented), and the switches of the GEMMs above.
+- Switch: `GGML_CUDA_DISABLE_FUSION=1` (upstream's switch for every fusion), `GGML_CUDA_MMQ_XIMAGE=0`,
+  and the switches of the GEMMs above.
 - Tests: `test-backend-ops-cuda-pf*`, `-cuda-rms-silu`; each case checks a per-fusion counter.
 - Measurement in tree: none.
 
@@ -274,13 +272,12 @@ tools/rpc/rpc-server.cpp
 
 - Class: SPEED
 - Hardware: Apple GPUs with the tensor API. Off by default.
-- Switch: `GGML_METAL_Q8_0_INT8=1` turns it on; `GGML_METAL_Q8_0_INT8_GLU` and `_MAP` (not documented) tune it.
-- Tests: cases in `test-backend-ops` that run only when the variable is set. No CTest entry sets it, so CI does
-  not run this kernel.
+- Switch: `GGML_METAL_Q8_0_INT8=1` turns it on; `GGML_METAL_Q8_0_INT8_GLU=0` turns off its fused FFN step.
+- Tests: `test-backend-ops-metal-q8i` sets the variable and runs the GEMM and fused-FFN cases. On a GPU without
+  the tensor API those cases report "not supported".
 - Measurement in tree: none. docs/build.md says it is faster and less accurate.
 
-Q8_0 weights against int8-quantized activations. With no default route, no CI run and no measurement, this is the
-Metal entry with the least support.
+Q8_0 weights against int8-quantized activations. It has no default route and no measurement in the tree.
 
 ```paths
 ggml/src/ggml-metal/kernels/mul_mm_q8i.metal
@@ -310,7 +307,7 @@ tests/test-metal-fa-vec-row-list.cpp
 
 - Class: SPEED
 - Hardware: every Apple GPU.
-- Switch: `GGML_METAL_GDN_RB=0`, `GGML_METAL_CONV_CAT=0`, `GGML_METAL_CPY4=0` (none documented). The convolution
+- Switch: `GGML_METAL_GDN_RB=0`, `GGML_METAL_CONV_CAT=0`, `GGML_METAL_CPY4=0`. The convolution
   channel packing, the fused ADD + RMS_NORM and the static-K tile have no switch.
 - Tests: the head-size-128 gated-delta-net cases and the `add_rms_norm` cases of `test-backend-ops`. No counter
   shows that the concat or copy kernels ran.
@@ -332,8 +329,8 @@ ggml/src/ggml-metal/kernels/mul_mm_tensor.metal
 
 - Class: FIX
 - Offer upstream: yes, all three.
-- Switch: none. `GGML_METAL_TEST_FAIL_CMDBUF` injects a failure for the recovery test; `GGML_METAL_PROF` is an
-  undocumented, untested profiling path in the same file.
+- Switch: none. `GGML_METAL_TEST_FAIL_CMDBUF` injects a failure for the recovery test. `GGML_METAL_PROF=<path>`, in
+  the same file, writes per-op GPU times (docs/build.md); it has no test.
 - Tests: `test-metal-recover`, `test-metal-cpy-async`, `test-server-mem-guard`.
 
 After a failed command buffer the backend fails the next graph once and recovers, instead of failing every graph
@@ -358,8 +355,7 @@ tests/test-metal-cpy-async.cpp
 
 Route selection, self-tests, pipelines and counters of the Metal entries. `ggml-metal-device.m` also rejects the
 K/V stream index and the gated HC post op (see `kv-streams`), so both run on the CPU for Metal builds.
-`ggml-metal-ops.cpp` defines a `can_fuse_subgraph` helper that nothing calls, and `ggml-metal-device.cpp`
-includes one header twice.
+`ggml-metal-device.cpp` includes one header twice.
 
 ```paths
 ggml/src/ggml-metal/CMakeLists.txt
@@ -389,9 +385,8 @@ Flash attention takes an index that picks each sequence's K/V stream
 (`ggml_flash_attn_ext_set_kv_streams`), so sequences that do not sit in consecutive slots are decoded in one
 batch. `split_equal` is rewritten for it and returns an error instead of aborting when the kept tail does not fit.
 The ggml files in this entry also carry `ggml_dsv4_hc_post_gated` and a broadcasting `ggml_get_rows`; the ten
-other backends' diffs only reject those inputs. In `ggml-openvino.cpp` the rejection is written `return true;` in
-a function that returns a struct, so it is wrong or does not compile; no CI job builds that backend. `llama-batch`
-writes a field (`udata->idx`) that nothing reads.
+other backends' diffs only reject those inputs. No CI job builds the
+OpenVINO backend, so its rejection has not been compiled here.
 
 ```paths
 ggml/include/ggml.h
@@ -456,15 +451,12 @@ tests/test-kq-mask-parallel.cpp
 - Class: FEATURE
 - Client-facing: KV occupancy in the server's `/metrics` (`llamacpp:kv_*`), which the client reads.
 - Switch: none.
-- Tests: `test-kv-occupancy`, `tests/test-c.c`.
+- Tests: `test-kv-occupancy`.
 
 `llama_get_kv_occupancy` and its implementation in every KV cache and memory type, a pinned host buffer type for
-state copies, and the hooks that tell a cache whether flash attention is on. Three additions have no caller
-outside tests: `llama_model_n_embd_head_k`, `llama_model_n_embd_head_v` (public API) and
-`llama_model_extracts_layer_inp` with its `_final` twin.
+state copies, and the hooks that tell a cache whether flash attention is on.
 
 ```paths
-include/llama.h
 src/llama-ext.h
 src/llama-context.cpp
 src/llama-context.h
@@ -486,7 +478,6 @@ src/llama-kv-cache-iswa.h
 src/llama-kv-cache-msa.cpp
 src/llama-kv-cache-msa.h
 tests/test-kv-occupancy.cpp
-tests/test-c.c
 ```
 
 ### `parallel-sampling`: sampling across slots in parallel
@@ -494,8 +485,7 @@ tests/test-c.c
 - Class: SPEED
 - Hardware: any; applies to the server with several busy slots.
 - Switch: none.
-- Tests: `test-sampler-multi`. It is registered under the `model` label without a model argument, so CI, which
-  excludes that label, never runs it.
+- Tests: `test-sampler-multi`, on the small model `test-llama-archs` generates.
 - Measurement in tree: none.
 
 All slots of a decode step are sampled on worker threads and return the same tokens as the serial path.
@@ -543,8 +533,9 @@ tests/test-ssm-beta-alpha-cat.cpp
   no test.
 
 What the Actual client relies on when it runs the server as a child process;
-tools/server/README-actual.md describes it. One metric is dead: `llamacpp:live_checkpoint_bytes` is never written
-outside a test and always reports 0, and the client reads it.
+tools/server/README-actual.md describes it. One metric is a placeholder: `llamacpp:live_checkpoint_bytes` is not maintained and always reports 0. The client
+reads it, and runs the server with `--ctx-checkpoints 0`, for which 0 is the true value; with checkpoints on it is
+wrong.
 
 ```paths
 tools/server/actual-engine.cpp
@@ -560,18 +551,19 @@ tools/server/README-actual.md
 
 - Class: FEATURE
 - Client-facing: `--mtp-draft` and `--dspark-draft` (the client passes both), `speculative_mode` and
-  `dspark_status` in `/props` (the client reads the first). No client reference was found for `--spec-auto`,
-  `LLAMA_SPEC_DRAFT_ADAPT` or `LLAMA_SPEC_DRAFT_STREAMS_MAX`.
+  `dspark_status` in `/props` (the client reads the first). The client does not pass `--spec-auto` or set
+  `LLAMA_SPEC_DRAFT_ADAPT` and `LLAMA_SPEC_DRAFT_STREAMS_MAX`; it gets their defaults: an embedded MTP head is used,
+  and its draft length follows load.
 - Switch: `--spec-auto off`, `LLAMA_SPEC_DRAFT_ADAPT=0`, `LLAMA_SPEC_DRAFT_STREAMS_MAX=0`.
 - Tests: `test-actual-policy`, `test-server-spec-policy`, `test-dflash-e2e`, `test-dflash-d2t-load`,
   `test-effective-ubatch`, `test-rs-window-ngram`, `test-rs-rollback-exact`, `test-recurrent-state-rollback`.
-  `test-actual-server-dspark` is built but not registered with CTest.
+  `test-actual-server-dspark` is built but not registered with CTest: it needs a target model and a DSpark drafter
+  for it, which are passed on its command line and are not generated or downloaded by the build.
 
 The server turns on an embedded MTP head by itself, takes a sidecar MTP drafter, qualifies a DSpark or DFlash
 drafter at startup and reloads without it on failure, and lets the MTP draft length follow load. The entry also
 holds load-time checks that turn a malformed drafter into a named error, and layer-input taps in five model
-graphs. Those checks should be offered upstream. The MTP auto rule is implemented twice (`common/arg.cpp` and
-`actual-policy.cpp`), and `aci_configure_mtp` is called only by a test.
+graphs. Those checks should be offered upstream.
 
 ```paths
 tools/server/actual-policy.cpp
@@ -609,7 +601,6 @@ tests/test-recurrent-state-rollback.cpp
 
 The server refuses to load when `--fit` finds no safe configuration, counts the projector, drafter and prompt
 cache into the fit, and on unified memory shrinks the context instead of moving layers off the GPU.
-`common/fit.h` keeps a C entry point that nothing in the tree calls.
 
 ```paths
 common/fit.cpp
@@ -622,7 +613,8 @@ tests/test-server-mem-guard.cpp
 
 - Class: FEATURE
 - Client-facing: `previous_response_id` and `store` on `/v1/responses`, `/v1/responses/compact` (the client
-  routes it), `--responses-store-mib` (no client reference found; the default applies).
+  routes it), `--responses-store-mib`. The client does not pass the flag and gets the default store
+  of 64 MiB, which its response chaining relies on.
 - Switch: `--responses-store-mib 0`.
 - Tests: `test-actual-responses`. There is no HTTP-level test.
 
@@ -646,7 +638,7 @@ tests/test-actual-responses.cpp
   `decision_model` from `/props`.
 - Switch: none.
 - Tests: `test-tokenizer-toks-laya-*` covers the tokenizer. `test-actual-server-laya` is built but not registered
-  with CTest, and `tests/laya/check_parity.py` is run by hand.
+  with CTest (it needs a converted laya GGUF on its command line), and `tests/laya/check_parity.py` is run by hand.
 
 A converter, a self-contained ggml graph with its own CLI, and a separate route table in the server. Open
 question: upstream at the base commit serves decision models natively (`SERVER_TASK_TYPE_DECISION`, with a small
@@ -678,13 +670,15 @@ tests/test-actual-server-laya.cpp
 
 - Class: SPEED
 - Hardware: any; applies to the server with several slots.
-- Switch: `--prefill-decode-cap` (default 0, no cap) and `--prefill-min-chunk`. Serving prompts oldest first
-  within the batch has no switch. No client reference was found for either flag.
+- Switch: `--prefill-min-chunk` (default 128) sets the smallest prompt chunk started when the budget is short.
+  Serving prompts oldest first within the batch has no switch. The client passes neither this flag nor
+  `--prefill-decode-cap` and gets the defaults.
 - Tests: `test-server-prefill-budget`.
 - Measurement in tree: none.
 
 Per step, pending prompts are served oldest request first under a token budget, and a prompt about to finish is
-batched ahead. The cap on prompt tokens while other slots decode is off unless the flag is given.
+batched ahead. The cap on prompt tokens while other slots decode
+(`--prefill-decode-cap`) is off by default and nothing sets it: see "Inside other entries" below.
 
 ```paths
 tools/server/server-prefill-budget.h
@@ -742,6 +736,7 @@ Flag definitions and the server's main files, which carry hunks of `engine-contr
 
 ```paths
 common/arg.cpp
+common/arg.h
 common/common.cpp
 common/common.h
 tools/server/server.cpp
@@ -920,19 +915,35 @@ tests/test-backend-ops.cpp
 
 - Class: INFRA
 
-One family of small test models is not used in this tree. The server tests, examples and documents that named it
-were edited or removed, and `test-thread-safety`, which needed one of those models, is built but no longer run.
-This costs coverage: fourteen upstream server test files are absent. The remaining server tests pass against a
-public Gemma 4 E2B model (tools/server/tests/README.md).
+One family of small test models is not used in this tree. The examples and documents that named it were edited,
+and the server tests run on other models instead: upstream's test files are kept with the preset `tinytext`
+(a small public Gemma 3 test model) in place of upstream's, and the chat tests use a public Gemma 4 E2B model
+(tools/server/tests/README.md). What this costs:
+
+- Three upstream server test files are absent because no allowed model fits them: `test_infill.py` (an infill
+  model), `test_lora.py` and `test_speculative.py` (a model with matching adapters and drafter). So is
+  `tests/test-quantize-be.sh`, which downloads one of the retired models.
+- Three tests were removed from restored files for the same reason: the split-model load in `test_basic.py` and
+  the shared-directory and LoRA cases in `test_cache_disk.py`.
+- 26 restored tests are expected to fail because their expected text or token counts were recorded with
+  upstream's model. They are listed in `tools/server/tests/known-failures.txt` and fail the same way against
+  upstream's own server binary; they need new expected values.
+- `test_template.py` checks this tree's clamp where upstream expects an error (`reasoning-effort`).
+
+One entry in `known-failures.txt` is a defect of this tree, not a baseline: while the server sleeps, `/metrics`
+leaves out the prompt-cache lines of `engine-contract` that the awake scrape has.
 
 ```paths
 tools/server/tests/README.md
 tools/server/tests/conftest.py
 tools/server/tests/utils.py
+tools/server/tests/known-failures.txt
 tools/server/tests/unit/test_basic.py
+tools/server/tests/unit/test_cache_disk.py
 tools/server/tests/unit/test_chat_completion.py
 tools/server/tests/unit/test_compat_anthropic.py
 tools/server/tests/unit/test_compat_gcp.py
+tools/server/tests/unit/test_compat_oai_responses.py
 tools/server/tests/unit/test_compat_oai_speech.py
 tools/server/tests/unit/test_compat_oai_transcription.py
 tools/server/tests/unit/test_completion.py
@@ -941,10 +952,12 @@ tools/server/tests/unit/test_ignore_eos.py
 tools/server/tests/unit/test_infill.py
 tools/server/tests/unit/test_kv_keep_only_active.py
 tools/server/tests/unit/test_lora.py
+tools/server/tests/unit/test_metrics.py
 tools/server/tests/unit/test_proxy.py
 tools/server/tests/unit/test_realtime.py
 tools/server/tests/unit/test_router.py
 tools/server/tests/unit/test_security.py
+tools/server/tests/unit/test_service.py
 tools/server/tests/unit/test_sleep.py
 tools/server/tests/unit/test_slot_save.py
 tools/server/tests/unit/test_speculative.py
@@ -952,6 +965,7 @@ tools/server/tests/unit/test_template.py
 tools/server/tests/unit/test_tokenize.py
 tools/server/tests/unit/test_tool_call.py
 tools/server/tests/unit/test_vision_api.py
+tests/test-quantize-be.sh
 tests/test-model-resolution.cpp
 docs/backend/ET.md
 docs/function-calling.md
@@ -976,22 +990,13 @@ scripts/tests/test_fork_manifest.py
 
 ## Unjustified
 
-These differ from upstream and no reason was found.
+No whole file is left without a reason. These parts of the entries above have none, or have an open question:
 
-### `dropped-upstream-tests`: upstream tests absent without a recorded reason
-
-- Class: UNJUSTIFIED
-
-- `tools/server/tests/unit/test_compat_oai_responses.py` is an empty file here; upstream's has 243 lines. Taking
-  it back means checking which cases the `responses-store` entry changes.
-- `test_cache_disk.py`, `test_metrics.py`, `test_service.py` and `tests/test-quantize-be.sh` exist upstream and
-  were dropped in an upstream merge without a stated reason. Some may use the retired test models; that is a
-  guess, not a recorded reason.
-
-```paths
-tools/server/tests/unit/test_compat_oai_responses.py
-tools/server/tests/unit/test_cache_disk.py
-tools/server/tests/unit/test_metrics.py
-tools/server/tests/unit/test_service.py
-tests/test-quantize-be.sh
-```
+- `--prefill-decode-cap` (`prefill-budget`): a cap on prompt tokens per step while other slots decode. It is off by
+  default and neither the client nor any test of a default configuration turns it on. Removing it means deleting
+  the flag in `common/arg.cpp`, the `n_prefill_decode_cap` parameter, the cap argument of
+  `server_prefill_budget::make` and its cases in `test-server-prefill-budget`.
+- The laya stack (`laya`): upstream serves decision models natively, so this second implementation may be
+  replaceable. The laya key and tensor names in `llama-arch.cpp` that nothing reads would go with it.
+- The CUDA changes with no switch and no measurement listed under `cuda-shared`.
+- `llamacpp:live_checkpoint_bytes` (`engine-contract`): a placeholder that always reports 0.

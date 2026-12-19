@@ -5,6 +5,7 @@
 
 #include "actual-engine.h"
 #include "actual-policy.h"
+#include "arg.h"
 
 #include "gguf.h"
 #include "llama.h"
@@ -344,7 +345,7 @@ static void test_aci_configure_mtp_auto(testing & t) {
 
     common_params params;
     params.model.path = with_head.path.string();
-    aci_configure_mtp_auto(params);
+    common_params_apply_mtp_defaults(params);
     t.assert_true("an MTP-headed model auto-enables draft-mtp",
                   params.speculative.types == std::vector<common_speculative_type> {
                       COMMON_SPECULATIVE_TYPE_DRAFT_MTP });
@@ -355,7 +356,7 @@ static void test_aci_configure_mtp_auto(testing & t) {
     params = common_params {};
     params.model.path = with_head.path.string();
     params.aci_spec_auto = false;
-    aci_configure_mtp_auto(params);
+    common_params_apply_mtp_defaults(params);
     t.assert_true("--spec-auto off keeps speculative decoding off",
                   params.speculative.types == std::vector<common_speculative_type> {
                       COMMON_SPECULATIVE_TYPE_NONE });
@@ -364,7 +365,7 @@ static void test_aci_configure_mtp_auto(testing & t) {
     params = common_params {};
     params.model.path = with_head.path.string();
     params.aci_dspark_draft = "draft.gguf";
-    aci_configure_mtp_auto(params);
+    common_params_apply_mtp_defaults(params);
     t.assert_true("--dspark-draft suppresses the MTP auto rule",
                   params.speculative.types == std::vector<common_speculative_type> {
                       COMMON_SPECULATIVE_TYPE_NONE });
@@ -372,7 +373,7 @@ static void test_aci_configure_mtp_auto(testing & t) {
     // a plain model never auto-enables
     params = common_params {};
     params.model.path = plain.path.string();
-    aci_configure_mtp_auto(params);
+    common_params_apply_mtp_defaults(params);
     t.assert_true("a model without an MTP head stays non-speculative",
                   params.speculative.types == std::vector<common_speculative_type> {
                       COMMON_SPECULATIVE_TYPE_NONE });
@@ -381,15 +382,21 @@ static void test_aci_configure_mtp_auto(testing & t) {
     params = common_params {};
     params.model.path = with_head.path.string();
     params.speculative.types = { COMMON_SPECULATIVE_TYPE_NGRAM_MOD };
-    aci_configure_mtp_auto(params);
+    common_params_apply_mtp_defaults(params);
     t.assert_true("an explicit speculative config is left alone",
                   params.speculative.types == std::vector<common_speculative_type> {
                       COMMON_SPECULATIVE_TYPE_NGRAM_MOD });
 
-    // the explicit sidecar drafter policy (--mtp-draft)
+    // the explicit sidecar drafter (--mtp-draft), through the argument parser
     params = common_params {};
-    params.model.path = plain.path.string();
-    aci_configure_mtp(params, "sidecar-mtp.gguf");
+    {
+        std::vector<std::string> args = { "test", "--mtp-draft", "sidecar-mtp.gguf" };
+        std::vector<char *> argv;
+        for (auto & arg : args) {
+            argv.push_back(arg.data());
+        }
+        t.assert_true("--mtp-draft parses", common_params_parse((int) argv.size(), argv.data(), params, LLAMA_EXAMPLE_SERVER));
+    }
     t.assert_true("--mtp-draft configures draft-mtp",
                   params.speculative.types == std::vector<common_speculative_type> {
                       COMMON_SPECULATIVE_TYPE_DRAFT_MTP });

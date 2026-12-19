@@ -341,10 +341,9 @@ static bool common_params_speculative_is_default_unset(const common_params_specu
            speculative.types[0] == COMMON_SPECULATIVE_TYPE_NONE;
 }
 
-static void common_params_apply_mtp_defaults(common_params & params) {
+void common_params_apply_mtp_defaults(common_params & params) {
     if (!params.aci_spec_auto || !params.aci_dspark_draft.empty()) {
-        // --spec-auto off, or a block drafter is configured explicitly; the
-        // engine-side startup policy (actual-policy.cpp) owns the same rule
+        // --spec-auto off, or a block drafter is configured explicitly
         return;
     }
     const bool model_has_mtp = common_params_model_has_mtp_head(params.model.path);

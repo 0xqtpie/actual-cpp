@@ -42,6 +42,8 @@ All presets are small test models, with one exception: `unit/test_chat_completio
 
 Hugging Face rate-limits anonymous clients, and every worker checks each preset at the start of a run. If servers fail to start with `GET failed (429)`, wait a few minutes, set `HF_TOKEN`, or use fewer workers (`PYTEST_WORKERS=1`).
 
+The generic tests (`test_completion.py`, `test_slot_save.py` and others) are upstream's files run on the preset `tinytext`. Some of their expected values were recorded with upstream's own test model, which this tree does not use; those tests are listed in `known-failures.txt` and reported as expected failures (`xfailed`). An entry marked `strict` is a known defect instead: it fails the run once the defect is fixed, so that the entry gets removed.
+
 `./tests.sh unit/test_security.py` is a quick check: its tests run against a server without a model.
 
 To run slow tests (will download many models, make sure to set `LLAMA_CACHE` if needed):

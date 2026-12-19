@@ -84,34 +84,76 @@ and the environment switches. There are no pre-built binaries or Docker images o
 
 ## What we add
 
-On top of upstream llama.cpp:
+On top of upstream llama.cpp. [FORK.md](FORK.md) is the complete list: every entry with its switch, its tests and its
+files, checked in CI against every file that differs from upstream.
 
-- **Prefill on the DGX Spark and RTX Blackwell.** Asynchronously pipelined int8 GEMMs specialized for Q4_K, read in
-  place, and for Q8_0, after a one-time repack (`ggml/src/ggml-cuda/mmq-q4k-gemm.cu`, `mmq-soa-gemm.cu`).
-- **Serving many streams.** Sampling runs in parallel across slots and returns the same tokens; prefill is scheduled by
-  token budget across slots; the MTP draft length follows load.
-- **Apple GPUs.** The few-row multiply extended to 17 to 64 rows on pre-M5 chips. On M5-class GPUs, a tensor-API
-  GEMM for Q4_K, Q6_K and Q8_0 (`mul_mm_q4kt.metal`) is the default once its on-device self-test passes. An int8 GEMM
-  for Q8_0 (`mul_mm_q8i.metal`) is opt-in with `GGML_METAL_Q8_0_INT8=1`.
-- **Long context.** Flash attention that skips masked blocks, and per-sequence KV blocks in shared caches. The tree
-  has upstream's per-row KV indexing as well. A row-list KV read path on Apple GPUs is the default only on the M3
-  Ultra class (head size 256, long caches) and opt-in elsewhere with `GGML_METAL_FA_VEC_ROW_LIST=1`.
-- **Tokenization.** [toks](https://github.com/actual-computer/toks) is vendored under `vendor/toks` (Apache-2.0). It
-  serves the vocabularies it reproduces exactly against Hugging Face tokenizers, checked at load, and everything else
-  uses the native tokenizer.
-- **`actual-server`**, the fork's llama-server (see [tools/server/README-actual.md](tools/server/README-actual.md)): a
-  bounded `/v1/responses` store and strict memory fitting (`--fit-strict`).
+**NVIDIA** (DGX Spark and RTX Blackwell unless noted)
 
-Everything else is llama.cpp's, including the int8 tensor-core multiplies, the Gated DeltaNet kernels, MTP and the
-DFlash/DSpark drafters. One gap: on CUDA this tree runs its own few-row multiply (`ggml/src/ggml-cuda/mmq-few.cu`) and
-does not yet have upstream's newer variants of it for NVFP4, F8_E4M3, BF16 and HIP; those cases take the regular
-kernels.
+- int8 GEMMs for prefill: Q4_K read in place (`mmq-q4k-gemm.cu`), Q8_0 after a one-time in-place repack
+  (`mmq-soa-gemm.cu`), both with an mbarrier-ring main loop.
+- A fused f16 GEMM for Q4_K and Q6_K weights (`kqf16.cu`).
+- Prefill graph fusions around those GEMMs: one activation conversion shared by several matmuls, norms and SwiGLU
+  written in the next GEMM's input format (`fusion.cu`).
+- Flash attention that skips chunks of the KV cache the mask hides, on every GPU that runs the tensor-core kernel.
+- This tree's version of the few-row multiply (`mmq-few.cu`), on by default on the DGX Spark only. It does not have
+  upstream's newer variants for NVFP4, F8_E4M3, BF16 and HIP; those cases take the regular kernels.
+
+**Apple GPUs**
+
+- The few-row multiply extended from 16 to 64 rows on GPUs without the tensor API (M1 to M4).
+- On M5-class GPUs, a tensor-API GEMM for Q4_K, Q6_K and Q8_0 (`mul_mm_q4kt.metal`), on once its on-device
+  self-test passes. An int8 GEMM for Q8_0 (`mul_mm_q8i.metal`) is opt-in with `GGML_METAL_Q8_0_INT8=1`.
+- Flash attention: blocks hidden from a partial query tile are skipped, and a row-list K/V read that is the default
+  on the M3 Ultra only (`GGML_METAL_FA_VEC_ROW_LIST=1` elsewhere).
+- For gated delta net layers: a row-blocked kernel for head size 128, a time-major convolution for prompt
+  processing, and a fused ADD + RMS_NORM.
+
+**Long context and many streams**
+
+- Per-sequence blocks in a shared KV cache, so the kernels above can skip other sequences' chunks. Upstream's
+  per-row KV indexing is in the tree as well.
+- Sequences in non-adjacent slots decoded in one batch (CPU and CUDA).
+- The attention mask of a large batch filled on several threads.
+- Sampling for all slots of a step in parallel, returning the same tokens.
+- Prompts served oldest first under a per-step token budget. A cap on prompt tokens while other slots decode is
+  available (`--prefill-decode-cap`) and off by default.
+- For Qwen 3.5 class models, the two small projections of a gated delta net layer joined at load.
+
+**`actual-server`**, the fork's llama-server ([tools/server/README-actual.md](tools/server/README-actual.md))
+
+- What a managing process needs: `--parent-pid`, an `aci` object in `/props`, and extra `/metrics` lines.
+- A bounded `/v1/responses` store behind `previous_response_id`, and `/v1/responses/compact`.
+- Strict memory fitting (`--fit-strict`): refuse to load instead of overcommitting the host.
+- Speculative decoding policy: an embedded MTP head is used automatically (`--spec-auto`), its draft length follows
+  load, and a DSpark or DFlash drafter is checked against the target at startup.
+- Requests with a reasoning effort the chat template does not know are clamped to one it accepts.
+- A serving mode for laya decision models.
+
+**Tokenization**
+
+- [toks](https://github.com/actual-computer/toks) is vendored under `vendor/toks` (Apache-2.0). It serves the
+  vocabularies it reproduces exactly against Hugging Face tokenizers, checked at load; everything else uses the
+  native tokenizer.
+
+**Fixes upstream does not have yet**
+
+- `tool_choice: required` no longer lets a model answer without calling a tool.
+- The RPC server refuses messages above 256 MiB instead of allocating what the length prefix asks for.
+- Metal recovers after a failed command buffer, and reports free memory no larger than what the system has.
+- The prompt cache drops an entry whose state write or restore failed.
+- Video input is sampled to a bounded number of frames.
+- The converter can pin a Hugging Face revision and retries failed range reads.
+- The build pins the prebuilt web UI by version and checksum.
+
+Everything else is llama.cpp's, including the int8 tensor-core multiplies (MMQ), MTP, the DFlash/DSpark drafters and
+the base Gated DeltaNet kernels that the items above build on.
+
+The kernel routes are on by default on the hardware named, and `test-backend-ops` compares them with the CPU
+reference at the tolerance upstream uses. A few changes have no switch or no test of their own; FORK.md says which.
+The environment switches are in [docs/build.md](docs/build.md).
 
 Measurements against upstream, with the conditions for every number, are in
 [In Search of Perfection](https://actual.inc/blog/in-search-of-perfection).
-
-The fork's paths are on by default where `test-backend-ops` holds them to the same tolerance as upstream's against the
-CPU reference. The environment switches that turn them off are in [docs/build.md](docs/build.md).
 
 ## Tracking upstream
 

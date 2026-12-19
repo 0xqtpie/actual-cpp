@@ -1190,23 +1190,6 @@ common_params_fit_status common_fit_params_with_shared_host(
                                  margins, n_ctx_min, extra, log_level, shared_host_device);
 }
 
-// C ABI entry, one model file and no extra model
-enum common_params_fit_status common_fit_params(
-        const char * path_model,
-        llama_model_params * mparams,
-        llama_context_params * cparams,
-        float * tensor_split,
-        llama_model_tensor_buft_override * tensor_buft_overrides,
-        size_t * margins,
-        uint32_t n_ctx_min,
-        ggml_log_level log_level) {
-    if (path_model == nullptr) {
-        return COMMON_PARAMS_FIT_STATUS_ERROR;
-    }
-    return common_fit_params_run({ path_model }, mparams, cparams, tensor_split, tensor_buft_overrides,
-                                 margins, n_ctx_min, nullptr, log_level, nullptr);
-}
-
 std::vector<common_memory_breakdown_row> common_memory_breakdown_rows(const struct llama_context * ctx) {
     const auto * model = llama_get_model(ctx);
 

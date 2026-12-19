@@ -2,6 +2,7 @@
 #include "actual-policy.h"
 
 #include "actual-laya.h"
+#include "arg.h"
 #include "chat.h"
 #include "common.h"
 #include "laya-decision.h"
@@ -27,8 +28,8 @@ bool aci_server_configure_speculative(
         common_params & params, std::string & dspark_status, common_params & fallback_params) {
     dspark_status = "not_configured";
 
-    // the embedded-MTP-head auto rule
-    aci_configure_mtp_auto(params);
+    // the embedded-MTP-head auto rule; a no-op when common_models_handler_apply() already applied it
+    common_params_apply_mtp_defaults(params);
 
     // the load-failure retry keeps everything but the block drafter
     fallback_params = params;

@@ -1646,11 +1646,6 @@ static void ggml_metal_device_init_q8i(ggml_metal_device_t dev) {
         return;
     }
 
-    const char * env_map = getenv("GGML_METAL_Q8_0_INT8_MAP");
-    if (env_map && strcmp(env_map, "api") == 0) {
-        fm_ok = false;
-    }
-
     bool ok = false;
     if (fm_ok) {
         ok = ggml_metal_q8i_self_test(dev, lib, true);

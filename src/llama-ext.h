@@ -249,10 +249,3 @@ LLAMA_API uint32_t llama_model_n_tokens_delay(const struct llama_model * model);
 // each sequence is paired with an unconditional one at n_seq_max / 2 + seq_id, in a unified KV cache
 LLAMA_API bool llama_model_classifier_free_guidance(const struct llama_model * model);
 
-// true when the model's graph publishes res->t_layer_inp[il] (the pre-norm residual
-// stream of every layer), which DFlash/EAGLE3 target-side extraction requires
-LLAMA_API bool llama_model_extracts_layer_inp(const struct llama_model * model);
-
-// true when the model's graph also publishes res->t_layer_inp[n_layer] (the final
-// residual entering the output norm), which a drafter requests via layer id == n_layer
-LLAMA_API bool llama_model_extracts_layer_inp_final(const struct llama_model * model);

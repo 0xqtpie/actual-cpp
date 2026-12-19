@@ -133,61 +133,6 @@ static bool aci_gguf_open(const std::string & path, gguf_context_ptr & out) {
     return true;
 }
 
-// ---------------------------------------------------------------------------
-// MTP head detection
-// ---------------------------------------------------------------------------
-
-bool aci_model_path_has_mtp_head(const std::string & path) {
-    if (path.empty() || !string_ends_with(path, ".gguf")) {
-        return false;
-    }
-
-    gguf_init_params params {};
-    params.no_alloc = true;
-    params.ctx      = nullptr;
-
-    gguf_context * ctx = gguf_init_from_file(path.c_str(), params);
-    if (ctx == nullptr) {
-        return false;
-    }
-
-    bool has_mtp = false;
-    const int64_t n_kv = gguf_get_n_kv(ctx);
-    for (int64_t i = 0; i < n_kv; ++i) {
-        const char * key_cstr = gguf_get_key(ctx, i);
-        if (key_cstr == nullptr) {
-            continue;
-        }
-
-        const std::string_view key(key_cstr);
-        if (!string_ends_with(key, ".nextn_predict_layers")) {
-            continue;
-        }
-
-        switch (gguf_get_kv_type(ctx, i)) {
-            case GGUF_TYPE_UINT32:
-                has_mtp = gguf_get_val_u32(ctx, i) > 0;
-                break;
-            case GGUF_TYPE_INT32:
-                has_mtp = gguf_get_val_i32(ctx, i) > 0;
-                break;
-            case GGUF_TYPE_UINT64:
-                has_mtp = gguf_get_val_u64(ctx, i) > 0;
-                break;
-            case GGUF_TYPE_INT64:
-                has_mtp = gguf_get_val_i64(ctx, i) > 0;
-                break;
-            default:
-                has_mtp = true;
-                break;
-        }
-        break;
-    }
-
-    gguf_free(ctx);
-    return has_mtp;
-}
-
 bool aci_has_local_cuda_device() {
     if (ggml_backend_reg_count() == 0) {
         ggml_backend_load_all();
@@ -208,49 +153,6 @@ bool aci_has_local_cuda_device() {
     }
 
     return false;
-}
-
-// ---------------------------------------------------------------------------
-// MTP policy
-// ---------------------------------------------------------------------------
-
-void aci_configure_mtp(common_params & params, const std::string & mtp_draft_path) {
-    if (!mtp_draft_path.empty()) {
-        params.speculative.draft.mparams.path = mtp_draft_path;
-        params.speculative.types = { COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
-        params.speculative.draft.n_max = 4;
-        params.speculative.draft.n_min = 0;
-        return;
-    }
-
-    if (aci_model_path_has_mtp_head(params.model.path)) {
-        params.speculative.types = { COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
-        params.speculative.draft.n_max = 4;
-        params.speculative.draft.n_min = 0;
-    }
-}
-
-static bool aci_speculative_is_default_unset(const common_params & params) {
-    return !params.speculative.types_user_set &&
-           params.speculative.types.size() == 1 &&
-           params.speculative.types[0] == COMMON_SPECULATIVE_TYPE_NONE;
-}
-
-void aci_configure_mtp_auto(common_params & params) {
-    if (!params.aci_spec_auto) {
-        return;
-    }
-    if (!params.aci_dspark_draft.empty()) {
-        // an explicit block drafter takes over instead
-        return;
-    }
-    if (aci_speculative_is_default_unset(params) && !params.speculative.has_dft() && !params.embedding &&
-            aci_model_path_has_mtp_head(params.model.path)) {
-        params.speculative.types = { COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
-        params.speculative.draft.n_max = 4;
-        params.speculative.draft.n_min = 0;
-        LOG_INF("%s: model has MTP head - enabling speculative draft-mtp\n", __func__);
-    }
 }
 
 // ---------------------------------------------------------------------------

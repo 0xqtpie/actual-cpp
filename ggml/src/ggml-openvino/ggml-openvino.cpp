@@ -2767,7 +2767,7 @@ static ggml_openvino_op_support is_op_supported_case(const ggml_tensor * op) {
     case GGML_OP_FLASH_ATTN_EXT: {
         // K/V streams picked by index (ggml_flash_attn_ext_set_kv_streams) are not implemented
         if (op->src[GGML_FLASH_ATTN_EXT_SRC_KV_STREAMS] != nullptr) {
-            return true;
+            return {false, "FLASH_ATTN_EXT with K/V streams is not supported"};
         }
         float scale = 1.0f;
         float max_bias = 0.0f;

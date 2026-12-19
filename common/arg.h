@@ -134,6 +134,10 @@ void common_print_available_devices();
 // parse input arguments from CLI into a map
 bool common_params_to_map(int argc, char ** argv, llama_example ex, std::map<common_arg, std::string> & out_map);
 
+// Actual fork: the embedded-MTP-head auto rule (--spec-auto). With no explicit speculative config, a model whose
+// GGUF has an MTP head runs draft-mtp with n_max 4. common_models_handler_apply() calls it once the model path is known.
+void common_params_apply_mtp_defaults(common_params & params);
+
 // populate preset-only arguments
 // these arguments are not treated as command line arguments
 // see: https://github.com/ggml-org/llama.cpp/issues/18163

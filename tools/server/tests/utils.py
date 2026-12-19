@@ -827,6 +827,21 @@ class ServerPreset:
         return server
 
     @staticmethod
+    def tinytext() -> ServerProcess:
+        # the small text model that the generic server tests run on
+        server = ServerProcess()
+        server.offline = True # will be downloaded by load_all()
+        server.model_hf_file = None
+        server.model_hf_repo = "ggml-org-dev/tinygemma3-GGUF:Q8_0"
+        server.model_alias = "tinytext"
+        server.n_ctx = 512
+        server.n_batch = 32
+        server.n_slots = 2
+        server.n_predict = 64
+        server.seed = 42
+        return server
+
+    @staticmethod
     def tinygemma3() -> ServerProcess:
         server = ServerProcess()
         server.offline = True # will be downloaded by load_all()

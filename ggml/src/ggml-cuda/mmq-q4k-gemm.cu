@@ -14,7 +14,7 @@
 // 3-stage cp.async ring, 1 CTA/SM. Per sub-block the epilogue is the Q8_0 SoA chain
 // acc = RN(float(dot) * RN(d*sc_b * dx_b) + acc) (d*sc_b is exact in fp32). The min term runs once per
 // superblock and output as one m16n8k8 f16 mma (A = the mins, exact in f16; B = the f16 sums) followed by
-// acc = RN(-dmin * t + acc). GGML_CUDA_Q4K_GEMM_MINFFMA=1 builds the per-sub-block FFMA form instead (bench twin).
+// acc = RN(-dmin * t + acc).
 //
 // X layout: Xq int8[M][K] row-major, Xd fp32[K/32][M], Xs f16[K/256][M][8].
 // Not bitwise vs MMQ (same int8 activations, more precise scales, different rounding points).
@@ -38,12 +38,6 @@
 
 #ifndef GGML_CUDA_Q4K_GEMM_PLANT
 #define GGML_CUDA_Q4K_GEMM_PLANT 0
-#endif
-#ifndef GGML_CUDA_Q4K_GEMM_MINFFMA
-#define GGML_CUDA_Q4K_GEMM_MINFFMA 0
-#endif
-#ifndef Q4G_PROBE
-#define Q4G_PROBE 0
 #endif
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
@@ -361,7 +355,7 @@ mmq_q4k_gemm_kernel(const char * __restrict__ W, const int8_t * __restrict__ Xq,
             q4g_cp_async_commit();
         }
         const int lsb = it / Q4G_SB_STAGES, q = it % Q4G_SB_STAGES;
-        if (Q4G_PROBE != 3 && q == 0 && lsb + 1 < nsb) {
+        if (q == 0 && lsb + 1 < nsb) {
             // next superblock's header landed with this stage's group; its readers start 4 barriers later
             const uint4 h = q4g_lds_u4(sbase + Q4G_RH_BASE + ((lsb + 1) & 1) * Q4G_RH_SLOT + tid * 16);
             q4g_decode_row(sbase + Q4G_DEC_BASE + ((lsb + 1) & 1) * Q4G_DEC_SLOT + tid * Q4G_DEC_ROW, h, tid);
@@ -388,16 +382,6 @@ mmq_q4k_gemm_kernel(const char * __restrict__ W, const int8_t * __restrict__ Xq,
             float2 dx[Q4G_NI];
 #pragma unroll
             for (int ni = 0; ni < Q4G_NI; ni++) dx[ni] = q4g_lds_f2(st + q4g_sdx_off(j, q4g_dx_tok(warp_m, ni, lane)));
-#if GGML_CUDA_Q4K_GEMM_MINFFMA
-            float2 sx[Q4G_NI];
-#pragma unroll
-            for (int ni = 0; ni < Q4G_NI; ni++) {
-                const int tok = q4g_dx_tok(warp_m, ni, lane);
-                const uint32_t w0 = q4g_lds_u32(xss + tok * 16 + 4 * (sb >> 1));
-                const uint32_t w1 = q4g_lds_u32(xss + (tok + 1) * 16 + 4 * (sb >> 1));
-                sx[ni] = (sb & 1) ? make_float2(q4g_half_hi(w0), q4g_half_hi(w1)) : make_float2(q4g_half_lo(w0), q4g_half_lo(w1));
-            }
-#endif
 
             float dwj[Q4G_MI][2];
 #pragma unroll
@@ -412,20 +396,9 @@ mmq_q4k_gemm_kernel(const char * __restrict__ W, const int8_t * __restrict__ Xq,
             for (int mi = 0; mi < Q4G_MI; mi++) {
                 uint32_t a[4];
                 q4g_ldsm_x4(a[0], a[1], a[2], a[3], st + q4g_a_ldsm_off(warp_n, mi, lane));
-#if Q4G_PROBE != 1
 #pragma unroll
                 for (int k = 0; k < 4; k++) a[k] &= j == 0 ? 0x0F0F0F0Fu : 0xF0F0F0F0u;
-#endif
                 const float dw[2] = { dwj[mi][0], dwj[mi][1] };
-#if GGML_CUDA_Q4K_GEMM_MINFFMA
-                float mw[2];
-#pragma unroll
-                for (int h = 0; h < 2; h++) {
-                    const int row = q4g_row(warp_n, mi, h, lane);
-                    const uint32_t mword = q4g_lds_u32(dec + row * Q4G_DEC_ROW + 32 + 4 * (sb >> 1));
-                    mw[h] = q4g_lds_f32(dec + row * Q4G_DEC_ROW + 48) * ((sb & 1) ? q4g_half_hi(mword) : q4g_half_lo(mword));
-                }
-#endif
 #pragma unroll
                 for (int ni = 0; ni < Q4G_NI; ni++) {
                     int d[4];
@@ -436,14 +409,10 @@ mmq_q4k_gemm_kernel(const char * __restrict__ W, const int8_t * __restrict__ Xq,
                         const float fdot = __int2float_rn(d[r]);
                         const float p    = __fmul_rn(dw[h], (r & 1) ? dx[ni].y : dx[ni].x);
                         acc[mi][ni][r] = __fmaf_rn(fdot, p, acc[mi][ni][r]);
-#if GGML_CUDA_Q4K_GEMM_MINFFMA
-                        acc[mi][ni][r] = __fmaf_rn(mw[h], (r & 1) ? sx[ni].y : sx[ni].x, acc[mi][ni][r]);
-#endif
                     }
                 }
             }
         }
-#if !GGML_CUDA_Q4K_GEMM_MINFFMA && Q4G_PROBE != 2
         if (q == Q4G_SB_STAGES - 1) {
             // min term of the superblock: t = sum_b m_b * sx_b (f16 mma, fp32 accumulate), acc += -dmin * t
             uint32_t bs[Q4G_NI];
@@ -467,7 +436,6 @@ mmq_q4k_gemm_kernel(const char * __restrict__ W, const int8_t * __restrict__ Xq,
                 }
             }
         }
-#endif
     }
     q4g_cp_async_wait<0>();
     } else {
@@ -515,7 +483,7 @@ mmq_q4k_gemm_kernel(const char * __restrict__ W, const int8_t * __restrict__ Xq,
                 if (warp == (int) (blockIdx.x % (Q4G_NTHREADS / 32))) __nanosleep(20000);
             }
             const int lsb = it / Q4G_SB_STAGES, q = it % Q4G_SB_STAGES;
-            if (Q4G_PROBE != 3 && q == 1 && lsb + 1 < nsb) {
+            if (q == 1 && lsb + 1 < nsb) {
                 // next superblock's header landed with stage q == 0's group (this thread's own copy)
                 const uint4 h = q4g_lds_u4(sbase + Q4G_RH_BASE + ((lsb + 1) & 1) * Q4G_RH_SLOT + tid * 16);
                 q4g_decode_row(sbase + Q4G_DEC_BASE + ((lsb + 1) & 1) * Q4G_DEC_SLOT + tid * Q4G_DEC_ROW, h, tid);
@@ -541,16 +509,6 @@ mmq_q4k_gemm_kernel(const char * __restrict__ W, const int8_t * __restrict__ Xq,
                 float2 dx[Q4G_NI];
 #pragma unroll
                 for (int ni = 0; ni < Q4G_NI; ni++) dx[ni] = q4g_lds_f2(st + q4g_sdx_off(j, q4g_dx_tok(warp_m, ni, lane)));
-#if GGML_CUDA_Q4K_GEMM_MINFFMA
-                float2 sx[Q4G_NI];
-#pragma unroll
-                for (int ni = 0; ni < Q4G_NI; ni++) {
-                    const int tok = q4g_dx_tok(warp_m, ni, lane);
-                    const uint32_t w0 = q4g_lds_u32(xss + tok * 16 + 4 * (sb >> 1));
-                    const uint32_t w1 = q4g_lds_u32(xss + (tok + 1) * 16 + 4 * (sb >> 1));
-                    sx[ni] = (sb & 1) ? make_float2(q4g_half_hi(w0), q4g_half_hi(w1)) : make_float2(q4g_half_lo(w0), q4g_half_lo(w1));
-                }
-#endif
 
                 float dwj[Q4G_MI][2];
 #pragma unroll
@@ -565,20 +523,9 @@ mmq_q4k_gemm_kernel(const char * __restrict__ W, const int8_t * __restrict__ Xq,
                 for (int mi = 0; mi < Q4G_MI; mi++) {
                     uint32_t a[4];
                     q4g_ldsm_x4(a[0], a[1], a[2], a[3], st + q4g_a_ldsm_off(warp_n, mi, lane));
-#if Q4G_PROBE != 1
 #pragma unroll
                     for (int k = 0; k < 4; k++) a[k] &= j == 0 ? 0x0F0F0F0Fu : 0xF0F0F0F0u;
-#endif
                     const float dw[2] = { dwj[mi][0], dwj[mi][1] };
-#if GGML_CUDA_Q4K_GEMM_MINFFMA
-                    float mw[2];
-#pragma unroll
-                    for (int h = 0; h < 2; h++) {
-                        const int row = q4g_row(warp_n, mi, h, lane);
-                        const uint32_t mword = q4g_lds_u32(dec + row * Q4G_DEC_ROW + 32 + 4 * (sb >> 1));
-                        mw[h] = q4g_lds_f32(dec + row * Q4G_DEC_ROW + 48) * ((sb & 1) ? q4g_half_hi(mword) : q4g_half_lo(mword));
-                    }
-#endif
 #pragma unroll
                     for (int ni = 0; ni < Q4G_NI; ni++) {
                         int d[4];
@@ -589,14 +536,10 @@ mmq_q4k_gemm_kernel(const char * __restrict__ W, const int8_t * __restrict__ Xq,
                             const float fdot = __int2float_rn(d[r]);
                             const float p    = __fmul_rn(dw[h], (r & 1) ? dx[ni].y : dx[ni].x);
                             acc[mi][ni][r] = __fmaf_rn(fdot, p, acc[mi][ni][r]);
-#if GGML_CUDA_Q4K_GEMM_MINFFMA
-                            acc[mi][ni][r] = __fmaf_rn(mw[h], (r & 1) ? sx[ni].y : sx[ni].x, acc[mi][ni][r]);
-#endif
                         }
                     }
                 }
             }
-#if !GGML_CUDA_Q4K_GEMM_MINFFMA && Q4G_PROBE != 2
             if (q == Q4G_SB_STAGES - 1) {
                 // min term of the superblock: t = sum_b m_b * sx_b (f16 mma, fp32 accumulate), acc += -dmin * t
                 uint32_t bs[Q4G_NI];
@@ -620,7 +563,6 @@ mmq_q4k_gemm_kernel(const char * __restrict__ W, const int8_t * __restrict__ Xq,
                     }
                 }
             }
-#endif
             rs = cs;
             if (++cs == NS) { cs = 0; cph ^= 1u; }
             if (++ps == NS) { ps = 0; pph ^= 1u; }

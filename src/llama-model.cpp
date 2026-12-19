@@ -3974,14 +3974,6 @@ int32_t llama_model_n_head_kv(const llama_model * model) {
     return model->hparams.n_head_kv();
 }
 
-int32_t llama_model_n_embd_head_k(const llama_model * model) {
-    return model->hparams.n_embd_head_k();
-}
-
-int32_t llama_model_n_embd_head_v(const llama_model * model) {
-    return model->hparams.n_embd_head_v();
-}
-
 int32_t llama_model_n_swa(const llama_model * model) {
     // dsv4 kv-cache has SWA but it cannot be used as a rollback because of
     // other compression ratios, so we return 0 here
@@ -4489,14 +4481,6 @@ void llama_model_base::create_tensor_qkv(llama_layer & layer, int bid,
         layer.wk_b = create_tensor(tn(LLM_TENSOR_ATTN_K, "bias", bid), {n_embd_k_}, TENSOR_NOT_REQUIRED);
         layer.wv_b = create_tensor(tn(LLM_TENSOR_ATTN_V, "bias", bid), {n_embd_v_}, TENSOR_NOT_REQUIRED);
     }
-}
-
-bool llama_model_extracts_layer_inp(const struct llama_model * model) {
-    return llm_arch_extracts_layer_inp(model->arch);
-}
-
-bool llama_model_extracts_layer_inp_final(const struct llama_model * model) {
-    return llm_arch_extracts_layer_inp_final(model->arch);
 }
 
 llama_model_base::nextn_flags_t llama_model_base::nextn_flags(llama_model_loader & ml, llm_tensor trunk_probe) const {

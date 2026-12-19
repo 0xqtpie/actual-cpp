@@ -3,37 +3,14 @@
 #include "ggml.h"
 #include "llama.h"
 
-#ifdef __cplusplus
 #include <string>
 #include <vector>
-#endif
-
-// The declarations in the extern "C" block use only C types and the implementations in
-// common/fit.cpp catch exceptions before returning, so they are safe to expose as a C ABI.
-// The unmangled symbols let FFI consumers (e.g. a Rust crate via bindgen) resolve them.
-#ifdef __cplusplus
-extern "C" {
-#endif
 
 enum common_params_fit_status {
     COMMON_PARAMS_FIT_STATUS_SUCCESS = 0, // found allocations that are projected to fit
     COMMON_PARAMS_FIT_STATUS_FAILURE = 1, // could not find allocations that are projected to fit
     COMMON_PARAMS_FIT_STATUS_ERROR   = 2, // a hard error occurred, e.g. because no model could be found at the specified path
 };
-
-// C ABI entry: fits one model file, with no extra model (see the C++ overload below)
-enum common_params_fit_status common_fit_params(
-                         const char * path_model,
-          struct llama_model_params * mparams,
-        struct llama_context_params * cparams,
-                              float * tensor_split,
-   struct llama_model_tensor_buft_override * tensor_buft_overrides,
-                             size_t * margins,
-                           uint32_t   n_ctx_min,
-                enum ggml_log_level   log_level);
-
-#ifdef __cplusplus
-}  // extern "C"
 
 // a second model that shares the devices of the main model, e.g. a draft model
 //   - its context follows the context of the main model, so its memory is measured again whenever that context changes
@@ -174,5 +151,3 @@ common_params_fit_status common_fit_params_with_shared_host(
        const common_fit_extra_model * extra,
                      ggml_log_level   log_level,
                  ggml_backend_dev_t   shared_host_device);
-
-#endif // __cplusplus
