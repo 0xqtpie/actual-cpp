@@ -318,8 +318,7 @@ tests/test-metal-fa-vec-row-list.cpp
 
 A row-blocked gated delta net kernel for head size 128, a time-major concat and convolution for prefill, a
 four-wide f32 copy, 32 convolution channels per threadgroup, a fused ADD + RMS_NORM (+ MUL), and a static-K tile
-in the tensor matmul. In `ssm.metal`, four loops that upstream unrolls are plain loops here; no fork commit made
-that change, so it looks like a leftover of a merge.
+in the tensor matmul.
 
 ```paths
 ggml/src/ggml-metal/kernels/gated_delta_net.metal
@@ -572,8 +571,7 @@ The server turns on an embedded MTP head by itself, takes a sidecar MTP drafter,
 drafter at startup and reloads without it on failure, and lets the MTP draft length follow load. The entry also
 holds load-time checks that turn a malformed drafter into a named error, and layer-input taps in five model
 graphs. Those checks should be offered upstream. The MTP auto rule is implemented twice (`common/arg.cpp` and
-`actual-policy.cpp`), `aci_configure_mtp` is called only by a test, and `kimi-linear.cpp` keeps an assert from a
-rollback experiment that is not in effect.
+`actual-policy.cpp`), and `aci_configure_mtp` is called only by a test.
 
 ```paths
 tools/server/actual-policy.cpp
@@ -843,8 +841,8 @@ tools/mtmd/mtmd-helper-video-ffmpeg.cpp
 - Tests: `gguf-py/tests/test_utility.py`, `test-convert-hf-to-gguf-options`.
 
 `convert_hf_to_gguf.py --remote-revision` pins the Hugging Face revision for every remote read, and remote range
-reads retry on 429 and 5xx. Most of the changed lines in `gguf-py/gguf/utility.py` are a reformat that only
-widens the difference from upstream.
+reads retry on 429 and 5xx. `gguf-py/gguf/utility.py` also lacks the class docstring
+upstream has, because its example names a retired test model (`model-policy`).
 
 ```paths
 convert_hf_to_gguf.py
@@ -904,8 +902,8 @@ grammars/README.md
 - Class: INFRA
 
 `tests/CMakeLists.txt` registers the tests of the entries above, and `tests/test-backend-ops.cpp` holds their
-cases and the route counters they check. The root `CMakeLists.txt` adds the `ACI_TOKS` option and a fix for
-configuring the `llama` app without the tools.
+cases and the route counters they check. The root `CMakeLists.txt` adds the `ACI_TOKS` option, a default install
+rpath for shared-library builds, and a fix for configuring the `llama` app without the tools.
 `.gitattributes` keeps the pre-tokenizer references byte-exact on checkout. `.gitignore` has three entries with
 nothing to ignore (`/.continuation.md`, `local-sdk/`, `/actual-cpp-*.tar.gz/`).
 
@@ -978,51 +976,7 @@ scripts/tests/test_fork_manifest.py
 
 ## Unjustified
 
-These differ from upstream and no reason was found. Each is a candidate for deletion or for taking upstream's
-file back.
-
-### `whitespace-only`: model files that differ by one blank line
-
-- Class: UNJUSTIFIED
-
-Thirteen files under `src/models` differ from upstream only by a removed trailing blank line. No fork commit
-outside merges touches them. Restoring upstream's bytes removes them from the delta.
-
-```paths
-src/models/deepseek2ocr.cpp
-src/models/granite-moe.cpp
-src/models/hunyuan-dense.cpp
-src/models/jina-bert-v2.cpp
-src/models/jina-bert-v3.cpp
-src/models/lfm2moe.cpp
-src/models/llama-embed.cpp
-src/models/mamba2.cpp
-src/models/minicpm.cpp
-src/models/mistral4.cpp
-src/models/nomic-bert-moe.cpp
-src/models/nomic-bert.cpp
-src/models/phimoe.cpp
-```
-
-### `orphaned-files`: scripts and fixtures nothing refers to
-
-- Class: UNJUSTIFIED
-
-- `examples/model-conversion/scripts/utils/tensor-info.py`: upstream deleted this file; it survives here and
-  nothing refers to it.
-- `scripts/bench-metal-prefill-regress.sh`, `scripts/run-dspark-smoke.sh` and
-  `scripts/benchmark-upstream-comparison.sh`: no document, test or workflow in the public tree refers to them.
-- `tests/laya/demo_input.json`: nothing refers to it.
-
-Deleting them needs no other change.
-
-```paths
-examples/model-conversion/scripts/utils/tensor-info.py
-scripts/bench-metal-prefill-regress.sh
-scripts/run-dspark-smoke.sh
-scripts/benchmark-upstream-comparison.sh
-tests/laya/demo_input.json
-```
+These differ from upstream and no reason was found.
 
 ### `dropped-upstream-tests`: upstream tests absent without a recorded reason
 
@@ -1040,18 +994,4 @@ tools/server/tests/unit/test_cache_disk.py
 tools/server/tests/unit/test_metrics.py
 tools/server/tests/unit/test_service.py
 tests/test-quantize-be.sh
-```
-
-### `unexplained-hunks`: small differences with no purpose found
-
-- Class: UNJUSTIFIED
-
-- `src/llama-model-loader.cpp`: an explicit instantiation of `get_key<bool>` for a string key that nothing calls.
-- `tools/server/server-http.cpp`: one added debug log line.
-
-Both files can take upstream's bytes back.
-
-```paths
-src/llama-model-loader.cpp
-tools/server/server-http.cpp
 ```

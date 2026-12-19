@@ -230,9 +230,6 @@ static ggml_tensor * causal_conv1d(ggml_cgraph * gf, ggml_context * ctx0, ggml_t
 
 llama_model_kimi_linear::graph::graph(const llm_graph_params & params) :
     llm_build_delta_net_base(params) {
-    // this graph stores one conv and one delta-net state per sequence, no rollback snapshots
-    GGML_ASSERT(cparams.n_rs_seq == 0);
-
     ggml_tensor * cur;
     ggml_tensor * inpL;
 

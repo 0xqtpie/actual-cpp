@@ -750,9 +750,10 @@ if (GGML_METAL)
                ARGS test -b MTL0 -o MUL_MAT -p "type_a=q(4_K|6_K|8_0)")
     set_tests_properties(test-backend-ops-metal-kq-min64 PROPERTIES ENVIRONMENT GGML_METAL_Q4KT_MIN_NE11=64)
     # prefill flash attention runs on the tensor API by default; keep the simdgroup kernel covered for f16 K/V
+    # (GGML_METAL_TENSOR_DISABLE turns every tensor-API kernel off, there is no switch for flash attention alone)
     llama_test(test-backend-ops NAME test-backend-ops-metal-fa-off
                ARGS test -b MTL0 -o FLASH_ATTN_EXT -p "type_K=f16")
-    set_tests_properties(test-backend-ops-metal-fa-off PROPERTIES ENVIRONMENT GGML_METAL_FA_TENSOR=0)
+    set_tests_properties(test-backend-ops-metal-fa-off PROPERTIES ENVIRONMENT GGML_METAL_TENSOR_DISABLE=1)
 endif()
 
 # the tensor API kernels come from a separate metallib - check they produce correct results

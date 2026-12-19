@@ -790,8 +790,6 @@ static void process_handler_response(server_http_req_ptr && request, server_http
             const bool has_next = response->next(chunk);
             if (!chunk.empty()) {
                 if (!sink.write(chunk.data(), chunk.size())) {
-                    // peer is gone, stop the wire path here
-                    SRV_DBG("%s", "http: sink.write failed, connection closed\n");
                     return false;
                 }
                 SRV_DBG("http: streamed chunk: %s\n", chunk.c_str());
