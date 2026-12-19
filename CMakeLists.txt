@@ -78,6 +78,24 @@ endif()
 
 option(BUILD_SHARED_LIBS "build shared libraries" ${BUILD_SHARED_LIBS_DEFAULT})
 
+# Actual fork: let installed shared-library builds find their libraries. Without an install rpath the installed
+# tools cannot load the libraries installed next to them. Applies only when the user has not set one.
+if (BUILD_SHARED_LIBS AND NOT WIN32 AND NOT DEFINED CMAKE_INSTALL_RPATH)
+    include(GNUInstallDirs)
+    if (APPLE)
+        set(LLAMA_RPATH_ORIGIN "@loader_path")
+    else()
+        set(LLAMA_RPATH_ORIGIN "$ORIGIN")
+    endif()
+    if (IS_ABSOLUTE "${CMAKE_INSTALL_BINDIR}" OR IS_ABSOLUTE "${CMAKE_INSTALL_LIBDIR}")
+        set(CMAKE_INSTALL_RPATH "${CMAKE_INSTALL_FULL_LIBDIR}")
+    else()
+        file(RELATIVE_PATH LLAMA_RPATH_BIN_TO_LIB "/${CMAKE_INSTALL_BINDIR}" "/${CMAKE_INSTALL_LIBDIR}")
+        # the first entry is for the tools, the second for the libraries themselves
+        set(CMAKE_INSTALL_RPATH "${LLAMA_RPATH_ORIGIN}/${LLAMA_RPATH_BIN_TO_LIB};${LLAMA_RPATH_ORIGIN}")
+    endif()
+endif()
+
 if (WIN32)
     add_compile_definitions(_CRT_SECURE_NO_WARNINGS)
 endif()

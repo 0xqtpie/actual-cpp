@@ -44,6 +44,7 @@ cmake --build build --config Release
 
 - For faster compilation, add the `-j` argument to run multiple jobs in parallel, or use a generator that does this automatically such as Ninja. For example, `cmake --build build --config Release -j 8` will run 8 jobs in parallel.
 - For faster repeated compilation, install [ccache](https://ccache.dev/)
+- `cmake --install build --prefix <dir>` installs the tools and libraries. Shared-library builds on macOS and Linux get an install rpath that points from `bin` to `lib` (`@loader_path/../lib` or `$ORIGIN/../lib`), so the installed tools run from any prefix; set `CMAKE_INSTALL_RPATH` yourself to override it.
 - For debug builds, there are two cases:
 
     1. Single-config generators (e.g. default = `Unix Makefiles`; note that they just ignore the `--config` flag):
