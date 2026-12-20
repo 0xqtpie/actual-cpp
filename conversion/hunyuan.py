@@ -32,7 +32,15 @@ class HunYuanMoEModel(TextModel):
         # 2. Reverse-engineer the merges list from mergeable_ranks
         merges = []
         vocab = {}
-        mergeable_ranks = tokenizer.mergeable_ranks
+        vocab_size = self.hparams["vocab_size"]
+        if hasattr(tokenizer, "mergeable_ranks"):
+            # the repo's own tiktoken class (tokenization_hy.py + hy.tiktoken)
+            mergeable_ranks = tokenizer.mergeable_ranks
+            special_tokens = tokenizer.special_tokens
+            assert tokenizer.vocab_size == vocab_size
+        else:
+            # the repo dropped tokenization_hy.py and ships only tokenizer.json
+            mergeable_ranks, special_tokens = self._tiktoken_vocab_from_tokenizer_json(vocab_size)
         for token, rank in mergeable_ranks.items():
             vocab[QwenModel.token_bytes_to_string(token)] = rank
             if len(token) == 1:
@@ -42,9 +50,6 @@ class HunYuanMoEModel(TextModel):
                 merges.append(' '.join(map(QwenModel.token_bytes_to_string, merged)))
 
         # 3. Generate the tokens and toktypes lists
-        vocab_size = self.hparams["vocab_size"]
-        assert tokenizer.vocab_size == vocab_size
-        special_tokens = tokenizer.special_tokens
         reverse_vocab = {id_ : encoded_tok for encoded_tok, id_ in {**vocab, **special_tokens}.items()}
         tokens: list[str] = []
         toktypes: list[int] = []
@@ -72,6 +77,28 @@ class HunYuanMoEModel(TextModel):
         special_vocab.add_to_gguf(self.gguf_writer)
         # FIX for BOS token: Overwrite incorrect id read from config.json
         self.gguf_writer.add_bos_token_id(127959) # <|bos|>
+
+    def _tiktoken_vocab_from_tokenizer_json(self, vocab_size: int) -> tuple[dict[bytes, int], dict[str, int]]:
+        # tokenizer.json carries the same data as hy.tiktoken: model.vocab is mergeable_ranks
+        # in byte-level form and added_tokens are the special tokens
+        from transformers.convert_slow_tokenizer import bytes_to_unicode
+        with open(self.dir_model / "tokenizer.json", "r", encoding="utf-8") as f:
+            tokenizer_json = json.load(f)
+        byte_decoder = {v: k for k, v in bytes_to_unicode().items()}
+        special_tokens: dict[str, int] = {t["content"]: t["id"] for t in tokenizer_json["added_tokens"]}
+        mergeable_ranks: dict[bytes, int] = {
+            bytes(byte_decoder[c] for c in token): rank
+            for token, rank in sorted(tokenizer_json["model"]["vocab"].items(), key=lambda item: item[1])
+            if token not in special_tokens
+        }
+        # tokenization_hy.py: 5 named special tokens, then <|extra_0|> .. <|extra_204|>.
+        # tokenizer.json lost the last one, restore whatever is missing up to vocab_size
+        extras_start = len(mergeable_ranks) + 5
+        used_ids = set(special_tokens.values())
+        for i in range(extras_start, vocab_size):
+            if i not in used_ids:
+                special_tokens[f"<|extra_{i - extras_start}|>"] = i
+        return mergeable_ranks, special_tokens
 
     def set_gguf_parameters(self):
         super().set_gguf_parameters()

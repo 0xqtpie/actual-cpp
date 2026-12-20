@@ -679,6 +679,18 @@ server_tokens format_prompt_rerank(
         const std::vector<raw_buffer> & doc_files,
         const mtmd_helper_init_opt & init_opt);
 
+// batch version of format_prompt_rerank: tokenizes query once (when no rerank template is set)
+// and batch-tokenizes all text-only documents via common_tokenize_batch().
+std::vector<server_tokens> format_prompts_rerank(
+        const struct llama_model * model,
+        const struct llama_vocab * vocab,
+        mtmd_context * mctx,
+        const std::string & query,
+        const std::vector<std::string> & docs,
+        const std::vector<raw_buffer> & query_files,
+        const std::vector<std::vector<raw_buffer>> & doc_files,
+        const mtmd_helper_init_opt & init_opt);
+
 // simple implementation of a pipe
 // used for streaming data between threads
 template<typename T>

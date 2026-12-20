@@ -1,0 +1,68 @@
+name: toks families
+description: >-
+  Judge the toks families whose vocab GGUFs are not in the tree (tests/toks-fixtures/families-4,
+  families-special-tokens, families-5 and families-6). The vocabs are
+  rebuilt from the pinned Hugging Face revisions with the tree's converter, checked byte for byte against the
+  committed sha256s and cached, so Hugging Face is contacted only when the pins, the generator or the converter
+  change. Then the tokenizer tests run with ACI_TOKS_VOCAB_DIR set, and none of them may be skipped.
+
+runs:
+  using: composite
+  steps:
+    - name: Vocab cache
+      id: vocabs
+      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      with:
+        path: toks-vocabs
+        key: >-
+          toks-vocabs-${{ hashFiles('tests/toks-fixtures/*/VOCAB_SHA256SUMS', 'tests/toks-fixtures/*/tools/specs.json',
+          'tests/toks-fixtures/tools/toks_family.py', 'tests/toks-fixtures/tools/make_vocabs.sh',
+          'convert_hf_to_gguf.py', 'conversion/**', 'gguf-py/gguf/**', 'requirements/**') }}
+
+    # Unauthenticated downloads. A download or conversion that fails, or a vocab that is not the pinned bytes, fails
+    # the job here: nothing is skipped.
+    - name: Rebuild the vocabs from the pinned revisions (cache miss)
+      if: steps.vocabs.outputs.cache-hit != 'true'
+      shell: bash
+      run: >-
+        tests/toks-fixtures/tools/make_vocabs.sh tests/toks-fixtures/families-4
+        tests/toks-fixtures/families-special-tokens tests/toks-fixtures/families-5 tests/toks-fixtures/families-6
+        toks-vocabs
+
+    - name: The vocabs are the pinned bytes
+      shell: bash
+      run: |
+        cd toks-vocabs
+        for challenge in families-4 families-special-tokens families-5 families-6; do
+          sha256sum -c "$GITHUB_WORKSPACE/tests/toks-fixtures/$challenge/VOCAB_SHA256SUMS"
+        done
+
+    - name: Build the tokenizer tests
+      shell: bash
+      run: |
+        cmake -B build-toks \
+          -DCMAKE_BUILD_TYPE=Release \
+          -DGGML_NATIVE=OFF \
+          -DLLAMA_CURL=OFF \
+          -DLLAMA_BUILD_TESTS=ON \
+          -DLLAMA_BUILD_SERVER=OFF \
+          -DLLAMA_BUILD_EXAMPLES=OFF \
+          -DLLAMA_BUILD_TOOLS=OFF \
+          -DLLAMA_BUILD_UI=OFF \
+          -DTOKS_PORTABLE=OFF \
+          "-DACI_TOKS_VOCAB_DIR=$GITHUB_WORKSPACE/toks-vocabs"
+        cmake --build build-toks -j 4 --target \
+          test-tokenizer-toks test-tokenizer-toks-embed test-tokenizer-toks-fallback test-tokenizer-toks-tier \
+          test-tokenizer-toks-chunk test-tokenizer-toks-warm \
+          test-tokenizer-0 test-tokenizer-1-bpe test-tokenizer-1-spm
+
+    - name: Tokenizer tests with the vocabs
+      shell: bash
+      run: |
+        set -o pipefail
+        ctest --test-dir build-toks --output-on-failure -R '^test-tokenizer' -E '^test-tokenizers-ggml-vocabs$' \
+          --timeout 900 | tee "$RUNNER_TEMP/toks-ctest.log"
+        if grep -E 'Skipped|Not Run' "$RUNNER_TEMP/toks-ctest.log"; then
+          echo "a tokenizer test did not run"
+          exit 1
+        fi

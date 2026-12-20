@@ -1,0 +1,229 @@
+[
+ {
+  "pre": "bailingmoe",
+  "repo": "inclusionAI/Ling-lite",
+  "revision": "d80333a0f637caa11a37629af46e0c0cf387de45"
+ },
+ {
+  "pre": "bailingmoe2",
+  "repo": "inclusionAI/Ling-mini-base-2.0",
+  "revision": "1b53ca4c4059624a5ec48c84670ef0299dc5bd7c"
+ },
+ {
+  "pre": "bloom",
+  "repo": "bigscience/bloom",
+  "revision": "7f10a99ce7c08f03c7719a586cb2cbda1433ac05"
+ },
+ {
+  "pre": "chatglm-bpe",
+  "repo": "THUDM/glm-4-9b-hf",
+  "revision": "b44e98fcc8df0faba03a48b405356af6b91821e7"
+ },
+ {
+  "pre": "codeshell",
+  "repo": "WisdomShell/CodeShell-7B",
+  "revision": "1c79ab7fd316a62ab41d764facd3548a23fa5dee"
+ },
+ {
+  "pre": "cohere2moe",
+  "repo": "CohereLabs/North-Mini-Code-1.0",
+  "revision": "d11e61a842617a22dc328552fa5bb86231ee4f37"
+ },
+ {
+  "pre": "deepseek-v3",
+  "repo": "deepseek-ai/DeepSeek-V3",
+  "revision": "e815299b0bcbac849fa540c768ef21845365c9eb"
+ },
+ {
+  "pre": "domyn-edge",
+  "repo": "domyn/Domyn-Edge-Teacher-IF",
+  "revision": "3f968ac6da88eedcb39c76b2cc1bbd46db84de20"
+ },
+ {
+  "pre": "domyn-small",
+  "repo": "domyn/Domyn-Small-v1.0",
+  "revision": "5e1071ad685b8e7bc1fb9fa5637b377b817a1730"
+ },
+ {
+  "pre": "exaone-moe",
+  "repo": "LGAI-EXAONE/K-EXAONE-236B-A23B",
+  "revision": "61e6d578eb102b578e5704e2916ac841df9eca0a"
+ },
+ {
+  "pre": "exaone4",
+  "repo": "LGAI-EXAONE/EXAONE-4.0-32B",
+  "revision": "a1d54d1c148c30881ed27e035b650da489b51b92"
+ },
+ {
+  "pre": "falcon-h1",
+  "repo": "tiiuae/Falcon-H1-0.5B-Base",
+  "revision": "59fb76e8c5d3fc7441b062be638e1ba0afd5c687"
+ },
+ {
+  "pre": "flint",
+  "repo": "RecursiveSI/flint",
+  "revision": "2a247be0c0aec895ccb0ac7ca92229ec6df37288"
+ },
+ {
+  "pre": "glm4",
+  "repo": "zai-org/GLM-4.5-Air",
+  "revision": "a24ceef6ce4f3536971efe9b778bdaa1bab18daa"
+ },
+ {
+  "pre": "gpt3-finnish",
+  "repo": "TurkuNLP/gpt3-finnish-small",
+  "revision": "20a19af481bf59f38610a2977b2b513e9df51e3a"
+ },
+ {
+  "pre": "granite-docling",
+  "repo": "ibm-granite/granite-docling-258M",
+  "revision": "cfc93c2fafd4b19bc7ea2f4206d4579d0ab9de6a"
+ },
+ {
+  "pre": "grok-2",
+  "repo": "alvarobartt/grok-2-tokenizer",
+  "config_repo": "xai-org/grok-2",
+  "revision": "3616abf9e105e26f992891af8853ba36238bd450",
+  "config_revision": "daf4395a80ad177386cfe39641b64fc12b1d70ed"
+ },
+ {
+  "pre": "hunyuan-dense",
+  "repo": "tencent/Hunyuan-4B-Instruct",
+  "revision": "167d1128f3f49ab2b644afe494428526309f12cb"
+ },
+ {
+  "pre": "hy_v4",
+  "repo": "tencent/Hy4-preview",
+  "revision": "705d81ee51566a186d645b74c974d642ef2828fe"
+ },
+ {
+  "pre": "inkling2",
+  "repo": "thinkingmachines/Inkling-2-Small",
+  "revision": "885d78bfca61a7e9a498e33cfa7ad35850533b8c"
+ },
+ {
+  "pre": "jina-v2-code",
+  "repo": "jinaai/jina-embeddings-v2-base-code",
+  "revision": "516f4baf13dec4ddddda8631e019b5737c8bc250"
+ },
+ {
+  "pre": "jina-v2-de",
+  "repo": "jinaai/jina-embeddings-v2-base-de",
+  "revision": "3f9eede875721714945b6a99a3198299243cf2be"
+ },
+ {
+  "pre": "jina-v2-es",
+  "repo": "jinaai/jina-embeddings-v2-base-es",
+  "revision": "8e2d780d8fd38f81ca9123ee28e4c5a968aaf21e"
+ },
+ {
+  "pre": "kanana2",
+  "repo": "kakaocorp/kanana-2-30b-a3b-instruct-2601",
+  "revision": "4a781fe5027da4af8d8208cb21bc5108b913bb62"
+ },
+ {
+  "pre": "kormo",
+  "repo": "KORMo-Team/KORMo-10B-sft",
+  "revision": "547fa40eeb8c69d3c5e278daf906d315c4f8e7ea"
+ },
+ {
+  "pre": "laguna",
+  "repo": "poolside/Laguna-XS.2",
+  "revision": "a397bde04501591d0ac3d74a5d9d0a4ec298ffb8"
+ },
+ {
+  "pre": "lfm2",
+  "repo": "LiquidAI/LFM2.5-350M",
+  "revision": "9921cd4d82c0e3986887aa4b376f9446729ef8a3"
+ },
+ {
+  "pre": "megrez",
+  "repo": "Infinigence/Megrez-3B-Instruct",
+  "revision": "651de6318d0b166811f0da1bb51541425b6a1d87"
+ },
+ {
+  "pre": "mellum",
+  "repo": "JetBrains/Mellum-4b-base",
+  "revision": "83cce2605fbdf6a3868627e9b0a5924e0072b94d"
+ },
+ {
+  "pre": "mellum2",
+  "repo": "JetBrains/Mellum2-12B-A2.5B-Base",
+  "revision": "271755e48ab6b2ed0ef224eaaabe2d25275fb8ee"
+ },
+ {
+  "pre": "midm-2.0",
+  "repo": "K-intelligence/Midm-2.0-Base-Instruct",
+  "revision": "35479c5fc9a18a5db7cc6dbadcf1db68db7beab0"
+ },
+ {
+  "pre": "minicpm5",
+  "repo": "openbmb/MiniCPM5-1B",
+  "revision": "ac83f813ba7da263c51a9f3ec37c2072597e54af"
+ },
+ {
+  "pre": "minimax-m2",
+  "repo": "MiniMaxAI/MiniMax-M2",
+  "revision": "2a6104622dd83ee7e424e7d218736021a56745bd"
+ },
+ {
+  "pre": "olmo",
+  "repo": "allenai/OLMo-1.7-7B-hf",
+  "revision": "e3c82a0871580b424d74e68acee866bb007df7df"
+ },
+ {
+  "pre": "phi-2",
+  "repo": "microsoft/phi-2",
+  "revision": "810d367871c1d460086d9f82db8696f2e0a0fcd0"
+ },
+ {
+  "pre": "poro-chat",
+  "repo": "LumiOpen/Poro-34B-chat",
+  "revision": "ee6c811710fca78f7be364d3ff08565804f27b8a"
+ },
+ {
+  "pre": "seed-coder",
+  "repo": "ByteDance-Seed/Seed-Coder-8B-Base",
+  "revision": "049f843238b40ea67671836204f3d8585a679327"
+ },
+ {
+  "pre": "smaug-bpe",
+  "repo": "abacusai/Smaug-Llama-3-70B-Instruct",
+  "revision": "8f558d6211b9d8f1712b80df40c5b65bea0b56ea"
+ },
+ {
+  "pre": "smollm",
+  "repo": "HuggingFaceTB/SmolLM-135M",
+  "revision": "1d461723eec654e65efdc40cf49301c89c0c92f4"
+ },
+ {
+  "pre": "spark2_5",
+  "repo": "XHToken/Spark-X2.5-1.7B",
+  "revision": "7552f08b85980cb9fe68c29213554293cb79bc07"
+ },
+ {
+  "pre": "talkie",
+  "repo": "lewtun/talkie-1930-13b-it-hf",
+  "revision": "6311dedf518470856a8503f2080bb4b54fcb3323"
+ },
+ {
+  "pre": "tekken",
+  "repo": "mistralai/Mistral-Nemo-Base-2407",
+  "revision": "a4477a2f977929a969745b69bbd62e03043551a5"
+ },
+ {
+  "pre": "trillion",
+  "repo": "trillionlabs/Trillion-7B-preview",
+  "revision": "bc1650c5a954c7de0509d28c8dbc5bea560856e1"
+ },
+ {
+  "pre": "ufakzeka",
+  "repo": "ufakai/ufakzeka-1",
+  "revision": "5c27a9a435eed8f90fe01367a3c4d60afd56900a"
+ },
+ {
+  "pre": "viking",
+  "repo": "LumiOpen/Viking-7B",
+  "revision": "efee9d2387fb39829f792aab1980016514e1291e"
+ }
+]

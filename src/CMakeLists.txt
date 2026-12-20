@@ -76,10 +76,17 @@ target_link_libraries(llama PUBLIC ggml PRIVATE Threads::Threads)
 # the toks objects go into libllama itself, so consumers of the static or shared library link nothing extra
 if (TARGET toks)
     target_sources(llama PRIVATE $<TARGET_OBJECTS:toks>)
-    target_include_directories(llama PRIVATE $<TARGET_PROPERTY:toks,INTERFACE_INCLUDE_DIRECTORIES>)
-    target_compile_definitions(llama PRIVATE LLAMA_USE_TOKS)
-    # toks' Makefile rule (PAR_LIBS): MinGW gets WaitOnAddress from libsynchronization; toks names the library itself
-    # only under MSVC-compatible compilers (#pragma comment)
+    # kernels assembled by clang-cl (cl and clang-cl builds) are objects the toks target does not compile itself
+    get_target_property(TOKS_ASM_OBJECTS toks TOKS_ASM_OBJECTS)
+    if (TOKS_ASM_OBJECTS)
+        set_source_files_properties(${TOKS_ASM_OBJECTS} PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
+        target_sources(llama PRIVATE ${TOKS_ASM_OBJECTS})
+        add_dependencies(llama toks_asm_objects)
+    endif()
+    target_include_directories(llama PRIVATE ${PROJECT_SOURCE_DIR}/vendor/toks/include)
+    target_compile_definitions(llama PRIVATE LLAMA_USE_TOKS ACI_TOKS_BUILD="${ACI_TOKS_BUILD}")
+    # toks needs WaitOnAddress from the synchronization library: it names the library itself under MSVC-compatible
+    # compilers (#pragma comment), MinGW has to be told
     if (MINGW)
         target_link_libraries(llama PRIVATE synchronization)
     endif()

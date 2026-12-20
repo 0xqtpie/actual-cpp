@@ -109,6 +109,23 @@ jobs:
             -DLLAMA_CURL=OFF
           cmake --build build -j 4
 
+  # The toks families whose vocab GGUFs are not in the tree: rebuilt from pinned Hugging Face revisions (cached),
+  # verified against the committed sha256s, then judged by the tokenizer tests (.github/actions/toks-families).
+  toks-families:
+    if: >-
+      github.repository == 'actual-computer/actual-cpp' &&
+      (github.event_name != 'pull_request' ||
+       github.event.pull_request.head.repo.full_name == 'actual-computer/actual-cpp' ||
+       contains(fromJSON('["OWNER","MEMBER"]'), github.event.pull_request.author_association))
+    name: toks families (linux-x64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/toks-families
+
   # No build: checks that every file that differs from upstream llama.cpp is listed in FORK.md. Reads commits and
   # trees only, and fetches upstream's master to confirm the recorded upstream base is the merge base.
   fork-manifest:

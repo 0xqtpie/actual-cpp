@@ -2024,35 +2024,36 @@ class TextModel(ModelBase):
                 self._embed_tokenizer_json()
 
     def _embed_tokenizer_json(self) -> None:
-        """Write the model's tokenizer.json and hf tokenizers' ids for the canary probes into the GGUF, so llama.cpp
-        tokenizes through toks from the file itself (gguf-py/gguf/hf_tokenizer_json.py). The file is embedded only when
-        the tokenizer transformers loads for the model returns the same ids as the file alone: a tokenizer class that
-        changes the file's pipeline at load, or does not use the file, keeps the GGUF as it was."""
+        """Write a tokenizer.json for the model and hf tokenizers' ids for the canary probes into the GGUF, so llama.cpp
+        tokenizes through toks from the file itself. gguf.hf_tokenizer_json.choose_embedding decides which file, if
+        any: the model's own when the tokenizer transformers loads returns the same ids, else that tokenizer's
+        pipeline when the model's sentencepiece file confirms it; otherwise the GGUF stays as it was. The file must
+        then describe the vocab just written, the way the loader will check it."""
         from gguf import hf_tokenizer_json
 
-        path = self.dir_model / "tokenizer.json"
         kv = self.gguf_writer.kv_data[0]
-        if not path.is_file() or gguf.Keys.Tokenizer.LIST not in kv:
+        if gguf.Keys.Tokenizer.LIST not in kv or gguf.Keys.Tokenizer.MODEL not in kv:
             return
-        # llama.cpp does not serve a sentencepiece BPE vocab from an embedded file (src/llama-vocab.cpp)
-        if (model := kv.get(gguf.Keys.Tokenizer.MODEL)) is not None and model.value == "llama":
-            return
-        data = path.read_bytes()
         try:
-            texts, ids, source = hf_tokenizer_json.record_canary(data)
-            raw = hf_tokenizer_json.hf_tokenizer(json.loads(data))
-            from transformers import AutoTokenizer
-            reference = AutoTokenizer.from_pretrained(self.dir_model)
-            for text in texts:
-                if list(reference.encode(text, add_special_tokens=False)) != hf_tokenizer_json.encode(raw, text, True):
-                    logger.warning(f"tokenizer.json not embedded: the tokenizer transformers loads for this model "
-                                   f"({type(reference).__name__}) and the file alone disagree on {text[:40]!r}")
-                    return
+            chosen = hf_tokenizer_json.choose_embedding(self.dir_model)
+            types = kv[gguf.Keys.Tokenizer.TOKEN_TYPE].value if gguf.Keys.Tokenizer.TOKEN_TYPE in kv else None
+            tokens = [t.decode("utf-8", "surrogateescape") if isinstance(t, (bytes, bytearray)) else t
+                      for t in kv[gguf.Keys.Tokenizer.LIST].value]
+            refusal = hf_tokenizer_json.vocab_refusal(kv[gguf.Keys.Tokenizer.MODEL].value, tokens, types, chosen.data)
+            if refusal is None and types is not None:
+                refusal = hf_tokenizer_json.canary_refusal(kv[gguf.Keys.Tokenizer.MODEL].value, tokens, types,
+                                                           chosen.data, chosen.texts, chosen.ids)
+            if refusal is not None:
+                raise hf_tokenizer_json.NotEmbedded(refusal)
+        except hf_tokenizer_json.NotEmbedded as e:
+            logger.warning(f"tokenizer.json not embedded: {e}")
+            return
         except Exception as e:
             logger.warning(f"tokenizer.json not embedded: {type(e).__name__}: {e}")
             return
-        hf_tokenizer_json.add_to_writer(self.gguf_writer, data, texts, ids, source)
-        logger.info(f"gguf: embedded tokenizer.json ({len(data)} bytes) with {len(texts)} canary probes from {source}")
+        hf_tokenizer_json.add_to_writer(self.gguf_writer, chosen.data, chosen.texts, chosen.ids, chosen.source)
+        logger.info(f"gguf: embedded {chosen.origin} ({len(chosen.data)} bytes) with {len(chosen.texts)} canary probes "
+                    f"from {chosen.source}")
 
     def set_gguf_parameters(self):
         self.gguf_writer.add_block_count(self.block_count)
@@ -2377,6 +2378,9 @@ class TextModel(ModelBase):
         if chkhsh == "1f9825a388f700a6b591722f17d470cbbcf10973ece35d2fd14239a14110ae1a":
             # ref: https://huggingface.co/IFM/K2-Horizon-0.9B
             res = "k2-horizon"
+        if chkhsh == "36cd2e1390b34ff13363d5ed693942712be1eb2a2313a6d9990261b3052bd8a4":
+            # ref: https://huggingface.co/sarvamai/sarvam-30b
+            res = "sarvam-moe"
         if chkhsh == "a39372c92460bbbac950b7bc25ddc61768b9aa10ae4bd07d3336ef66f6b9fd41":
             # ref: https://huggingface.co/jingyaogong/minimind-3
             res = "gpt-2"

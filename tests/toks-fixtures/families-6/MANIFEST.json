@@ -1,0 +1,190 @@
+{
+ "challenge": "aci-cpp-toks-families-6",
+ "created_utc": "2026-12-19T08:59:15Z",
+ "derived_from": {
+  "corpora": {
+   "toks-challenge-families-2": {
+    "corpus_sha256": "ce393bdf0380d7963e45d23d71fecf53fcd563e7c85a4bee935c6f198a092e55",
+    "root": "25de18959c3fe80ece018be5b215bbed3b1303c3cdfd96292a561c3c36a00611"
+   }
+  },
+  "texts": 110,
+  "base_texts": 109,
+  "family_special_token_texts": 1,
+  "selection": "texts of toks-fixtures/families-2 of at most 256 bytes plus its first 1 over 1 KiB, in order, then for each family one seeded string built from its own added tokens, one from the tokens whose text its GGUF stores differently, if any, one from the tokens of its added-token facts, if any, and one from the tokens its GGUF types as added that tokenizer.json does not list as added, if any"
+ },
+ "reference": {
+  "engine": "huggingface tokenizers",
+  "version": "0.23.2"
+ },
+ "generator": {
+  "script": "toks_family.py",
+  "sha256": "8af9362eca8bab4f52ce3dab8170b4dd0019b614e25cf70d804281b621dbeae8"
+ },
+ "modes": {
+  "plain": [
+   false,
+   true
+  ],
+  "nonspecial": [
+   false,
+   false
+  ],
+  "llama_default": [
+   true,
+   true
+  ]
+ },
+ "rules": {
+  "R2-gguf-special-labels": "llama_tokenize(parse_special=false) matches only USER_DEFINED added tokens; expected ids are hf tokenizers 0.23.2 with each added token's special flag set from the GGUF token type as llama-vocab resolves it (CONTROL/UNKNOWN special, USER_DEFINED not, the gpt-oss tokens forced USER_DEFINED, control-looking tokens forced CONTROL unless the GGUF types them USER_DEFINED, <|end|> forced USER_DEFINED in a vocab that also has <|return|> and <|call|> or <|calls|> and <|flush|>), encode_special_tokens=True",
+  "R1-llama-bos-eos": "llama_tokenize(add_special=true) adds BOS/EOS per the GGUF's add_bos/add_eos, or llama-vocab's default for the pre-tokenizer when the GGUF has no such key, instead of the hf post-processor; expected ids are the plain hf ids wrapped accordingly"
+ },
+ "allowlist": "the two rules above, each frozen as its own expected ids; any other difference fails",
+ "corpus": {
+  "file": "corpus.bin",
+  "sha256": "51656ae17e0e1de43721a26f1256e11af53b6669b96f2516bfac3bc77df49f8f"
+ },
+ "families": [
+  {
+   "name": "qwen3.5-9b",
+   "pre": "qwen35",
+   "gguf": "ggml-vocab-qwen3.5-9b.gguf",
+   "gguf_sha256": "6325f8ac9ea62173fe7c4922644c2fe98a2116510b0d1300b012506890aff11f",
+   "gguf_in_tree": false,
+   "hf_repo": "Qwen/Qwen3.5-9B",
+   "hf_revision": "c202236235762e1c871ad0ccb60c8ee5ba337b9a",
+   "hf_tokenizer_sha256": "5f9e4d4901a92b997e463c1f46055088b6cca5ca61a6522d1b9f64c4bb81cb42",
+   "reference": "the tokenizer transformers loads (4.57.6 and 5.27.1, the same ids): 7 added tokens are not in tokenizer.json as it loads them",
+   "fingerprint": "0xc2803fa7246573ef",
+   "canary": "native",
+   "native_passes": false,
+   "added_facts": [],
+   "expected": {
+    "plain": {
+     "file": "expected/qwen3.5-9b_plain.bin",
+     "sha256": "8b570e283a730edc49efca0034c7bbba0d3fafda01487b2ef78e302c62435f74"
+    },
+    "nonspecial": {
+     "file": "expected/qwen3.5-9b_nonspecial.bin",
+     "sha256": "f19e36ddb0bf5b3c980ba2e5aa24ca1d6676f69b63319d7177ed409c24d30faa"
+    },
+    "llama_default": {
+     "file": "expected/qwen3.5-9b_llama_default.bin",
+     "sha256": "8b570e283a730edc49efca0034c7bbba0d3fafda01487b2ef78e302c62435f74"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": [
+      "<|fim_prefix|>",
+      "<|fim_middle|>",
+      "<|fim_suffix|>",
+      "<|fim_pad|>",
+      "<|repo_name|>",
+      "<|file_sep|>"
+     ]
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": false,
+     "add_eos": false
+    }
+   }
+  },
+  {
+   "name": "qwen3.6-35b-a3b",
+   "pre": "qwen35",
+   "gguf": "ggml-vocab-qwen3.6-35b-a3b.gguf",
+   "gguf_sha256": "7996f396329e6eb74ed802a195adc61f63294c4116556e77e3965693684b2b3b",
+   "gguf_in_tree": false,
+   "hf_repo": "Qwen/Qwen3.6-35B-A3B",
+   "hf_revision": "345d467b117d1fd5eda9b879a5988de9ae5f47a7",
+   "hf_tokenizer_sha256": "5f9e4d4901a92b997e463c1f46055088b6cca5ca61a6522d1b9f64c4bb81cb42",
+   "reference": "the tokenizer transformers loads (4.57.6 and 5.27.1, the same ids): 7 added tokens are not in tokenizer.json as it loads them",
+   "fingerprint": "0xc2803fa7246573ef",
+   "canary": "native",
+   "native_passes": false,
+   "added_facts": [],
+   "expected": {
+    "plain": {
+     "file": "expected/qwen3.6-35b-a3b_plain.bin",
+     "sha256": "8b570e283a730edc49efca0034c7bbba0d3fafda01487b2ef78e302c62435f74"
+    },
+    "nonspecial": {
+     "file": "expected/qwen3.6-35b-a3b_nonspecial.bin",
+     "sha256": "f19e36ddb0bf5b3c980ba2e5aa24ca1d6676f69b63319d7177ed409c24d30faa"
+    },
+    "llama_default": {
+     "file": "expected/qwen3.6-35b-a3b_llama_default.bin",
+     "sha256": "8b570e283a730edc49efca0034c7bbba0d3fafda01487b2ef78e302c62435f74"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": [
+      "<|fim_prefix|>",
+      "<|fim_middle|>",
+      "<|fim_suffix|>",
+      "<|fim_pad|>",
+      "<|repo_name|>",
+      "<|file_sep|>"
+     ]
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": false,
+     "add_eos": false
+    }
+   }
+  },
+  {
+   "name": "qwen3.5-35b-a3b-base",
+   "pre": "qwen35",
+   "gguf": "ggml-vocab-qwen3.5-35b-a3b-base.gguf",
+   "gguf_sha256": "623a082d51486363219b19abf4312724505cf92f1096690f2634a5a3155bde2a",
+   "gguf_in_tree": false,
+   "hf_repo": "Qwen/Qwen3.5-35B-A3B-Base",
+   "hf_revision": "0f0813072d2358973511097385626f21fcb6d422",
+   "hf_tokenizer_sha256": "fe000e3ed39ed12b8d2481d527d44f93c65d37e87645d2dcc80d1bf9d50d2927",
+   "reference": "the tokenizer transformers loads (4.57.6 and 5.27.1, the same ids): 11 added tokens are not in tokenizer.json as it loads them",
+   "fingerprint": "0xc2803fa7246573ef",
+   "canary": "native",
+   "native_passes": false,
+   "added_facts": [],
+   "expected": {
+    "plain": {
+     "file": "expected/qwen3.5-35b-a3b-base_plain.bin",
+     "sha256": "8b570e283a730edc49efca0034c7bbba0d3fafda01487b2ef78e302c62435f74"
+    },
+    "nonspecial": {
+     "file": "expected/qwen3.5-35b-a3b-base_nonspecial.bin",
+     "sha256": "f19e36ddb0bf5b3c980ba2e5aa24ca1d6676f69b63319d7177ed409c24d30faa"
+    },
+    "llama_default": {
+     "file": "expected/qwen3.5-35b-a3b-base_llama_default.bin",
+     "sha256": "8b570e283a730edc49efca0034c7bbba0d3fafda01487b2ef78e302c62435f74"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": [
+      "<|fim_prefix|>",
+      "<|fim_middle|>",
+      "<|fim_suffix|>",
+      "<|fim_pad|>",
+      "<|repo_name|>",
+      "<|file_sep|>"
+     ]
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": false,
+     "add_eos": false
+    }
+   }
+  }
+ ]
+}

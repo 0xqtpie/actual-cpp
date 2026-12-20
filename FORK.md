@@ -761,43 +761,112 @@ tools/server/README.md
 - Tests: `test-tokenizer-toks-*`, including a control that loads the Qwen 3.8 vocab with the native tokenizer
   and must fail. `test-tokenizer-toks-embedded-*` builds vocab-only GGUFs that embed a `tokenizer.json` and
   covers the embedded route, with controls for a file that does not describe the vocab, a wrong canary and
-  `ACI_TOKS=0`. `scripts/tests/test_toks_canary_probes.py` keeps the converter's probe texts equal to the loader's.
+  `ACI_TOKS=0`; `test-tokenizer-toks-embedded-spm-*` does the same for sentencepiece BPE vocabularies.
+  `test-tokenizer-toks-fallback-*` covers the count and the warning for a text toks does not encode.
+  `test-tokenizer-toks-warm-*` checks that warm memo/cache state survives across calls, threads,
+  and chunk boundaries and verifies `llama_tokenize_batch` and parallel exactness. `test-tokenizer-toks-chunk-*`
+  compares `llama_tokenize` with one toks call over the whole text on texts built to make cutting hard, at the
+  sizes where the bridge starts cutting and threading, for each kind of tokenizer; it also holds
+  `llama_tokenize_batch` to `llama_tokenize`'s return values. `test-server-rerank-batch` holds the server's batch
+  form of the rerank prompt to the per-document form. `test-tokenizer-toks-bench`
+  measures bridge overhead against direct toks and native tokenization.
+  `gguf-py/tests/test_embed_tokenizer.py` covers `gguf_embed_tokenizer.py`.
+  `scripts/tests/test_toks_canary_probes.py` keeps the converter's probe texts equal to the loader's.
+  Families whose vocab is not in `models/` are tested when the build is configured with
+  `-DACI_TOKS_VOCAB_DIR=<dir>` and are reported as skipped otherwise; the `toks families` CI job rebuilds those vocabs
+  from pinned Hugging Face revisions, checks their sha256s and runs the tests with them.
 
 [toks](https://github.com/actual-computer/toks) is vendored under `vendor/toks` (Apache-2.0). Two routes hand a
 vocabulary to it; everything else uses the native tokenizer. The reason is correctness: for example, the native
 tokenizer skips Qwen 3.8's NFC normalization.
 
 - Embedded: a GGUF that carries its model's `tokenizer.json` in `tokenizer.huggingface.json` (a key upstream defines
-  and never writes) is tokenized from that file, with no per-model code, for BPE, WordPiece (`bert`) and Unigram
-  (`t5`) vocabularies. `convert_hf_to_gguf.py` writes the key by default when the model has the file and the
-  tokenizer transformers loads for the model returns the same ids as the file alone, together with three keys this
-  fork adds: `tokenizer.huggingface.canary.texts`, `.ids` and `.source`, the ids Hugging Face tokenizers returns for a
-  few probe texts (`gguf-py/gguf/hf_tokenizer_json.py`). The loader uses the file only if every GGUF token is the
-  file's token of the same id, toks loads it, and toks reproduces the recorded ids; a GGUF without recorded ids must
-  agree with the native tokenizer on the probes instead. Each added token's special flag is taken from the GGUF token
-  type, so `parse_special = false` means what it means natively. Sentencepiece BPE (`llama`) vocabularies are left
-  out: for those models the file is often not the tokenizer transformers runs. The embedded file adds its own size to
-  the GGUF (12.8 MB for Qwen 3.8), and the other keys of a conversion are unchanged.
+  and never writes) is tokenized from that file, with no per-model code, for BPE, WordPiece (`bert`), Unigram (`t5`)
+  and sentencepiece BPE (`llama`) vocabularies. Three keys this fork adds go with it:
+  `tokenizer.huggingface.canary.texts`, `.ids` and `.source`, the ids Hugging Face tokenizers returns for probe texts
+  and what computed them. `convert_hf_to_gguf.py` writes the keys by default, and
+  `gguf-py/gguf/scripts/gguf_embed_tokenizer.py` adds them to a GGUF that exists (a split one included: only its
+  first part is rewritten) and reports with `--check` which backend a GGUF gets and why. Both go by
+  `gguf-py/gguf/hf_tokenizer_json.py`: the file embedded is the model's own when the tokenizer transformers loads
+  returns the same ids on every probe; a model without such a file gets the loaded tokenizer's pipeline only when its
+  sentencepiece model confirms it, because a tokenizer class that rebuilds its pipeline is not by that evidence the
+  model's (the measurements are in `tests/toks-fixtures/embedded-spm/README.md`); otherwise nothing is embedded.
+  The loader uses the file only if every GGUF token is the file's token of the same id, toks loads it, and toks
+  reproduces the recorded ids; a GGUF without recorded ids must agree with the native tokenizer on the probes
+  instead. Each added token's special flag is taken from the GGUF token type, so `parse_special = false` means what
+  it means natively. A sentencepiece vocabulary is served only if each of its control tokens is still found in text,
+  which a chat template needs, and if the file agrees with the GGUF's own sentencepiece settings on plain text;
+  a byte token may be spelled there as the byte itself, as Gemma's file spells the tab. The embedded file adds its own size to the GGUF (12.8 MB for Qwen 3.8), and the other
+  keys of a conversion are unchanged.
 - Rebuilt: without the key, a BPE vocabulary whose fingerprint is on a verified list is encoded from a
-  `tokenizer.json` rebuilt from the GGUF metadata and a per-family template, after a load-time check.
+  `tokenizer.json` rebuilt from the GGUF metadata and a per-family template, after a load-time check. The template
+  also carries what Hugging Face knows about the family's added tokens and a GGUF does not say: `lstrip`, `rstrip`
+  and `single_word`, the spelling of a token the converter stored differently, and the ordinary vocabulary tokens
+  that `llama-vocab.cpp` re-types as control tokens by their text (`</s>` in the Qwen vocabularies), which the
+  rebuilt tokenizer leaves in the vocabulary as Hugging Face does. The native tokenizer is not changed by any of
+  this: with `ACI_TOKS=0`, or for a vocabulary that is not on the list, those texts tokenize as they do upstream.
 
 A failed check logs its reason and leaves the vocabulary to the next route, then to the native tokenizer.
+A text toks cannot encode (over 512 MiB, or needing a scratch over 4 GiB or one the system refuses) is tokenized natively, which outside BPE vocabularies can
+give other ids: each is counted and the first three, then every power of two, are logged with the reason. `ACI_TOKS_FALLBACK_OVER_BYTES` forces that path for tests.
 `llama-vocab.cpp` also strips whitespace left of `<mask>` for ModernBERT vocabularies.
+`llama-toks.cpp` encodes straight into the caller's buffer (`llama_toks_encode_into`) with a scratch from a per-vocab
+pool of up to 64. A call that finds no other running takes the first, so requests that arrive one at a time on
+different HTTP threads reuse one warm scratch; threads that tokenize at the same moment keep one each. The pool
+holds as many as calls ever overlapped (5 to 9 MiB resident each for BPE, about 4 MiB for WordPiece
+and Unigram). A text over 256 KiB is encoded in parts at cuts toks certifies, each found from a window around its target
+so that the cuts of a growing conversation stay put; a text with no certified cut is encoded whole, with a scratch of
+up to 4 GiB. One text of 2 MiB or more, and a batch of four or more texts (`llama_tokenize_batch` in `include/llama.h`;
+`common_tokenize_batch`, the `/embeddings` and `/rerank` endpoints and array prompts in `common/common.cpp`,
+`tools/server/server-common.cpp` and `tools/server/server-context.cpp`, which other entries list), go to a per-vocab
+`toks_par` thread pool, created by the first such call: at most 4 threads, the caller included, never more than
+`llama_vocab_set_tokenize_threads` allows (the server passes `--threads-batch`, else `--threads`; 1 turns the pool
+off), and only while no other call is tokenizing with the vocab. The pool is destroyed after a text over 32 MiB so
+that it does not keep that text's staging.
 `ACI_TOKS_CORRUPT_GOLDEN` is a fault injector for tests in production code. The converter hook is in
 `conversion/base.py` and the keys are in `gguf-py/gguf/constants.py` and `src/llama-arch.cpp`, files other entries
-list.
+list. `gguf-py/pyproject.toml` names the `gguf-embed-tokenizer` script.
+`cmake/toks.cmake` builds toks from its own `CMakeLists.txt` into libllama, with its asm kernels (NEON, AVX2) on
+Linux, macOS and Windows x86-64 (an MSVC build has clang-cl assemble them) and its portable C build, about half the
+speed, elsewhere. The configure log and the load log name the tier, and `test-tokenizer-toks-tier` fails when a
+target that has kernels binds the scalar tier (`vendor/toks/VENDOR.md`).
+`tests/toks-fixtures/tools/toks_family.py` writes a family's table rows and its frozen challenge from a Hugging Face
+repo at a pinned revision, and keeps the family only when every id matches Hugging Face tokenizers.
+Three converter changes exist so that the generator can write the vocab of a model from its tokenizer files alone:
+`--vocab-only` for Qwen4 without the checkpoint (`conversion/qwen4exp.py`), Hunyuan-A13B from its `tokenizer.json`
+now that the repo no longer ships its tokenizer class (`conversion/hunyuan.py`, byte for byte what the class-based
+path writes), and the check hash of the current sarvam-30b tokenizer (`convert_hf_to_gguf_update.py`).
 
 ```paths
 vendor/toks/
+include/llama.h
+cmake/toks.cmake
+cmake/toks-stamp.cmake
 src/llama-toks.cpp
 src/llama-toks.h
 src/llama-vocab.cpp
+src/llama-vocab.h
 src/CMakeLists.txt
 gguf-py/gguf/hf_tokenizer_json.py
+conversion/qwen4exp.py
+conversion/hunyuan.py
+convert_hf_to_gguf_update.py
+gguf-py/gguf/scripts/gguf_embed_tokenizer.py
+gguf-py/pyproject.toml
+gguf-py/tests/test_embed_tokenizer.py
 scripts/tests/test_toks_canary_probes.py
 tests/test-tokenizer-toks.cpp
+tests/test-tokenizer-toks-bench.cpp
+tests/test-server-rerank-batch.cpp
+tests/test-tokenizer-toks-chunk.cpp
 tests/test-tokenizer-toks-embed.cpp
+tests/test-tokenizer-toks-fallback.cpp
+tests/test-tokenizer-toks-warm.cpp
+tests/toks-scr-inspect.c
+tests/toks-scr-inspect.h
+tests/test-tokenizer-toks-tier.cpp
 tests/toks-coverage.cmake
+tests/toks-fallback.cmake
 tests/toks-fixtures/
 tests/.gitattributes
 models/ggml-vocab-*.gguf

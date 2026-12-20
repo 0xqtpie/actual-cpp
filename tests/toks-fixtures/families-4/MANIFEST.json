@@ -1,0 +1,2305 @@
+{
+ "challenge": "aci-cpp-toks-families-4",
+ "created_utc": "2026-12-19T04:34:50Z",
+ "derived_from": {
+  "corpora": {
+   "toks-challenge-families-2": {
+    "corpus_sha256": "ce393bdf0380d7963e45d23d71fecf53fcd563e7c85a4bee935c6f198a092e55",
+    "root": "25de18959c3fe80ece018be5b215bbed3b1303c3cdfd96292a561c3c36a00611"
+   }
+  },
+  "texts": 151,
+  "base_texts": 109,
+  "family_special_token_texts": 42,
+  "selection": "texts of toks-fixtures/families-2 of at most 256 bytes plus its first 1 over 1 KiB, in order, then for each family one seeded string built from its own added tokens and one from the tokens whose text its GGUF stores differently, if any"
+ },
+ "reference": {
+  "engine": "huggingface tokenizers",
+  "version": "0.23.2"
+ },
+ "generator": {
+  "script": "toks_family.py",
+  "sha256": "ced51be85f96e02bd4becd01175436ca0919979c13ba9fb64b71909e9ee993ff"
+ },
+ "modes": {
+  "plain": [
+   false,
+   true
+  ],
+  "nonspecial": [
+   false,
+   false
+  ],
+  "llama_default": [
+   true,
+   true
+  ]
+ },
+ "rules": {
+  "R2-gguf-special-labels": "llama_tokenize(parse_special=false) matches only USER_DEFINED added tokens; expected ids are hf tokenizers 0.23.2 with each added token's special flag set from the GGUF token type as llama-vocab resolves it (CONTROL/UNKNOWN special, USER_DEFINED not, the gpt-oss tokens forced USER_DEFINED, control-looking tokens forced CONTROL), encode_special_tokens=True",
+  "R1-llama-bos-eos": "llama_tokenize(add_special=true) adds BOS/EOS per the GGUF's add_bos/add_eos, or llama-vocab's default for the pre-tokenizer when the GGUF has no such key, instead of the hf post-processor; expected ids are the plain hf ids wrapped accordingly"
+ },
+ "allowlist": "the two rules above, each frozen as its own expected ids; any other difference fails",
+ "corpus": {
+  "file": "corpus.bin",
+  "sha256": "4c27a391c6d53132d3e84b9d407811e0bebe7128bc5ca4986465ffa2e457f8fd"
+ },
+ "families": [
+  {
+   "name": "bailingmoe",
+   "pre": "bailingmoe",
+   "gguf": "ggml-vocab-bailingmoe.gguf",
+   "gguf_sha256": "f6c398a7abf00905b61c909a9cee3b3a7025aa664fe4b79a73c3ecb073bfe8b4",
+   "gguf_in_tree": false,
+   "hf_repo": "inclusionAI/Ling-lite",
+   "hf_revision": "d80333a0f637caa11a37629af46e0c0cf387de45",
+   "hf_tokenizer_sha256": "e4263f84d1ae750eb427be937562c33737b5bb035fe107fd414d27c766d1f629",
+   "fingerprint": "0x2c240b4c46e2a626",
+   "canary": "native",
+   "native_passes": false,
+   "expected": {
+    "plain": {
+     "file": "expected/bailingmoe_plain.bin",
+     "sha256": "5f5e649372051e7096d55a300e1848b57656883629e2a20119104bf645e138b3"
+    },
+    "nonspecial": {
+     "file": "expected/bailingmoe_nonspecial.bin",
+     "sha256": "a1245063b2e42bdf9556e2d35799720b4df11462264b503889be962602b5f72e"
+    },
+    "llama_default": {
+     "file": "expected/bailingmoe_llama_default.bin",
+     "sha256": "5f5e649372051e7096d55a300e1848b57656883629e2a20119104bf645e138b3"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": []
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": false,
+     "add_eos": false
+    }
+   }
+  },
+  {
+   "name": "bailingmoe2",
+   "pre": "bailingmoe2",
+   "gguf": "ggml-vocab-bailingmoe2.gguf",
+   "gguf_sha256": "09b8bfb4b2748c3a470b9003c43b26e68506b6e34cb54f1f539e9b87d4b3910d",
+   "gguf_in_tree": false,
+   "hf_repo": "inclusionAI/Ling-mini-base-2.0",
+   "hf_revision": "1b53ca4c4059624a5ec48c84670ef0299dc5bd7c",
+   "hf_tokenizer_sha256": "23895938c755ebef359350a758831dc230a481428155d0f50a236d572e860b21",
+   "fingerprint": "0x9ed7199f0f33b3f1",
+   "canary": "native",
+   "native_passes": false,
+   "expected": {
+    "plain": {
+     "file": "expected/bailingmoe2_plain.bin",
+     "sha256": "28bdbef1c64424cac478ac76f160121307ea94208173754c039e1a747fc6c289"
+    },
+    "nonspecial": {
+     "file": "expected/bailingmoe2_nonspecial.bin",
+     "sha256": "896e526b70ba79567237ed5bb1755ffa199b937baf219f8fe929bdb5b3c347a5"
+    },
+    "llama_default": {
+     "file": "expected/bailingmoe2_llama_default.bin",
+     "sha256": "28bdbef1c64424cac478ac76f160121307ea94208173754c039e1a747fc6c289"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": []
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": false,
+     "add_eos": false
+    }
+   }
+  },
+  {
+   "name": "bloom",
+   "pre": "bloom",
+   "gguf": "ggml-vocab-bloom.gguf",
+   "gguf_sha256": "ba6afb30b30f448aaed11221c9ea29b5b447207a5cef210503909734a7d0a60d",
+   "gguf_in_tree": false,
+   "hf_repo": "bigscience/bloom",
+   "hf_revision": "7f10a99ce7c08f03c7719a586cb2cbda1433ac05",
+   "hf_tokenizer_sha256": "3fa39cd4b1500feb205bcce3b9703a4373414cafe4970e0657b413f7ddd2a9d3",
+   "fingerprint": "0xb04e9a15af3c0589",
+   "canary": "native",
+   "native_passes": true,
+   "expected": {
+    "plain": {
+     "file": "expected/bloom_plain.bin",
+     "sha256": "af72d5ff515c58afc804a6e0049b6b51b6db60caeafa6d491e944c18e006ae4b"
+    },
+    "nonspecial": {
+     "file": "expected/bloom_nonspecial.bin",
+     "sha256": "e212cabbbafbc9d8c409f31005c5368574c0dc2d3bac71b3f73fb1298bcae810"
+    },
+    "llama_default": {
+     "file": "expected/bloom_llama_default.bin",
+     "sha256": "af72d5ff515c58afc804a6e0049b6b51b6db60caeafa6d491e944c18e006ae4b"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": []
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": false,
+     "add_eos": false
+    }
+   }
+  },
+  {
+   "name": "chatglm-bpe",
+   "pre": "chatglm-bpe",
+   "gguf": "ggml-vocab-chatglm-bpe.gguf",
+   "gguf_sha256": "6d41c6e68c81248f565880699ba1cba21358efa536f3f44b09ba8936b63da9ec",
+   "gguf_in_tree": false,
+   "hf_repo": "THUDM/glm-4-9b-hf",
+   "hf_revision": "b44e98fcc8df0faba03a48b405356af6b91821e7",
+   "hf_tokenizer_sha256": "8a7269d6daa6328de533def0082ff9d3a825bb89036cbcc665c324f941f67fbf",
+   "fingerprint": "0x8bbdbabc76142be6",
+   "canary": "native",
+   "native_passes": true,
+   "expected": {
+    "plain": {
+     "file": "expected/chatglm-bpe_plain.bin",
+     "sha256": "87ad41f93af1b9b30bf18115c6f6fafd692adb3a7ec7e62d05f3caf2260ed604"
+    },
+    "nonspecial": {
+     "file": "expected/chatglm-bpe_nonspecial.bin",
+     "sha256": "37e442107aa58f630cd11023bea2c2d36e95758205def884efae2f714ebc1d67"
+    },
+    "llama_default": {
+     "file": "expected/chatglm-bpe_llama_default.bin",
+     "sha256": "b629ea8d77b1d5fed5a046dd2457844b01b360cbf7bcd3831208343038547fda"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": []
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": true,
+     "add_eos": false
+    }
+   }
+  },
+  {
+   "name": "codeshell",
+   "pre": "codeshell",
+   "gguf": "ggml-vocab-codeshell.gguf",
+   "gguf_sha256": "03d7b500edecccdac76b9033722a85a5940b106a07b0658304d28db137ed7c44",
+   "gguf_in_tree": false,
+   "hf_repo": "WisdomShell/CodeShell-7B",
+   "hf_revision": "1c79ab7fd316a62ab41d764facd3548a23fa5dee",
+   "hf_tokenizer_sha256": "811b74a494b348ac44db9179a96aab92bbc8c5d5f3f5db98780ea20a60fa68ba",
+   "fingerprint": "0x385f319e13b149ea",
+   "canary": "native",
+   "native_passes": true,
+   "expected": {
+    "plain": {
+     "file": "expected/codeshell_plain.bin",
+     "sha256": "612f0933aa96687344ace8324d28b1359b3746d8395129c4a485c8bfc2f8f140"
+    },
+    "nonspecial": {
+     "file": "expected/codeshell_nonspecial.bin",
+     "sha256": "c40253f67f6f6b6caee2af89f38141791f2b9b5dae421f170987b7378efa4c2d"
+    },
+    "llama_default": {
+     "file": "expected/codeshell_llama_default.bin",
+     "sha256": "612f0933aa96687344ace8324d28b1359b3746d8395129c4a485c8bfc2f8f140"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": []
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": false,
+     "add_eos": false
+    }
+   }
+  },
+  {
+   "name": "cohere2moe",
+   "pre": "cohere2moe",
+   "gguf": "ggml-vocab-cohere2moe.gguf",
+   "gguf_sha256": "8d5fe29ec8b389c562ee111048ac8fc5796f4128d3429352b31ff47c8f2c74af",
+   "gguf_in_tree": false,
+   "hf_repo": "CohereLabs/North-Mini-Code-1.0",
+   "hf_revision": "d11e61a842617a22dc328552fa5bb86231ee4f37",
+   "hf_tokenizer_sha256": "14bd1c49d7d11874921d324986713df4be21cd06060530c497dacef99919b7a5",
+   "fingerprint": "0x3378dc5a362ce3e2",
+   "canary": "native",
+   "native_passes": false,
+   "expected": {
+    "plain": {
+     "file": "expected/cohere2moe_plain.bin",
+     "sha256": "3041bc51354e5654e47c76b034e9540200fd9b1f981712331fdcf3d91d25a8e6"
+    },
+    "nonspecial": {
+     "file": "expected/cohere2moe_nonspecial.bin",
+     "sha256": "62e79585ff7fbe5cb7f456c25d60243f67b9bf5c9318f6816bf11074b48fb8ca"
+    },
+    "llama_default": {
+     "file": "expected/cohere2moe_llama_default.bin",
+     "sha256": "2beee39682ec8cc5ba11a96d59ab5a9989f50388b8f32a841bba7fb52c9c9479"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": [
+      "<|START_OF_TURN_TOKEN|>",
+      "<|END_OF_TURN_TOKEN|>",
+      "<|USER_TOKEN|>",
+      "<|CHATBOT_TOKEN|>",
+      "<|SYSTEM_TOKEN|>",
+      "<|START_THINKING|>",
+      "<|END_THINKING|>",
+      "<|START_TEXT|>",
+      "<|END_TEXT|>",
+      "<|START_ACTION|>",
+      "<|END_ACTION|>",
+      "<|START_TOOL_RESULT|>",
+      "<|END_TOOL_RESULT|>",
+      "<|USER_0_TOKEN|>",
+      "<|USER_1_TOKEN|>",
+      "<|USER_2_TOKEN|>",
+      "<|USER_3_TOKEN|>",
+      "<|USER_4_TOKEN|>",
+      "<|USER_5_TOKEN|>",
+      "<|USER_6_TOKEN|>",
+      "<|USER_7_TOKEN|>",
+      "<|USER_8_TOKEN|>",
+      "<|USER_9_TOKEN|>",
+      "<|USER_9_TOKEN|>"
+     ]
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": true,
+     "add_eos": false
+    }
+   }
+  },
+  {
+   "name": "deepseek-v3",
+   "pre": "deepseek-v3",
+   "gguf": "ggml-vocab-deepseek-v3.gguf",
+   "gguf_sha256": "92858ebf61689db7d43166a7277ebb8b3298bb54d817b688c8fec69f563ecf97",
+   "gguf_in_tree": false,
+   "hf_repo": "deepseek-ai/DeepSeek-V3",
+   "hf_revision": "e815299b0bcbac849fa540c768ef21845365c9eb",
+   "hf_tokenizer_sha256": "621ac2e32d0dba658404412318818aaa8ce8cda492e59830109d8da6b517fb41",
+   "fingerprint": "0x814dac52e0af7b95",
+   "canary": "native",
+   "native_passes": true,
+   "expected": {
+    "plain": {
+     "file": "expected/deepseek-v3_plain.bin",
+     "sha256": "391d4c62c93471de86e4bc9bfa231efdc7d2193da5649f11a319c260529b646a"
+    },
+    "nonspecial": {
+     "file": "expected/deepseek-v3_nonspecial.bin",
+     "sha256": "d7f7c04525ca191a923c8ad3061646ad9adb7ab80ea96c07817e69d267b199c8"
+    },
+    "llama_default": {
+     "file": "expected/deepseek-v3_llama_default.bin",
+     "sha256": "391d4c62c93471de86e4bc9bfa231efdc7d2193da5649f11a319c260529b646a"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": [
+      "<\uff5cfim\u2581hole\uff5c>",
+      "<\uff5cfim\u2581begin\uff5c>",
+      "<\uff5cfim\u2581end\uff5c>",
+      "<\uff5cUser\uff5c>",
+      "<\uff5cAssistant\uff5c>",
+      "<\uff5ctool\u2581calls\u2581begin\uff5c>",
+      "<\uff5ctool\u2581calls\u2581end\uff5c>",
+      "<\uff5ctool\u2581call\u2581begin\uff5c>",
+      "<\uff5ctool\u2581call\u2581end\uff5c>",
+      "<\uff5ctool\u2581outputs\u2581begin\uff5c>",
+      "<\uff5ctool\u2581outputs\u2581end\uff5c>",
+      "<\uff5ctool\u2581output\u2581begin\uff5c>",
+      "<\uff5ctool\u2581output\u2581end\uff5c>",
+      "<\uff5ctool\u2581sep\uff5c>"
+     ]
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": false,
+     "add_eos": false
+    }
+   }
+  },
+  {
+   "name": "domyn-edge",
+   "pre": "domyn-edge",
+   "gguf": "ggml-vocab-domyn-edge.gguf",
+   "gguf_sha256": "5d303113767aac4237d740e87ea668a3c921becd68c58efc377cb602d1e511d7",
+   "gguf_in_tree": false,
+   "hf_repo": "domyn/Domyn-Edge-Teacher-IF",
+   "hf_revision": "3f968ac6da88eedcb39c76b2cc1bbd46db84de20",
+   "hf_tokenizer_sha256": "b674b69c9a68226dc8ca2a88a161ee1fd917dafc0361c442f8ec3d4073e967d2",
+   "fingerprint": "0xf8d2f4f17d40a03f",
+   "canary": "native",
+   "native_passes": true,
+   "expected": {
+    "plain": {
+     "file": "expected/domyn-edge_plain.bin",
+     "sha256": "8f1a9aea5473052cf8ce53108629b7836b7dda9cce79d673c54bd23dd4f90ef9"
+    },
+    "nonspecial": {
+     "file": "expected/domyn-edge_nonspecial.bin",
+     "sha256": "3b1b4725d001b813551f7d2b9db773795e1c191bdc958fb64976b3f190ab370c"
+    },
+    "llama_default": {
+     "file": "expected/domyn-edge_llama_default.bin",
+     "sha256": "8f1a9aea5473052cf8ce53108629b7836b7dda9cce79d673c54bd23dd4f90ef9"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": []
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": false,
+     "add_eos": false
+    }
+   }
+  },
+  {
+   "name": "domyn-small",
+   "pre": "domyn-small",
+   "gguf": "ggml-vocab-domyn-small.gguf",
+   "gguf_sha256": "d5b6db47fb214c664c8fd1a77f3d97ef479822177bddf9723423710dfa9adbc5",
+   "gguf_in_tree": false,
+   "hf_repo": "domyn/Domyn-Small-v1.0",
+   "hf_revision": "5e1071ad685b8e7bc1fb9fa5637b377b817a1730",
+   "hf_tokenizer_sha256": "85c33485220c152141b14e438e9bf16141eb14ad4b17b6e9329ab35fc96d1137",
+   "fingerprint": "0x87c2c61c6a0051b6",
+   "canary": "native",
+   "native_passes": true,
+   "expected": {
+    "plain": {
+     "file": "expected/domyn-small_plain.bin",
+     "sha256": "ee1e1e19d80e8cb87e8461ec1c39a8e176d9fd8698f0fd1e4afa44ebd6703db4"
+    },
+    "nonspecial": {
+     "file": "expected/domyn-small_nonspecial.bin",
+     "sha256": "856054e6c67291aade0705001ed8c7de00f96a93e253e2cb11db377dbfaddd06"
+    },
+    "llama_default": {
+     "file": "expected/domyn-small_llama_default.bin",
+     "sha256": "ee1e1e19d80e8cb87e8461ec1c39a8e176d9fd8698f0fd1e4afa44ebd6703db4"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": [
+      "<|system|>",
+      "<|assistant|>",
+      "<|user|>"
+     ]
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": false,
+     "add_eos": false
+    }
+   }
+  },
+  {
+   "name": "exaone-moe",
+   "pre": "exaone-moe",
+   "gguf": "ggml-vocab-exaone-moe.gguf",
+   "gguf_sha256": "628465f62c2d19634a31444c5c2b69e21366f044a09dcac841940ca77039533c",
+   "gguf_in_tree": false,
+   "hf_repo": "LGAI-EXAONE/K-EXAONE-236B-A23B",
+   "hf_revision": "61e6d578eb102b578e5704e2916ac841df9eca0a",
+   "hf_tokenizer_sha256": "610ef134648bb7fb21a2b8ab2f83ffb209baf4b8b31aeedb9725723e656b05de",
+   "fingerprint": "0x3761c0dbef579c92",
+   "canary": "native",
+   "native_passes": false,
+   "expected": {
+    "plain": {
+     "file": "expected/exaone-moe_plain.bin",
+     "sha256": "d59e956fdd8d10df74724302c1dca47fea1e61e888fa157bab5cc4b31637160b"
+    },
+    "nonspecial": {
+     "file": "expected/exaone-moe_nonspecial.bin",
+     "sha256": "d744a37d796a509599b31bee8b1fcdc29e0ade90e276f7365f23e532c6bfcd0e"
+    },
+    "llama_default": {
+     "file": "expected/exaone-moe_llama_default.bin",
+     "sha256": "d59e956fdd8d10df74724302c1dca47fea1e61e888fa157bab5cc4b31637160b"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": []
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": false,
+     "add_eos": false
+    }
+   }
+  },
+  {
+   "name": "exaone4",
+   "pre": "exaone4",
+   "gguf": "ggml-vocab-exaone4.gguf",
+   "gguf_sha256": "554c95d20177918cce38dbf2df69190c314f898436ad5165da6e2aa58a1dc5e2",
+   "gguf_in_tree": false,
+   "hf_repo": "LGAI-EXAONE/EXAONE-4.0-32B",
+   "hf_revision": "a1d54d1c148c30881ed27e035b650da489b51b92",
+   "hf_tokenizer_sha256": "523b110391fc95d5c90ee3eaa05d65d21da1ef25b5766254307aceda9eb24a5b",
+   "fingerprint": "0x72daebdfd847556a",
+   "canary": "native",
+   "native_passes": true,
+   "expected": {
+    "plain": {
+     "file": "expected/exaone4_plain.bin",
+     "sha256": "ada0f812b732a8267960e8a4afb1c9bc20664d3eb22dda4ff9f6f730220bf70e"
+    },
+    "nonspecial": {
+     "file": "expected/exaone4_nonspecial.bin",
+     "sha256": "7a02c785bac7d0b04db500435180484cbdb6e1170833dffddcce601cd5ec2c1e"
+    },
+    "llama_default": {
+     "file": "expected/exaone4_llama_default.bin",
+     "sha256": "ada0f812b732a8267960e8a4afb1c9bc20664d3eb22dda4ff9f6f730220bf70e"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": []
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": false,
+     "add_eos": false
+    }
+   }
+  },
+  {
+   "name": "falcon-h1",
+   "pre": "falcon-h1",
+   "gguf": "ggml-vocab-falcon-h1.gguf",
+   "gguf_sha256": "319d8e49d5f098efeec31333b865c00a136b323c8012b3bede576210e15e2d85",
+   "gguf_in_tree": false,
+   "hf_repo": "tiiuae/Falcon-H1-0.5B-Base",
+   "hf_revision": "59fb76e8c5d3fc7441b062be638e1ba0afd5c687",
+   "hf_tokenizer_sha256": "605c664925653e3fbf2f35ea063847db441ba5b7a6af04378880409c3ab311fc",
+   "fingerprint": "0xff86cd1a7195c68f",
+   "canary": "native",
+   "native_passes": false,
+   "expected": {
+    "plain": {
+     "file": "expected/falcon-h1_plain.bin",
+     "sha256": "3c3dfa3ed1a7d66a1a4bf97381979ece6709eb91927c61f0371dec658507ecc2"
+    },
+    "nonspecial": {
+     "file": "expected/falcon-h1_nonspecial.bin",
+     "sha256": "0c92384da5ef07fdab894dabf405c0241eae76b578e51372afc7b927991ec6af"
+    },
+    "llama_default": {
+     "file": "expected/falcon-h1_llama_default.bin",
+     "sha256": "0094298f8105e53198f9d44ad9ab67767c3c11d25e7601cfee18f9052f8e738f"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": []
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": true,
+     "add_eos": false
+    }
+   }
+  },
+  {
+   "name": "flint",
+   "pre": "flint",
+   "gguf": "ggml-vocab-flint.gguf",
+   "gguf_sha256": "d345d5f348f2c8ad8412457999af6a507d788a8311c0df4842ba3ebb0cdffcc3",
+   "gguf_in_tree": false,
+   "hf_repo": "RecursiveSI/flint",
+   "hf_revision": "2a247be0c0aec895ccb0ac7ca92229ec6df37288",
+   "hf_tokenizer_sha256": "a263cce0b7e2b03f7ee07ce809783ef4b47f160c3f268a4ea1524f638da45b68",
+   "fingerprint": "0x8f968a19418100c3",
+   "canary": "native",
+   "native_passes": true,
+   "expected": {
+    "plain": {
+     "file": "expected/flint_plain.bin",
+     "sha256": "3c82fd9540f452d6d0729f74eb301d5b5493175c8a60b95368cac54d0d725f2e"
+    },
+    "nonspecial": {
+     "file": "expected/flint_nonspecial.bin",
+     "sha256": "62dde15e0295c23df905c980abb89659c883958bd72b276e4022e28841c82e9a"
+    },
+    "llama_default": {
+     "file": "expected/flint_llama_default.bin",
+     "sha256": "3c82fd9540f452d6d0729f74eb301d5b5493175c8a60b95368cac54d0d725f2e"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": []
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": false,
+     "add_eos": false
+    }
+   }
+  },
+  {
+   "name": "glm4",
+   "pre": "glm4",
+   "gguf": "ggml-vocab-glm4.gguf",
+   "gguf_sha256": "51f0606ad2c6aa40d500d566f37d2deed1969aeb7af32fcf16890e17ee738bfd",
+   "gguf_in_tree": false,
+   "hf_repo": "zai-org/GLM-4.5-Air",
+   "hf_revision": "a24ceef6ce4f3536971efe9b778bdaa1bab18daa",
+   "hf_tokenizer_sha256": "9340665016419c825c4bdabbcc9acc43b7ca2c68ce142724afa829abb1be5efd",
+   "fingerprint": "0x67eb52de75681ab8",
+   "canary": "native",
+   "native_passes": true,
+   "expected": {
+    "plain": {
+     "file": "expected/glm4_plain.bin",
+     "sha256": "942cc05082fb71a6012464ba721a67b1a779c98e5fd28b2336d2ec60c7881362"
+    },
+    "nonspecial": {
+     "file": "expected/glm4_nonspecial.bin",
+     "sha256": "a71f7a1feb17890f1a20557960db24ce7983fcf66d04434c196b8d8dcb0f0422"
+    },
+    "llama_default": {
+     "file": "expected/glm4_llama_default.bin",
+     "sha256": "942cc05082fb71a6012464ba721a67b1a779c98e5fd28b2336d2ec60c7881362"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": [
+      "<|begin_of_box|>",
+      "<|end_of_box|>",
+      "<|image|>",
+      "<|video|>"
+     ]
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": false,
+     "add_eos": false
+    }
+   }
+  },
+  {
+   "name": "gpt3-finnish",
+   "pre": "gpt3-finnish",
+   "gguf": "ggml-vocab-gpt3-finnish.gguf",
+   "gguf_sha256": "028aba5df0c10d89f335962037f9d4455952b2216c5016168f33958564e34278",
+   "gguf_in_tree": false,
+   "hf_repo": "TurkuNLP/gpt3-finnish-small",
+   "hf_revision": "20a19af481bf59f38610a2977b2b513e9df51e3a",
+   "hf_tokenizer_sha256": "756356d07a56fafc3c7e4841d550b2ebef81123f854b8958250da8d417585277",
+   "fingerprint": "0xcb29461605d0001a",
+   "canary": "native",
+   "native_passes": false,
+   "expected": {
+    "plain": {
+     "file": "expected/gpt3-finnish_plain.bin",
+     "sha256": "f488d359cc3df853bad1994b2de99795f92070057a45dc3961eefe69627c429c"
+    },
+    "nonspecial": {
+     "file": "expected/gpt3-finnish_nonspecial.bin",
+     "sha256": "dc5f2c5dc308898c3cf68de057f7a29ef60439f3bed95a8fadee7e82aef8a327"
+    },
+    "llama_default": {
+     "file": "expected/gpt3-finnish_llama_default.bin",
+     "sha256": "f488d359cc3df853bad1994b2de99795f92070057a45dc3961eefe69627c429c"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": []
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": false,
+     "add_eos": false
+    }
+   }
+  },
+  {
+   "name": "granite-docling",
+   "pre": "granite-docling",
+   "gguf": "ggml-vocab-granite-docling.gguf",
+   "gguf_sha256": "8ff5310d3d4a9156d9ca72fd850d3b57f487dd0e74a29b5658c9c0889d234c1e",
+   "gguf_in_tree": false,
+   "hf_repo": "ibm-granite/granite-docling-258M",
+   "hf_revision": "cfc93c2fafd4b19bc7ea2f4206d4579d0ab9de6a",
+   "hf_tokenizer_sha256": "673ef3c60759806916ebf37c5d9b79f7ffd53a1419f1ebd75bfec8f177c2b1b3",
+   "fingerprint": "0x9800acd91092143f",
+   "canary": "native",
+   "native_passes": true,
+   "expected": {
+    "plain": {
+     "file": "expected/granite-docling_plain.bin",
+     "sha256": "b69c6ecce6628fcbc717814b999af16c3c424f44b9041f074ed8291bfce9a1a2"
+    },
+    "nonspecial": {
+     "file": "expected/granite-docling_nonspecial.bin",
+     "sha256": "4607101f56c5aec7e550232a468beeb1f0741b3c6d58331d848f73d0b8177155"
+    },
+    "llama_default": {
+     "file": "expected/granite-docling_llama_default.bin",
+     "sha256": "b69c6ecce6628fcbc717814b999af16c3c424f44b9041f074ed8291bfce9a1a2"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": []
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": false,
+     "add_eos": false
+    }
+   }
+  },
+  {
+   "name": "grok-2",
+   "pre": "grok-2",
+   "gguf": "ggml-vocab-grok-2.gguf",
+   "gguf_sha256": "e971c675bcdd1d8fa004146a5f588940ed045f90dd4ffb1a982c3510d53d9bdf",
+   "gguf_in_tree": false,
+   "hf_repo": "alvarobartt/grok-2-tokenizer",
+   "hf_revision": "3616abf9e105e26f992891af8853ba36238bd450",
+   "hf_tokenizer_sha256": "63e538a53de71acf0585603a7f1f62cc66c5e6fa5763d753d10ad071f5c5d4fe",
+   "fingerprint": "0x7e750eccc3eff445",
+   "canary": "native",
+   "native_passes": true,
+   "expected": {
+    "plain": {
+     "file": "expected/grok-2_plain.bin",
+     "sha256": "be4a5064a688c1bd5cb14767b2890c6bdd34fc730fc421d3b20ef5048c91c238"
+    },
+    "nonspecial": {
+     "file": "expected/grok-2_nonspecial.bin",
+     "sha256": "7e8e047c0556453e2e9396f13d0b5acc644114ae3da447acc03f43ec8c44765e"
+    },
+    "llama_default": {
+     "file": "expected/grok-2_llama_default.bin",
+     "sha256": "be4a5064a688c1bd5cb14767b2890c6bdd34fc730fc421d3b20ef5048c91c238"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": []
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": false,
+     "add_eos": false
+    }
+   }
+  },
+  {
+   "name": "hunyuan-dense",
+   "pre": "hunyuan-dense",
+   "gguf": "ggml-vocab-hunyuan-dense.gguf",
+   "gguf_sha256": "bc3170bf5092217a1a23a70f3b4c46af01107530cb12ff4db4dc0ba5699be143",
+   "gguf_in_tree": false,
+   "hf_repo": "tencent/Hunyuan-4B-Instruct",
+   "hf_revision": "167d1128f3f49ab2b644afe494428526309f12cb",
+   "hf_tokenizer_sha256": "74186d78208d63b25f33f91b9daac2900f29ae678a198b131c889e87710870e4",
+   "fingerprint": "0x9c67857a954dffdc",
+   "canary": "golden",
+   "native_passes": false,
+   "expected": {
+    "plain": {
+     "file": "expected/hunyuan-dense_plain.bin",
+     "sha256": "2eea786068bd0ca3914a2da02c4db54bf82b312dedb3728636e9d6f94de90f5f"
+    },
+    "nonspecial": {
+     "file": "expected/hunyuan-dense_nonspecial.bin",
+     "sha256": "9566b0db9ca4be727b458e57ed9600ab2e71a2a9fa01155c83ea79d6d9cc1813"
+    },
+    "llama_default": {
+     "file": "expected/hunyuan-dense_llama_default.bin",
+     "sha256": "2eea786068bd0ca3914a2da02c4db54bf82b312dedb3728636e9d6f94de90f5f"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": []
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": false,
+     "add_eos": false
+    }
+   }
+  },
+  {
+   "name": "hy_v4",
+   "pre": "hy_v4",
+   "gguf": "ggml-vocab-hy_v4.gguf",
+   "gguf_sha256": "1d94580c9083da0911464da1b770e53e8586330702a0612ba7c3c99b6064a7ab",
+   "gguf_in_tree": false,
+   "hf_repo": "tencent/Hy4-preview",
+   "hf_revision": "705d81ee51566a186d645b74c974d642ef2828fe",
+   "hf_tokenizer_sha256": "ff67615de6e6ee073a20bd1fe3a776053e821573f4ae566aeb8e9d43de801201",
+   "fingerprint": "0xc998b3608aecf064",
+   "canary": "native",
+   "native_passes": true,
+   "expected": {
+    "plain": {
+     "file": "expected/hy_v4_plain.bin",
+     "sha256": "3b7a1e9eab9807a05892d53888040be029f357c2411e336666950c6381a73e17"
+    },
+    "nonspecial": {
+     "file": "expected/hy_v4_nonspecial.bin",
+     "sha256": "71f6dd7a0675469f8e3d39f602b338b6c3915613f23bf74f1539b053265a1931"
+    },
+    "llama_default": {
+     "file": "expected/hy_v4_llama_default.bin",
+     "sha256": "3b7a1e9eab9807a05892d53888040be029f357c2411e336666950c6381a73e17"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": [
+      "<\uff5chy_place\u2581holder\u2581no\u258113\uff5c>",
+      "<\uff5chy_place\u2581holder\u2581no\u258114\uff5c>"
+     ]
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": false,
+     "add_eos": false
+    }
+   }
+  },
+  {
+   "name": "inkling2",
+   "pre": "inkling2",
+   "gguf": "ggml-vocab-inkling2.gguf",
+   "gguf_sha256": "ed9dc6da2b54978dc9c4f5ee62f9e64200a49e5da78382e542c7ef46ddcf4548",
+   "gguf_in_tree": false,
+   "hf_repo": "thinkingmachines/Inkling-2-Small",
+   "hf_revision": "885d78bfca61a7e9a498e33cfa7ad35850533b8c",
+   "hf_tokenizer_sha256": "7f332727f9a3f093dd452a39cc978e6757627e5dad1b0673aa4e75174f236dd6",
+   "fingerprint": "0x70efe9935768c7ac",
+   "canary": "native",
+   "native_passes": true,
+   "expected": {
+    "plain": {
+     "file": "expected/inkling2_plain.bin",
+     "sha256": "1618474f9afdc2f3559694bbf21c7d27335e40c64b347bd295b8974f66a2a260"
+    },
+    "nonspecial": {
+     "file": "expected/inkling2_nonspecial.bin",
+     "sha256": "074b59642a8a0c758e8106b1aac8cc6fd989f9c1292cf130205b5714dd704fb1"
+    },
+    "llama_default": {
+     "file": "expected/inkling2_llama_default.bin",
+     "sha256": "1618474f9afdc2f3559694bbf21c7d27335e40c64b347bd295b8974f66a2a260"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": []
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": false,
+     "add_eos": false
+    }
+   }
+  },
+  {
+   "name": "jina-v2-code",
+   "pre": "jina-v2-code",
+   "gguf": "ggml-vocab-jina-v2-code.gguf",
+   "gguf_sha256": "854f6339af33e5acb68a4c9f66866fe66ff87e12eb7d99ad6d386e6e4c762137",
+   "gguf_in_tree": false,
+   "hf_repo": "jinaai/jina-embeddings-v2-base-code",
+   "hf_revision": "516f4baf13dec4ddddda8631e019b5737c8bc250",
+   "hf_tokenizer_sha256": "b01c78a902aa4facb2f47f95449f48e2f7bbfea5d2472ee2f6ce92323c6f86e5",
+   "fingerprint": "0x71971c3222b98f3e",
+   "canary": "native",
+   "native_passes": true,
+   "expected": {
+    "plain": {
+     "file": "expected/jina-v2-code_plain.bin",
+     "sha256": "6872e46f7298aa3ea556889214090f775ca023bc228b99c7820c7ce0b7b998a6"
+    },
+    "nonspecial": {
+     "file": "expected/jina-v2-code_nonspecial.bin",
+     "sha256": "83856159c60cdce78d611399e1226fea204e8832f0ab4fea3b2d8309c053daef"
+    },
+    "llama_default": {
+     "file": "expected/jina-v2-code_llama_default.bin",
+     "sha256": "476478ec07b1b6ccab767f6b4afaa9879cad9f7cbf1d3905ed141b391b45ed7a"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": []
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": true,
+     "add_eos": true
+    }
+   }
+  },
+  {
+   "name": "jina-v2-de",
+   "pre": "jina-v2-de",
+   "gguf": "ggml-vocab-jina-v2-de.gguf",
+   "gguf_sha256": "d57afef44c079e42f0f284291716f6184252985c2955990d9472fb8fa778e9fe",
+   "gguf_in_tree": false,
+   "hf_repo": "jinaai/jina-embeddings-v2-base-de",
+   "hf_revision": "3f9eede875721714945b6a99a3198299243cf2be",
+   "hf_tokenizer_sha256": "376c53a06d6911569afc19f584002a11dbcd6b871afb6d96b8600eb3c4e7e7a7",
+   "fingerprint": "0x071c250880372284",
+   "canary": "native",
+   "native_passes": true,
+   "expected": {
+    "plain": {
+     "file": "expected/jina-v2-de_plain.bin",
+     "sha256": "a714df406b0243e2d39326bbd86bde9915ced1611524ae7d6ead22cc3d8a3e08"
+    },
+    "nonspecial": {
+     "file": "expected/jina-v2-de_nonspecial.bin",
+     "sha256": "216d70fe5e88a4c30edad92e7fe2e9e338be9f188ccfbaa395075556127878fb"
+    },
+    "llama_default": {
+     "file": "expected/jina-v2-de_llama_default.bin",
+     "sha256": "940b75f8de63aa23322deef004e36998ab4919927a2b0d8d4f8f7d7554718c76"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": []
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": true,
+     "add_eos": true
+    }
+   }
+  },
+  {
+   "name": "jina-v2-es",
+   "pre": "jina-v2-es",
+   "gguf": "ggml-vocab-jina-v2-es.gguf",
+   "gguf_sha256": "f8fc101cbe6b3228147a831c42a0c8fa87036098669b0cf2b694a09acc53de5c",
+   "gguf_in_tree": false,
+   "hf_repo": "jinaai/jina-embeddings-v2-base-es",
+   "hf_revision": "8e2d780d8fd38f81ca9123ee28e4c5a968aaf21e",
+   "hf_tokenizer_sha256": "5cd8fa360a99a895a4afce83d98131bb74ec2e957ed238f6cdd6107358ca25dc",
+   "fingerprint": "0xd55629e7688e72dd",
+   "canary": "native",
+   "native_passes": true,
+   "expected": {
+    "plain": {
+     "file": "expected/jina-v2-es_plain.bin",
+     "sha256": "484c9875cbdc16076b471cc233f9683f59f04c8fbe99102728c2190dac23d5d0"
+    },
+    "nonspecial": {
+     "file": "expected/jina-v2-es_nonspecial.bin",
+     "sha256": "a21e340b3bd4dd6a0f434df350125d26108ce8801aca5e11b0fa5b0e13ec12f2"
+    },
+    "llama_default": {
+     "file": "expected/jina-v2-es_llama_default.bin",
+     "sha256": "f23637cc585254649c73f34ffc29c0d6587f3eefeb4a825bf5893debab75798e"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": []
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": true,
+     "add_eos": true
+    }
+   }
+  },
+  {
+   "name": "kanana2",
+   "pre": "kanana2",
+   "gguf": "ggml-vocab-kanana2.gguf",
+   "gguf_sha256": "ec0651796c3c88815b8568093a0544d365cfb8bb0e85a0a0b8d4ed7dc0c70fab",
+   "gguf_in_tree": false,
+   "hf_repo": "kakaocorp/kanana-2-30b-a3b-instruct-2601",
+   "hf_revision": "4a781fe5027da4af8d8208cb21bc5108b913bb62",
+   "hf_tokenizer_sha256": "f677910f98ff8282b4963d64444285af7c7f78dcdb688dcb4adc67c39e702d8d",
+   "fingerprint": "0xbebdb82157377c97",
+   "canary": "native",
+   "native_passes": false,
+   "expected": {
+    "plain": {
+     "file": "expected/kanana2_plain.bin",
+     "sha256": "3eaa94c96ad1391e4008e5bc3fda2a325e8ead4cf31fef5677dc68531df4299c"
+    },
+    "nonspecial": {
+     "file": "expected/kanana2_nonspecial.bin",
+     "sha256": "ebf4e9e5a4c01ed99a4d55aaf9e713381329e33f3e4acbdcc1c7ff46d5ceac57"
+    },
+    "llama_default": {
+     "file": "expected/kanana2_llama_default.bin",
+     "sha256": "bbbf2797637530a4ae9ed0e08280237bd0ed18ca1f14a4328021af06cfd41a5b"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": []
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": true,
+     "add_eos": false
+    }
+   }
+  },
+  {
+   "name": "kormo",
+   "pre": "kormo",
+   "gguf": "ggml-vocab-kormo.gguf",
+   "gguf_sha256": "3272c5975f757216aae4d882dcf5a5b840f51db81643b606ab428c66a90154d0",
+   "gguf_in_tree": false,
+   "hf_repo": "KORMo-Team/KORMo-10B-sft",
+   "hf_revision": "547fa40eeb8c69d3c5e278daf906d315c4f8e7ea",
+   "hf_tokenizer_sha256": "af19e2b4875702a620b83a578382762fa5d63e73fe43857b9ead148394d82af1",
+   "fingerprint": "0x424849ece747023a",
+   "canary": "native",
+   "native_passes": false,
+   "expected": {
+    "plain": {
+     "file": "expected/kormo_plain.bin",
+     "sha256": "aab886c8116c14ed3d053d67af500c0d6bf57aa28b4aead144f9dddf6ca3d8d7"
+    },
+    "nonspecial": {
+     "file": "expected/kormo_nonspecial.bin",
+     "sha256": "d549379dbad949524009fd74a99af931465edaf32d5cefdbd6e903ab4ab82b5d"
+    },
+    "llama_default": {
+     "file": "expected/kormo_llama_default.bin",
+     "sha256": "734115a13aaff2e9351bb764113bf9c0cc7303b570c24e18fb3a23cfb8e41add"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": []
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": true,
+     "add_eos": false
+    }
+   }
+  },
+  {
+   "name": "laguna",
+   "pre": "laguna",
+   "gguf": "ggml-vocab-laguna.gguf",
+   "gguf_sha256": "418205fb3ec9e146ae727caaa6fdc2c3c106d8591580a558415c0a560aa3e293",
+   "gguf_in_tree": false,
+   "hf_repo": "poolside/Laguna-XS.2",
+   "hf_revision": "a397bde04501591d0ac3d74a5d9d0a4ec298ffb8",
+   "hf_tokenizer_sha256": "807c53a95141e77c14e45f68c51db3f84d2ea6b555a6ea832bc99c88dae6a279",
+   "fingerprint": "0x56ebb91059a02b46",
+   "canary": "golden",
+   "native_passes": false,
+   "expected": {
+    "plain": {
+     "file": "expected/laguna_plain.bin",
+     "sha256": "f2823c7c31b68bf3ec56a7b6fce3740e4bdfdc250c4b300088964ff1aebb0759"
+    },
+    "nonspecial": {
+     "file": "expected/laguna_nonspecial.bin",
+     "sha256": "ae1819d09365044136885a09fba6917b4c9488fe807b524dad7badc96c563258"
+    },
+    "llama_default": {
+     "file": "expected/laguna_llama_default.bin",
+     "sha256": "fc4e0e8e4bd39e1f7bce2cde370018ef38049d6e80156b5cdf9cc771487299d2"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": [
+      "</assistant>"
+     ]
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": true,
+     "add_eos": false
+    }
+   }
+  },
+  {
+   "name": "lfm2",
+   "pre": "lfm2",
+   "gguf": "ggml-vocab-lfm2.gguf",
+   "gguf_sha256": "a48850473a313737fe7febcc93bd773c237216a4bf135f71ee2e20a07dfb3752",
+   "gguf_in_tree": false,
+   "hf_repo": "LiquidAI/LFM2.5-350M",
+   "hf_revision": "9921cd4d82c0e3986887aa4b376f9446729ef8a3",
+   "hf_tokenizer_sha256": "df1d8d5ec5d091b460562ffd545e4a5e91d17d4a0db7ebe733be34ed374377bd",
+   "fingerprint": "0x6acd5edfab711a62",
+   "canary": "native",
+   "native_passes": true,
+   "expected": {
+    "plain": {
+     "file": "expected/lfm2_plain.bin",
+     "sha256": "041a81f1427da28288207b26a586ca580545101810e046764f5dcb9782a3c1da"
+    },
+    "nonspecial": {
+     "file": "expected/lfm2_nonspecial.bin",
+     "sha256": "9b07cd2cc37839d76be6a3cf7592705107644faa957ad54a9600e05aa396e4e9"
+    },
+    "llama_default": {
+     "file": "expected/lfm2_llama_default.bin",
+     "sha256": "c1fe3bf61f2fab7938ecbc07a53ea17f7cf6f2b421f081bb17b741ed25453f32"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": [
+      "<|tool_call_start|>",
+      "<|tool_call_end|>"
+     ]
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": true,
+     "add_eos": false
+    }
+   }
+  },
+  {
+   "name": "megrez",
+   "pre": "megrez",
+   "gguf": "ggml-vocab-megrez.gguf",
+   "gguf_sha256": "1a925068c1266147a6d145f15c3a1e3eedc5b7235d17cb13bc687e78508dc5d3",
+   "gguf_in_tree": false,
+   "hf_repo": "Infinigence/Megrez-3B-Instruct",
+   "hf_revision": "651de6318d0b166811f0da1bb51541425b6a1d87",
+   "hf_tokenizer_sha256": "494ad4f9e8a7fc843690a83f78e9c64573a5d673b6d535912e1a365e48c3cc87",
+   "fingerprint": "0x5a6ea9df4dce0997",
+   "canary": "native",
+   "native_passes": false,
+   "expected": {
+    "plain": {
+     "file": "expected/megrez_plain.bin",
+     "sha256": "80033395c0cce2d607e27ca524d56912e6561dc4dd7e7c230fa56b247bb8defe"
+    },
+    "nonspecial": {
+     "file": "expected/megrez_nonspecial.bin",
+     "sha256": "39a3119b1ff1e65eb037af8e683627b5b8d733ff21fb40c707c6b784b5c569ac"
+    },
+    "llama_default": {
+     "file": "expected/megrez_llama_default.bin",
+     "sha256": "80033395c0cce2d607e27ca524d56912e6561dc4dd7e7c230fa56b247bb8defe"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": []
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": false,
+     "add_eos": false
+    }
+   }
+  },
+  {
+   "name": "mellum",
+   "pre": "mellum",
+   "gguf": "ggml-vocab-mellum.gguf",
+   "gguf_sha256": "51917f35727733a57e90b451672a6841c89de19606873bedb32ae18686c8b2de",
+   "gguf_in_tree": false,
+   "hf_repo": "JetBrains/Mellum-4b-base",
+   "hf_revision": "83cce2605fbdf6a3868627e9b0a5924e0072b94d",
+   "hf_tokenizer_sha256": "9fa1151bc9cc1c9f133845e8100c91fbd7746f9f4abe69888c2ddc9f771978b0",
+   "fingerprint": "0xd7a3deb075513a61",
+   "canary": "native",
+   "native_passes": true,
+   "expected": {
+    "plain": {
+     "file": "expected/mellum_plain.bin",
+     "sha256": "1ee4782a812605d07f090a5daa6a4752f0c89dade46f89bcad47c7ed3fb466f8"
+    },
+    "nonspecial": {
+     "file": "expected/mellum_nonspecial.bin",
+     "sha256": "2beac1fdbb06e0cb813d5d49ae914d0a9103a777fa072863b5df6be82e996dca"
+    },
+    "llama_default": {
+     "file": "expected/mellum_llama_default.bin",
+     "sha256": "1ee4782a812605d07f090a5daa6a4752f0c89dade46f89bcad47c7ed3fb466f8"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": []
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": false,
+     "add_eos": false
+    }
+   }
+  },
+  {
+   "name": "mellum2",
+   "pre": "mellum2",
+   "gguf": "ggml-vocab-mellum2.gguf",
+   "gguf_sha256": "9423382a20aaffd64529876d51d41e124c79189b0f0f6718887377cc979a989c",
+   "gguf_in_tree": false,
+   "hf_repo": "JetBrains/Mellum2-12B-A2.5B-Base",
+   "hf_revision": "271755e48ab6b2ed0ef224eaaabe2d25275fb8ee",
+   "hf_tokenizer_sha256": "40764f672f6ed79562ad6dbd0faf40d86e4d1ba5231b3317a4da2d91fc110ba5",
+   "fingerprint": "0x4500a07d19db2c21",
+   "canary": "native",
+   "native_passes": true,
+   "expected": {
+    "plain": {
+     "file": "expected/mellum2_plain.bin",
+     "sha256": "61621b5d93508c1e9053aa0130c28b6d0187574cd7626a47df7f63c4d46cba68"
+    },
+    "nonspecial": {
+     "file": "expected/mellum2_nonspecial.bin",
+     "sha256": "a540f059b976f6e6cef20e2cafb646a96a623ce2a6d6a71cfaf52bfb0c42507d"
+    },
+    "llama_default": {
+     "file": "expected/mellum2_llama_default.bin",
+     "sha256": "61621b5d93508c1e9053aa0130c28b6d0187574cd7626a47df7f63c4d46cba68"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": []
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": false,
+     "add_eos": false
+    }
+   }
+  },
+  {
+   "name": "midm-2.0",
+   "pre": "midm-2.0",
+   "gguf": "ggml-vocab-midm-2.0.gguf",
+   "gguf_sha256": "19c2739b7f429d65b39f8077abad8a44833355179f00c2141616f556c224e308",
+   "gguf_in_tree": false,
+   "hf_repo": "K-intelligence/Midm-2.0-Base-Instruct",
+   "hf_revision": "35479c5fc9a18a5db7cc6dbadcf1db68db7beab0",
+   "hf_tokenizer_sha256": "56af6093020d6923882ebc787e4c22b74ac26bce41cbdc0e7952dd70a91baad7",
+   "fingerprint": "0x88497728de1ec808",
+   "canary": "native",
+   "native_passes": true,
+   "expected": {
+    "plain": {
+     "file": "expected/midm-2.0_plain.bin",
+     "sha256": "bbdba93e0d53dee1874e4f0dda629bcf09c667a55c8ee349db56dc148132de45"
+    },
+    "nonspecial": {
+     "file": "expected/midm-2.0_nonspecial.bin",
+     "sha256": "6ac3b469f20cbe10b08f89c039dfaf6a34bb5b3cae58e15b8dff90a5b9ba5ef2"
+    },
+    "llama_default": {
+     "file": "expected/midm-2.0_llama_default.bin",
+     "sha256": "c19551f6b4e08f71f23a4fd908cd8eeb7bd7c393ded6755a5f029cb58fd96e3b"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": []
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": true,
+     "add_eos": false
+    }
+   }
+  },
+  {
+   "name": "minicpm5",
+   "pre": "minicpm5",
+   "gguf": "ggml-vocab-minicpm5.gguf",
+   "gguf_sha256": "9ce1f6afc2f1b9d2c43757ef71a283583a7973b6808ba31f8356842cd6df770d",
+   "gguf_in_tree": false,
+   "hf_repo": "openbmb/MiniCPM5-1B",
+   "hf_revision": "ac83f813ba7da263c51a9f3ec37c2072597e54af",
+   "hf_tokenizer_sha256": "3e065a558a034185fe299917b398685c1facd0169a9eea1e629eb30c171fed81",
+   "fingerprint": "0xc955a11d225cd2ea",
+   "canary": "native",
+   "native_passes": true,
+   "expected": {
+    "plain": {
+     "file": "expected/minicpm5_plain.bin",
+     "sha256": "a7905768a9229fb02908ad56c7aa4d6e03c22c217c3449cbe5f90fe9981dfbda"
+    },
+    "nonspecial": {
+     "file": "expected/minicpm5_nonspecial.bin",
+     "sha256": "8612b898aef0f755da60e30c382ef035c2feed72e68ed831e08d83750c1b16cd"
+    },
+    "llama_default": {
+     "file": "expected/minicpm5_llama_default.bin",
+     "sha256": "807b8e7f82a4becddf5e81670805a7c1cd578c16ebbee6abd555f19b51d8278a"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": [
+      "<unused_token_0>",
+      "<unused_token_1>",
+      "<unused_token_2>",
+      "<unused_token_3>",
+      "<unused_token_4>",
+      "<unused_token_5>",
+      "<unused_token_6>",
+      "<unused_token_7>",
+      "<unused_token_8>",
+      "<unused_token_9>",
+      "<unused_token_10>",
+      "<unused_token_11>",
+      "<unused_token_12>",
+      "<unused_token_13>",
+      "<unused_token_14>",
+      "<unused_token_15>",
+      "<unused_token_16>",
+      "<unused_token_17>",
+      "<unused_token_18>",
+      "<unused_token_19>",
+      "<unused_token_20>",
+      "<unused_token_21>",
+      "<unused_token_22>",
+      "<unused_token_23>",
+      "<unused_token_24>",
+      "<unused_token_25>",
+      "<unused_token_26>",
+      "<unused_token_27>",
+      "<unused_token_28>",
+      "<unused_token_29>",
+      "<unused_token_30>",
+      "<unused_token_31>",
+      "<unused_token_32>",
+      "<unused_token_33>",
+      "<unused_token_34>",
+      "<unused_token_35>",
+      "<unused_token_36>",
+      "<unused_token_37>",
+      "<unused_token_38>",
+      "<unused_token_39>",
+      "<unused_token_40>",
+      "<unused_token_41>",
+      "<unused_token_42>",
+      "<unused_token_43>",
+      "<unused_token_44>",
+      "<unused_token_45>",
+      "<unused_token_46>",
+      "<unused_token_47>",
+      "<unused_token_48>",
+      "<unused_token_49>",
+      "<unused_token_50>",
+      "<unused_token_51>",
+      "<unused_token_52>",
+      "<unused_token_53>",
+      "<unused_token_54>",
+      "<unused_token_55>",
+      "<unused_token_56>",
+      "<unused_token_57>",
+      "<unused_token_58>",
+      "<unused_token_59>",
+      "<unused_token_60>",
+      "<unused_token_61>",
+      "<unused_token_62>",
+      "<unused_token_63>",
+      "<unused_token_64>",
+      "<unused_token_65>",
+      "<unused_token_66>",
+      "<unused_token_67>",
+      "<unused_token_68>",
+      "<unused_token_69>",
+      "<unused_token_70>",
+      "<unused_token_71>",
+      "<unused_token_72>",
+      "<unused_token_73>",
+      "<unused_token_74>",
+      "<unused_token_75>",
+      "<unused_token_76>",
+      "<unused_token_77>",
+      "<unused_token_78>",
+      "<unused_token_79>",
+      "<unused_token_80>",
+      "<unused_token_81>",
+      "<unused_token_82>",
+      "<unused_token_83>",
+      "<unused_token_84>",
+      "<unused_token_85>",
+      "<unused_token_86>",
+      "<unused_token_87>",
+      "<unused_token_88>",
+      "<unused_token_89>",
+      "<unused_token_90>",
+      "<unused_token_91>",
+      "<unused_token_92>",
+      "<unused_token_93>",
+      "<unused_token_94>",
+      "<unused_token_95>",
+      "<unused_token_96>",
+      "<unused_token_97>",
+      "<unused_token_98>",
+      "<unused_token_99>",
+      "<unused_token_100>",
+      "<unused_token_101>",
+      "<unused_token_102>",
+      "<unused_token_103>",
+      "<unused_token_104>",
+      "<unused_token_105>",
+      "<unused_token_106>",
+      "<unused_token_107>",
+      "<unused_token_108>",
+      "<unused_token_109>",
+      "<unused_token_110>",
+      "<unused_token_111>",
+      "<unused_token_112>",
+      "<unused_token_113>",
+      "<unused_token_114>",
+      "<unused_token_115>",
+      "<unused_token_116>",
+      "<unused_token_117>",
+      "<unused_token_118>",
+      "<unused_token_119>",
+      "<unused_token_120>",
+      "<unused_token_121>",
+      "<unused_token_122>",
+      "<unused_token_123>",
+      "<unused_token_124>",
+      "<unused_token_125>",
+      "<unused_token_126>",
+      "<unused_token_127>",
+      "<unused_token_128>",
+      "<unused_token_129>",
+      "<unused_token_130>",
+      "<unused_token_131>",
+      "<unused_token_132>",
+      "<unused_token_133>",
+      "<unused_token_134>",
+      "<unused_token_135>",
+      "<unused_token_136>",
+      "<unused_token_137>",
+      "<unused_token_138>",
+      "<unused_token_139>",
+      "<unused_token_140>",
+      "<unused_token_141>",
+      "<unused_token_142>",
+      "<unused_token_143>",
+      "<unused_token_144>",
+      "<unused_token_145>",
+      "<unused_token_146>",
+      "<unused_token_147>",
+      "<unused_token_148>",
+      "<unused_token_149>",
+      "<unused_token_150>",
+      "<unused_token_151>",
+      "<unused_token_152>",
+      "<unused_token_153>",
+      "<unused_token_154>",
+      "<unused_token_155>",
+      "<unused_token_156>",
+      "<unused_token_157>",
+      "<unused_token_158>",
+      "<unused_token_159>",
+      "<unused_token_160>",
+      "<unused_token_161>",
+      "<unused_token_162>",
+      "<unused_token_163>",
+      "<unused_token_164>",
+      "<unused_token_165>",
+      "<unused_token_166>",
+      "<unused_token_167>",
+      "<unused_token_168>",
+      "<unused_token_169>",
+      "<unused_token_170>",
+      "<unused_token_171>",
+      "<unused_token_172>",
+      "<unused_token_173>",
+      "<unused_token_174>",
+      "<unused_token_175>",
+      "<unused_token_176>",
+      "<unused_token_177>",
+      "<unused_token_178>",
+      "<unused_token_179>",
+      "<unused_token_180>",
+      "<unused_token_181>",
+      "<unused_token_182>",
+      "<unused_token_183>",
+      "<unused_token_184>",
+      "<unused_token_185>",
+      "<unused_token_186>",
+      "<unused_token_187>",
+      "<unused_token_188>",
+      "<unused_token_189>",
+      "<unused_token_190>",
+      "<unused_token_191>",
+      "<unused_token_192>",
+      "<unused_token_193>",
+      "<unused_token_194>",
+      "<unused_token_195>",
+      "<unused_token_196>",
+      "<unused_token_197>",
+      "<unused_token_198>",
+      "<unused_token_199>",
+      "<unused_token_200>",
+      "<unused_token_201>",
+      "<unused_token_202>",
+      "<unused_token_203>",
+      "<unused_token_204>",
+      "<unused_token_205>",
+      "<unused_token_206>",
+      "<unused_token_207>",
+      "<unused_token_208>",
+      "<unused_token_209>",
+      "<unused_token_210>",
+      "<unused_token_211>",
+      "<unused_token_212>",
+      "<unused_token_213>",
+      "<unused_token_214>",
+      "<unused_token_215>",
+      "<unused_token_216>",
+      "<unused_token_217>",
+      "<unused_token_218>",
+      "<unused_token_219>",
+      "<unused_token_220>",
+      "<unused_token_221>",
+      "<unused_token_222>",
+      "<unused_token_223>",
+      "<unused_token_224>",
+      "<unused_token_225>",
+      "<unused_token_226>",
+      "<unused_token_227>",
+      "<unused_token_228>",
+      "<unused_token_229>",
+      "<unused_token_230>",
+      "<unused_token_231>",
+      "<unused_token_232>",
+      "<unused_token_233>",
+      "<unused_token_234>",
+      "<unused_token_235>",
+      "<unused_token_236>",
+      "<unused_token_237>",
+      "<unused_token_238>",
+      "<unused_token_239>",
+      "<unused_token_240>",
+      "<unused_token_241>",
+      "<unused_token_242>",
+      "<unused_token_243>",
+      "<unused_token_244>",
+      "<unused_token_245>",
+      "<unused_token_246>",
+      "<unused_token_247>",
+      "<unused_token_248>",
+      "<unused_token_249>",
+      "<unused_token_250>",
+      "<unused_token_251>",
+      "<unused_token_252>",
+      "<unused_token_253>",
+      "<unused_token_254>",
+      "<unused_token_255>",
+      "<unused_token_256>",
+      "<unused_token_257>",
+      "<unused_token_258>",
+      "<unused_token_259>",
+      "<unused_token_260>",
+      "<unused_token_261>",
+      "<unused_token_262>",
+      "<unused_token_263>",
+      "<unused_token_264>",
+      "<unused_token_265>",
+      "<unused_token_266>",
+      "<unused_token_267>",
+      "<unused_token_268>",
+      "<unused_token_269>",
+      "<unused_token_270>",
+      "<unused_token_271>",
+      "<unused_token_272>",
+      "<unused_token_273>",
+      "<unused_token_274>",
+      "<unused_token_275>",
+      "<unused_token_276>",
+      "<unused_token_277>",
+      "<unused_token_278>",
+      "<unused_token_279>",
+      "<unused_token_280>",
+      "<unused_token_281>",
+      "<unused_token_282>",
+      "<unused_token_283>",
+      "<unused_token_284>",
+      "<unused_token_285>",
+      "<unused_token_286>",
+      "<unused_token_287>",
+      "<unused_token_288>",
+      "<unused_token_289>",
+      "<unused_token_290>",
+      "<unused_token_291>",
+      "<unused_token_292>",
+      "<unused_token_293>",
+      "<unused_token_294>",
+      "<unused_token_295>",
+      "<unused_token_296>",
+      "<unused_token_297>",
+      "<unused_token_298>",
+      "<unused_token_299>",
+      "<unused_token_300>",
+      "<unused_token_301>",
+      "<unused_token_302>",
+      "<unused_token_303>",
+      "<unused_token_304>",
+      "<unused_token_305>",
+      "<unused_token_306>",
+      "<unused_token_307>",
+      "<unused_token_308>",
+      "<unused_token_309>",
+      "<unused_token_310>",
+      "<unused_token_311>",
+      "<unused_token_312>",
+      "<unused_token_313>",
+      "<unused_token_314>",
+      "<unused_token_315>",
+      "<unused_token_316>",
+      "<unused_token_317>",
+      "<unused_token_318>",
+      "<unused_token_319>",
+      "<unused_token_320>",
+      "<unused_token_321>",
+      "<unused_token_322>",
+      "<unused_token_323>",
+      "<unused_token_324>",
+      "<unused_token_325>",
+      "<unused_token_326>",
+      "<unused_token_327>",
+      "<unused_token_328>",
+      "<unused_token_329>",
+      "<unused_token_330>",
+      "<unused_token_331>",
+      "<unused_token_332>",
+      "<unused_token_333>",
+      "<unused_token_334>",
+      "<unused_token_335>",
+      "<unused_token_336>",
+      "<unused_token_337>",
+      "<unused_token_338>",
+      "<unused_token_339>",
+      "<unused_token_340>",
+      "<unused_token_341>",
+      "<unused_token_342>",
+      "<unused_token_343>",
+      "<unused_token_344>",
+      "<unused_token_345>",
+      "<unused_token_346>",
+      "<unused_token_347>",
+      "<unused_token_348>",
+      "<unused_token_349>",
+      "<unused_token_350>",
+      "<unused_token_351>",
+      "<unused_token_352>",
+      "<unused_token_353>",
+      "<unused_token_354>",
+      "<unused_token_355>",
+      "<unused_token_356>",
+      "<unused_token_357>",
+      "<unused_token_358>",
+      "<unused_token_359>",
+      "<unused_token_360>",
+      "<unused_token_361>",
+      "<unused_token_362>",
+      "<unused_token_363>",
+      "<unused_token_364>",
+      "<unused_token_365>",
+      "<unused_token_366>",
+      "<unused_token_367>",
+      "<unused_token_368>",
+      "<unused_token_369>",
+      "<unused_token_370>",
+      "<unused_token_371>",
+      "<unused_token_372>",
+      "<unused_token_373>",
+      "<unused_token_374>",
+      "<unused_token_375>",
+      "<unused_token_376>",
+      "<unused_token_377>",
+      "<unused_token_378>",
+      "<unused_token_379>",
+      "<unused_token_380>",
+      "<unused_token_381>",
+      "<unused_token_382>",
+      "<unused_token_383>",
+      "<unused_token_384>",
+      "<unused_token_385>",
+      "<unused_token_386>",
+      "<unused_token_387>",
+      "<unused_token_388>",
+      "<unused_token_389>",
+      "<unused_token_390>",
+      "<unused_token_391>",
+      "<unused_token_392>",
+      "<unused_token_393>",
+      "<unused_token_394>",
+      "<unused_token_395>",
+      "<unused_token_396>",
+      "<unused_token_397>",
+      "<unused_token_398>",
+      "<unused_token_399>",
+      "<unused_token_400>",
+      "<unused_token_401>",
+      "<unused_token_402>",
+      "<unused_token_403>",
+      "<unused_token_404>",
+      "<unused_token_405>",
+      "<unused_token_406>",
+      "<unused_token_407>",
+      "<unused_token_408>",
+      "<unused_token_409>",
+      "<unused_token_410>",
+      "<unused_token_411>",
+      "<unused_token_412>",
+      "<unused_token_413>",
+      "<unused_token_414>",
+      "<unused_token_415>",
+      "<unused_token_416>",
+      "<unused_token_417>",
+      "<unused_token_418>",
+      "<unused_token_419>",
+      "<unused_token_420>",
+      "<unused_token_421>",
+      "<unused_token_422>",
+      "<unused_token_423>",
+      "<unused_token_424>",
+      "<unused_token_425>",
+      "<unused_token_426>",
+      "<unused_token_427>",
+      "<unused_token_428>",
+      "<unused_token_429>",
+      "<unused_token_430>",
+      "<unused_token_431>",
+      "<unused_token_432>",
+      "<unused_token_433>",
+      "<unused_token_434>",
+      "<unused_token_435>",
+      "<unused_token_436>",
+      "<unused_token_437>",
+      "<unused_token_438>",
+      "<unused_token_439>",
+      "<unused_token_440>",
+      "<unused_token_441>",
+      "<unused_token_442>",
+      "<unused_token_443>",
+      "<unused_token_444>",
+      "<unused_token_445>",
+      "<unused_token_446>",
+      "<unused_token_447>",
+      "<unused_token_448>",
+      "<unused_token_449>",
+      "<unused_token_450>",
+      "<unused_token_451>",
+      "<unused_token_452>",
+      "<unused_token_453>",
+      "<unused_token_454>",
+      "<unused_token_455>",
+      "<unused_token_456>",
+      "<unused_token_457>",
+      "<unused_token_458>",
+      "<unused_token_459>",
+      "<unused_token_460>",
+      "<unused_token_461>",
+      "<unused_token_462>",
+      "<unused_token_463>",
+      "<unused_token_464>",
+      "<unused_token_465>",
+      "<unused_token_466>",
+      "<unused_token_467>",
+      "<unused_token_468>",
+      "<unused_token_469>",
+      "<unused_token_470>",
+      "<unused_token_471>",
+      "<unused_token_472>",
+      "<unused_token_473>",
+      "<unused_token_474>",
+      "<unused_token_475>",
+      "<unused_token_476>",
+      "<unused_token_477>"
+     ]
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": true,
+     "add_eos": false
+    }
+   }
+  },
+  {
+   "name": "minimax-m2",
+   "pre": "minimax-m2",
+   "gguf": "ggml-vocab-minimax-m2.gguf",
+   "gguf_sha256": "e4d514867c6ef043b062618af0385b67ea1fc410ae31479a1ee26eb790a2f40f",
+   "gguf_in_tree": false,
+   "hf_repo": "MiniMaxAI/MiniMax-M2",
+   "hf_revision": "2a6104622dd83ee7e424e7d218736021a56745bd",
+   "hf_tokenizer_sha256": "757622126525aeeb131756849d93298070ff3f0319c455ec8c5bb0f6b1cebbe8",
+   "fingerprint": "0x98a3ff56de5189eb",
+   "canary": "native",
+   "native_passes": false,
+   "expected": {
+    "plain": {
+     "file": "expected/minimax-m2_plain.bin",
+     "sha256": "47d34a85957795bcfe832d4dd2d55a5196c58f6003194f9859fcb12222c3ddb2"
+    },
+    "nonspecial": {
+     "file": "expected/minimax-m2_nonspecial.bin",
+     "sha256": "5023d90a879760cac237eb55ea205012d9ba591f10b3a88e9b9c752d2f56979f"
+    },
+    "llama_default": {
+     "file": "expected/minimax-m2_llama_default.bin",
+     "sha256": "47d34a85957795bcfe832d4dd2d55a5196c58f6003194f9859fcb12222c3ddb2"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": []
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": false,
+     "add_eos": false
+    }
+   }
+  },
+  {
+   "name": "olmo",
+   "pre": "olmo",
+   "gguf": "ggml-vocab-olmo.gguf",
+   "gguf_sha256": "bd7e33dabf88063ccd4900e5695f5307aa48cf7fd76c7da1d28a821c9313607b",
+   "gguf_in_tree": false,
+   "hf_repo": "allenai/OLMo-1.7-7B-hf",
+   "hf_revision": "e3c82a0871580b424d74e68acee866bb007df7df",
+   "hf_tokenizer_sha256": "b327c22ee5e26ee1ac5ae0228b7be4397e08122b95b11acea350d3541e42c0a4",
+   "fingerprint": "0x868af0660bde0fd9",
+   "canary": "native",
+   "native_passes": false,
+   "expected": {
+    "plain": {
+     "file": "expected/olmo_plain.bin",
+     "sha256": "58a4bc864ecd7941d1b122f305aa7738cf220828fa48c564a08b1ded229d318b"
+    },
+    "nonspecial": {
+     "file": "expected/olmo_nonspecial.bin",
+     "sha256": "66c366fd2e629008ce7fa8ed7e33620f4888b33f187f5d7dd569252de4f5db29"
+    },
+    "llama_default": {
+     "file": "expected/olmo_llama_default.bin",
+     "sha256": "58a4bc864ecd7941d1b122f305aa7738cf220828fa48c564a08b1ded229d318b"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": []
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": false,
+     "add_eos": false
+    }
+   }
+  },
+  {
+   "name": "phi-2",
+   "pre": "phi-2",
+   "gguf": "ggml-vocab-phi-2.gguf",
+   "gguf_sha256": "b93621db4cfb6dd8cc8228ba8c789a10ad43dd7b64f52dc68da748737bdb1521",
+   "gguf_in_tree": false,
+   "hf_repo": "microsoft/phi-2",
+   "hf_revision": "810d367871c1d460086d9f82db8696f2e0a0fcd0",
+   "hf_tokenizer_sha256": "337da36be7a71a6e88aa9148967a7bc8736f4b47c7de8e19ba92b89e80734cfc",
+   "fingerprint": "0x78ac858fefadc7c6",
+   "canary": "native",
+   "native_passes": true,
+   "expected": {
+    "plain": {
+     "file": "expected/phi-2_plain.bin",
+     "sha256": "bd35b37b83237d3a0f28ba54dee7a94b13f66ecee1b09825460eab2b1baaa936"
+    },
+    "nonspecial": {
+     "file": "expected/phi-2_nonspecial.bin",
+     "sha256": "4ae4f5c4de597b02f186153e96643743c7a000c1f561bb8b09905823a275b155"
+    },
+    "llama_default": {
+     "file": "expected/phi-2_llama_default.bin",
+     "sha256": "bd35b37b83237d3a0f28ba54dee7a94b13f66ecee1b09825460eab2b1baaa936"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": []
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": false,
+     "add_eos": false
+    }
+   }
+  },
+  {
+   "name": "poro-chat",
+   "pre": "poro-chat",
+   "gguf": "ggml-vocab-poro-chat.gguf",
+   "gguf_sha256": "0c4d322071224f76fe66f3fd29d5ed57b338048fc88c67ca18d748e9fd78b1fd",
+   "gguf_in_tree": false,
+   "hf_repo": "LumiOpen/Poro-34B-chat",
+   "hf_revision": "ee6c811710fca78f7be364d3ff08565804f27b8a",
+   "hf_tokenizer_sha256": "7945d4a8760c9bc48f87aa8020465cb00845d2381508c7b71bb18e99b9ca6358",
+   "fingerprint": "0xa814a06657e0d78e",
+   "canary": "native",
+   "native_passes": true,
+   "expected": {
+    "plain": {
+     "file": "expected/poro-chat_plain.bin",
+     "sha256": "5365049bc3993a477ea01365eebafc01b3359af8fd24b3499224f034287ac653"
+    },
+    "nonspecial": {
+     "file": "expected/poro-chat_nonspecial.bin",
+     "sha256": "742cebe54b3912e661f2a6da6d6d71a628a98038aecad4648061ca6349722122"
+    },
+    "llama_default": {
+     "file": "expected/poro-chat_llama_default.bin",
+     "sha256": "5365049bc3993a477ea01365eebafc01b3359af8fd24b3499224f034287ac653"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": []
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": false,
+     "add_eos": false
+    }
+   }
+  },
+  {
+   "name": "seed-coder",
+   "pre": "seed-coder",
+   "gguf": "ggml-vocab-seed-coder.gguf",
+   "gguf_sha256": "e1d4a083c10e13acf17cf7c67d2ee9da12e83b7465db9bd218ea93c09dc94e63",
+   "gguf_in_tree": false,
+   "hf_repo": "ByteDance-Seed/Seed-Coder-8B-Base",
+   "hf_revision": "049f843238b40ea67671836204f3d8585a679327",
+   "hf_tokenizer_sha256": "db6520146c388c495a98bbea62ff6d00c0a8935bed33622e33bb33ec71aaafed",
+   "fingerprint": "0xb362afd6d9a1e3ab",
+   "canary": "native",
+   "native_passes": false,
+   "expected": {
+    "plain": {
+     "file": "expected/seed-coder_plain.bin",
+     "sha256": "c5d72a6b644cf86c3ed955848ae1461c5dcf803854c21ebb547701455a1b4816"
+    },
+    "nonspecial": {
+     "file": "expected/seed-coder_nonspecial.bin",
+     "sha256": "28c56fac151c3febb7af0435adf9a010e8533c081a207987d95296e56c82b9a2"
+    },
+    "llama_default": {
+     "file": "expected/seed-coder_llama_default.bin",
+     "sha256": "c5d72a6b644cf86c3ed955848ae1461c5dcf803854c21ebb547701455a1b4816"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": []
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": false,
+     "add_eos": false
+    }
+   }
+  },
+  {
+   "name": "smaug-bpe",
+   "pre": "smaug-bpe",
+   "gguf": "ggml-vocab-smaug-bpe.gguf",
+   "gguf_sha256": "49e7eb7e793d3e79f22e025832e3a5420f21f90d201e04cf00d6406a2e06a0ec",
+   "gguf_in_tree": false,
+   "hf_repo": "abacusai/Smaug-Llama-3-70B-Instruct",
+   "hf_revision": "8f558d6211b9d8f1712b80df40c5b65bea0b56ea",
+   "hf_tokenizer_sha256": "4f4a59c1e93395a75686bc7555d93b628af8dae7f203235607b61efe9dd21341",
+   "fingerprint": "0x4c4c7e4fcc86ff8c",
+   "canary": "native",
+   "native_passes": true,
+   "expected": {
+    "plain": {
+     "file": "expected/smaug-bpe_plain.bin",
+     "sha256": "c3eb231a4db355fba36828cfb42d0e0066d38a59d010f3ccc62ac62913a81d99"
+    },
+    "nonspecial": {
+     "file": "expected/smaug-bpe_nonspecial.bin",
+     "sha256": "21c0cd0d3b87349573437cc26131d1e0f26e16ee7fc8fe89bb95de7768a3bd1e"
+    },
+    "llama_default": {
+     "file": "expected/smaug-bpe_llama_default.bin",
+     "sha256": "c3eb231a4db355fba36828cfb42d0e0066d38a59d010f3ccc62ac62913a81d99"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": []
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": false,
+     "add_eos": false
+    }
+   }
+  },
+  {
+   "name": "smollm",
+   "pre": "smollm",
+   "gguf": "ggml-vocab-smollm.gguf",
+   "gguf_sha256": "7e4f32ac6484d5709fd8ca15888b607d1dba91d5880f1a11becd840dff0c0be0",
+   "gguf_in_tree": false,
+   "hf_repo": "HuggingFaceTB/SmolLM-135M",
+   "hf_revision": "1d461723eec654e65efdc40cf49301c89c0c92f4",
+   "hf_tokenizer_sha256": "9ca9acddb6525a194ec8ac7a87f24fbba7232a9a15ffa1af0c1224fcd888e47c",
+   "fingerprint": "0x7c95839978c1ff1c",
+   "canary": "native",
+   "native_passes": true,
+   "expected": {
+    "plain": {
+     "file": "expected/smollm_plain.bin",
+     "sha256": "51f8e6403351a9e73720bf2f938ee136366d7b78aefec1e9d91b78419e0ae5f7"
+    },
+    "nonspecial": {
+     "file": "expected/smollm_nonspecial.bin",
+     "sha256": "012d95f73284c9c1ea96fcea99c2c0c8812dcbc9bd6453f46b5be413c7468bf4"
+    },
+    "llama_default": {
+     "file": "expected/smollm_llama_default.bin",
+     "sha256": "51f8e6403351a9e73720bf2f938ee136366d7b78aefec1e9d91b78419e0ae5f7"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": []
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": false,
+     "add_eos": false
+    }
+   }
+  },
+  {
+   "name": "spark2_5",
+   "pre": "spark2_5",
+   "gguf": "ggml-vocab-spark2_5.gguf",
+   "gguf_sha256": "b71c11862713a8597db346da3251b362697164b5e373aac444cccbec8bcecbec",
+   "gguf_in_tree": false,
+   "hf_repo": "XHToken/Spark-X2.5-1.7B",
+   "hf_revision": "7552f08b85980cb9fe68c29213554293cb79bc07",
+   "hf_tokenizer_sha256": "710cce15cf3565674c499f9413997c6e8101f2bdd96245cff8f0311fb501248c",
+   "fingerprint": "0x79826690696ece1d",
+   "canary": "native",
+   "native_passes": true,
+   "expected": {
+    "plain": {
+     "file": "expected/spark2_5_plain.bin",
+     "sha256": "2a0fa9cb7c290f7dcd4a764ee75e27a7799275b0f8112a20a9dcb0e001147d1d"
+    },
+    "nonspecial": {
+     "file": "expected/spark2_5_nonspecial.bin",
+     "sha256": "058443792d1102edd27a20ebe8da030865825da2855dce65e4e77950e70e5005"
+    },
+    "llama_default": {
+     "file": "expected/spark2_5_llama_default.bin",
+     "sha256": "2a0fa9cb7c290f7dcd4a764ee75e27a7799275b0f8112a20a9dcb0e001147d1d"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": [
+      "<unk>",
+      "<\uff5cfim\u2581begin\uff5c>",
+      "<\uff5cfim\u2581hole\uff5c>",
+      "<\uff5cfim\u2581end\uff5c>",
+      "<|System|>",
+      "<|User|>",
+      "<|Tool|>",
+      "<|Developer|>",
+      "<|Bot|>"
+     ]
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": false,
+     "add_eos": false
+    }
+   }
+  },
+  {
+   "name": "talkie",
+   "pre": "talkie",
+   "gguf": "ggml-vocab-talkie.gguf",
+   "gguf_sha256": "13deb272078db14f041796eab0bc02d7ccb4c9cff8d4361f4f189d9e7f92d5ab",
+   "gguf_in_tree": false,
+   "hf_repo": "lewtun/talkie-1930-13b-it-hf",
+   "hf_revision": "6311dedf518470856a8503f2080bb4b54fcb3323",
+   "hf_tokenizer_sha256": "cc3813d9d674cf0e86e4171579ba276879c66c2171d993e5776fc5615756a03b",
+   "fingerprint": "0x8c8075c56b698812",
+   "canary": "native",
+   "native_passes": true,
+   "expected": {
+    "plain": {
+     "file": "expected/talkie_plain.bin",
+     "sha256": "d46c755f286e4351aeddcd4801cc6511e9cee7c2d8bc41670ea0940b1dd3f3f2"
+    },
+    "nonspecial": {
+     "file": "expected/talkie_nonspecial.bin",
+     "sha256": "be2e87df852ba51b678649a6212f567e844ca7c6b25730c4f81a1e917c3912a1"
+    },
+    "llama_default": {
+     "file": "expected/talkie_llama_default.bin",
+     "sha256": "d46c755f286e4351aeddcd4801cc6511e9cee7c2d8bc41670ea0940b1dd3f3f2"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": []
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": false,
+     "add_eos": false
+    }
+   }
+  },
+  {
+   "name": "tekken",
+   "pre": "tekken",
+   "gguf": "ggml-vocab-tekken.gguf",
+   "gguf_sha256": "13dd2ff21f40f81315305d48e2b51f2f276804474265cb8faa550f98e816708f",
+   "gguf_in_tree": false,
+   "hf_repo": "mistralai/Mistral-Nemo-Base-2407",
+   "hf_revision": "a4477a2f977929a969745b69bbd62e03043551a5",
+   "hf_tokenizer_sha256": "e11c71726323d33da7b8d6f6f269f1988931c0a52b7122bcdd8c05042974e0db",
+   "fingerprint": "0xd06eaa80d792c2e5",
+   "canary": "native",
+   "native_passes": true,
+   "expected": {
+    "plain": {
+     "file": "expected/tekken_plain.bin",
+     "sha256": "0b30839aeb5e2a7f219f521fafd30dd44723dc7a1558cddd354cacf581c4538c"
+    },
+    "nonspecial": {
+     "file": "expected/tekken_nonspecial.bin",
+     "sha256": "34e88300f790a78630578a6aa3fe87086a433ebd4f282f5e9225e617eed1e910"
+    },
+    "llama_default": {
+     "file": "expected/tekken_llama_default.bin",
+     "sha256": "2005fd23dbbea5fd6e1c00620f78f72e79f94ce8a9e3388d04d492668ce29ce1"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": []
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": true,
+     "add_eos": false
+    }
+   }
+  },
+  {
+   "name": "trillion",
+   "pre": "trillion",
+   "gguf": "ggml-vocab-trillion.gguf",
+   "gguf_sha256": "ed42a3b233c694edc66b8272a2f7a3bcaaff17b0e5392411d0a39f6f1794e93e",
+   "gguf_in_tree": false,
+   "hf_repo": "trillionlabs/Trillion-7B-preview",
+   "hf_revision": "bc1650c5a954c7de0509d28c8dbc5bea560856e1",
+   "hf_tokenizer_sha256": "7f758407aa0ed1d31873db186585d937d5e911bfa4a86a2a3f59a6cb47fce883",
+   "fingerprint": "0x5fb89ce0afd16203",
+   "canary": "native",
+   "native_passes": true,
+   "expected": {
+    "plain": {
+     "file": "expected/trillion_plain.bin",
+     "sha256": "6dc2fdb69f85fd4d1c6442f2d3d4b6aec0628ea905ea40fa1e3c88facad51daf"
+    },
+    "nonspecial": {
+     "file": "expected/trillion_nonspecial.bin",
+     "sha256": "cadc9cbaf59f3791e81fc6ee0f2859dad69f96ba2e49ff7cf373e73242e69499"
+    },
+    "llama_default": {
+     "file": "expected/trillion_llama_default.bin",
+     "sha256": "6dc2fdb69f85fd4d1c6442f2d3d4b6aec0628ea905ea40fa1e3c88facad51daf"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": []
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": false,
+     "add_eos": false
+    }
+   }
+  },
+  {
+   "name": "ufakzeka",
+   "pre": "ufakzeka",
+   "gguf": "ggml-vocab-ufakzeka.gguf",
+   "gguf_sha256": "582cf21ef9e874696704de88a52bbe3af4ac940ef49a2c4faa00e2c3df6cab1d",
+   "gguf_in_tree": false,
+   "hf_repo": "ufakai/ufakzeka-1",
+   "hf_revision": "5c27a9a435eed8f90fe01367a3c4d60afd56900a",
+   "hf_tokenizer_sha256": "596cef2574f5f7ed591d29ae32e7febbbe92262cb96958f18410ee73cd426109",
+   "fingerprint": "0x88e79ebbc6ece13c",
+   "canary": "native",
+   "native_passes": true,
+   "expected": {
+    "plain": {
+     "file": "expected/ufakzeka_plain.bin",
+     "sha256": "647c4e83392d9b53e60d954f3a6f75d5c75594cf1051bdb0e1413e8d48df4435"
+    },
+    "nonspecial": {
+     "file": "expected/ufakzeka_nonspecial.bin",
+     "sha256": "78c1e432b9e9538d3eabc61cd677d35c3c4b183647ec52f84566e6c1345ba7b2"
+    },
+    "llama_default": {
+     "file": "expected/ufakzeka_llama_default.bin",
+     "sha256": "647c4e83392d9b53e60d954f3a6f75d5c75594cf1051bdb0e1413e8d48df4435"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": []
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": false,
+     "add_eos": false
+    }
+   }
+  },
+  {
+   "name": "viking",
+   "pre": "viking",
+   "gguf": "ggml-vocab-viking.gguf",
+   "gguf_sha256": "fbd11a07bfc55556afd63a90088e53c09955fa7b39d3b51da99635bdf8938038",
+   "gguf_in_tree": false,
+   "hf_repo": "LumiOpen/Viking-7B",
+   "hf_revision": "efee9d2387fb39829f792aab1980016514e1291e",
+   "hf_tokenizer_sha256": "e5520a35cf44aec70454497098c595a81e075409e5ca71e81bf4f7b2a31e4c7e",
+   "fingerprint": "0xd91ba0776ff56088",
+   "canary": "native",
+   "native_passes": true,
+   "expected": {
+    "plain": {
+     "file": "expected/viking_plain.bin",
+     "sha256": "052f8db485563f76544e4a39e7ae0e1c81646393902d9db8c7646a2852fd9ec7"
+    },
+    "nonspecial": {
+     "file": "expected/viking_nonspecial.bin",
+     "sha256": "3b902daf0b541e99399f12f95c8872a52916a27fd5bd63201e496b59bb91922f"
+    },
+    "llama_default": {
+     "file": "expected/viking_llama_default.bin",
+     "sha256": "052f8db485563f76544e4a39e7ae0e1c81646393902d9db8c7646a2852fd9ec7"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": []
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": false,
+     "add_eos": false
+    }
+   }
+  }
+ ]
+}

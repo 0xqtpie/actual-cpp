@@ -2114,6 +2114,14 @@ private:
 
         vocab = llama_model_get_vocab(model_tgt);
 
+        // Cap the tokenizer's optional parallel pool to the server's configured CPU thread budget (never oversubscribe).
+        {
+            const int32_t tok_threads = params_base.cpuparams_batch.n_threads > 0
+                ? params_base.cpuparams_batch.n_threads
+                : params_base.cpuparams.n_threads;
+            llama_vocab_set_tokenize_threads(vocab, tok_threads > 0 ? tok_threads : 0);
+        }
+
         is_enc_dec = llama_model_has_encoder(model_tgt) && llama_model_has_decoder(model_tgt);
         if (is_enc_dec && params_base.n_parallel != 1) {
             SRV_ERR("%s", "encoder-decoder models only support one slot (-np 1)\n");
@@ -8145,8 +8153,31 @@ std::unique_ptr<server_res_generator> server_routes::handle_embeddings_impl(cons
     // dispatch to the appropriate tokenizer based on the shape of the input
     std::vector<server_tokens> tokenized_prompts;
     if (prompt.is_array() && !json_is_array_and_contains_numbers(prompt)) {
-        for (const auto & p : prompt) {
-            tokenized_prompts.push_back(tokenize_entry(p));
+        bool all_strings = prompt.size() >= 2;
+        if (all_strings) {
+            for (const auto & p : prompt) {
+                if (!p.is_string()) {
+                    all_strings = false;
+                    break;
+                }
+            }
+        }
+        if (all_strings) {
+            std::vector<std::string> texts;
+            texts.reserve(prompt.size());
+            for (const auto & p : prompt) {
+                texts.push_back(p.get<std::string>());
+            }
+            auto batched = common_tokenize_batch(ctx_server.vocab, texts, true, true);
+            tokenized_prompts.reserve(batched.size());
+            for (auto & toks : batched) {
+                tokenized_prompts.emplace_back(toks, false);
+            }
+        } else {
+            tokenized_prompts.reserve(prompt.size());
+            for (const auto & p : prompt) {
+                tokenized_prompts.push_back(tokenize_entry(p));
+            }
         }
     } else {
         tokenized_prompts.push_back(tokenize_entry(prompt));
@@ -8323,13 +8354,15 @@ std::unique_ptr<server_res_generator> server_routes::handle_rerank_impl(const se
     json responses = json::array();
     auto & rd = res->rd;
     {
+        auto formatted = format_prompts_rerank(
+            ctx_server.model_tgt, ctx_server.vocab, ctx_server.mctx,
+            query_str, documents, query_files, document_files, ctx_server.init_opt);
         std::vector<server_task> tasks;
-        tasks.reserve(documents.size());
-        for (size_t i = 0; i < documents.size(); i++) {
-            auto tmp = format_prompt_rerank(ctx_server.model_tgt, ctx_server.vocab, ctx_server.mctx, query_str, documents[i], query_files, document_files[i], ctx_server.init_opt);
+        tasks.reserve(formatted.size());
+        for (size_t i = 0; i < formatted.size(); i++) {
             server_task task = server_task(SERVER_TASK_TYPE_RERANK);
             task.id     = rd.get_new_id();
-            task.tokens = std::move(tmp);
+            task.tokens = std::move(formatted[i]);
             tasks.push_back(std::move(task));
         }
         rd.post_tasks(std::move(tasks));

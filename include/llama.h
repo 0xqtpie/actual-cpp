@@ -1329,6 +1329,36 @@ extern "C" {
                             bool   add_special,
                             bool   parse_special);
 
+    /// @details Tokenize n_texts texts in one call. For every i this is
+    ///     n_out[i] = llama_tokenize(vocab, texts[i], text_lens[i], tokens[i], n_tokens_max[i], add_special, parse_special)
+    /// with the same ids written and the same return value: the number of tokens, the negative of the number needed
+    /// when n_tokens_max[i] is too small (tokens[i] may be NULL with n_tokens_max[i] 0), or INT32_MIN on overflow.
+    /// A text is read in place and is not NUL-terminated; no two tokens[i] ranges may overlap.
+    /// For a vocab served by the toks tokenizer, four or more texts of 64 KiB or more in total are spread over a small
+    /// thread pool that belongs to the vocab (see llama_vocab_set_tokenize_threads), unless another call is
+    /// tokenizing with this vocab at that moment. Any other vocab, and any other batch, is tokenized text by text on
+    /// the calling thread. Like llama_tokenize, the call may be made from several threads at once.
+    LLAMA_API void llama_tokenize_batch(
+        const struct llama_vocab * vocab,
+              const char * const * texts,
+                   const int32_t * text_lens,
+                          size_t   n_texts,
+             llama_token * const * tokens,
+                   const int32_t * n_tokens_max,
+                         int32_t * n_out,
+                            bool   add_special,
+                            bool   parse_special);
+
+    /// @details The most threads llama_tokenize_batch, and llama_tokenize on one text of 2 MiB or more, may use for
+    /// this vocab, the calling thread included. 1: the calling thread only, and no thread is ever created.
+    /// 2..4: that many. 0, the default: up to 4, and never more than the fast cores the process may run on.
+    /// Values over 4 mean 4. The threads are created by the first call that qualifies, sleep between calls and are
+    /// joined when the model is freed; the ids do not depend on the setting. Has no effect on a vocab that is not
+    /// served by the toks tokenizer. May be called at any time, also while other threads tokenize.
+    LLAMA_API void llama_vocab_set_tokenize_threads(
+        const struct llama_vocab * vocab,
+                         int32_t   n_threads);
+
     // Token Id -> Piece.
     // Uses the vocabulary in the provided context.
     // Does not write null terminator to the buffer.

@@ -7,6 +7,9 @@
 // edits, applied to the base vocab in order (they make the GGUF a variant or a negative control):
 //   retype:<id>:<type>   set a token's type (tokenizer.ggml.token_type)
 //   rename:<id>:<text>   set a token's text (tokenizer.ggml.tokens)
+//   no-space-prefix      set tokenizer.ggml.add_space_prefix to false
+//   tab-token=<json>     spell the tokenizer.json's "<0x09>" vocabulary entry as the JSON string body <json> (\t: the tab
+//                        itself, as Gemma's file has it)
 //   canary-flip          change one recorded hf id
 //   unspecial:<id>:      in the embedded tokenizer.json, write the added token's special flag as false
 //
@@ -156,6 +159,20 @@ int main(int argc, char ** argv) {
             std::vector<int32_t> ids(data, data + gguf_get_arr_n(out, ids_id));
             ids[1] ^= 1;  // the first id of the first probe
             gguf_set_arr_data(out, k_ids, GGUF_TYPE_INT32, ids.data(), ids.size());
+            continue;
+        }
+        if (edit.rfind("tab-token=", 0) == 0) {
+            const std::string from = "\"<0x09>\":";
+            const size_t at = json.find(from);
+            if (at == std::string::npos) {
+                fprintf(stderr, "no \"<0x09>\" vocabulary entry in %s\n", argv[2]);
+                return 1;
+            }
+            json.replace(at, from.size(), "\"" + edit.substr(10) + "\":");
+            continue;
+        }
+        if (edit == "no-space-prefix") {
+            gguf_set_val_bool(out, "tokenizer.ggml.add_space_prefix", false);
             continue;
         }
         const size_t a = edit.find(':');

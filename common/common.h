@@ -1287,6 +1287,13 @@ std::vector<llama_token> common_tokenize(
                         bool   add_special,
                         bool   parse_special = false);
 
+// batch-tokenizes texts with identical output to calling common_tokenize() on each item
+std::vector<std::vector<llama_token>> common_tokenize_batch(
+    const struct llama_vocab       * vocab,
+    const std::vector<std::string> & texts,
+                              bool   add_special,
+                              bool   parse_special = false);
+
 // tokenizes a token into a piece, optionally renders special/control tokens
 // should work similar to Python's `tokenizer.id_to_piece`
 std::string common_token_to_piece(

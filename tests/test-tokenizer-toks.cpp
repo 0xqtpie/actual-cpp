@@ -1,6 +1,7 @@
 // Judges llama_tokenize against a frozen toks challenge (tests/toks-fixtures/v1/README.md).
 //
 // usage: test-tokenizer-toks <challenge dir> <family> <vocab gguf> <expectation> [<reason> [<fallback>]]
+//        test-tokenizer-toks --skip <reason>   (prints the reason and exits 77)
 //
 //   toks          the vocab must load with the toks backend and match every expected id in every mode; a planted
 //                 corruption of one expected id must be caught
@@ -128,6 +129,12 @@ static size_t count_misses(const std::vector<std::vector<llama_token>> & got, co
 }
 
 int main(int argc, char ** argv) {
+    // a family whose vocab is not in the tree, in a build configured without ACI_TOKS_VOCAB_DIR: ctest reports the
+    // test as skipped (SKIP_RETURN_CODE), not as passed
+    if (argc == 3 && strcmp(argv[1], "--skip") == 0) {
+        printf("skipped: %s\n", argv[2]);
+        return 77;
+    }
     if (argc < 5 || argc > 7) {
         fprintf(stderr, "usage: %s <challenge dir> <family> <vocab gguf> "
                 "<toks|native-fails|golden-rejects|embedded|embedded-refused|native> [<reason> [<fallback>]]\n", argv[0]);

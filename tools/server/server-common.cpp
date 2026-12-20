@@ -22,6 +22,7 @@
 #include <sstream>
 #include <fstream>
 #include <limits>
+#include <memory>
 #include <cstring>
 #include <type_traits>
 #include <atomic>
@@ -1034,6 +1035,53 @@ json json_get_nested_values(const std::vector<std::string> & paths, const json &
     return result;
 }
 
+// common_tokenize(text) appended to out, without the vector in between
+static void append_tokenize(
+        const llama_vocab * vocab,
+        const std::string & text,
+        bool                add_special,
+        bool                parse_special,
+        llama_tokens      & out) {
+    if (text.empty() && !add_special) {
+        return;
+    }
+    // upper limit for the number of tokens
+    const size_t cap = text.size() + 2 * (size_t) add_special;
+    if (text.size() <= 128) {
+        const size_t base = out.size();
+        out.resize(base + cap);
+        int32_t n = llama_tokenize(vocab, text.data(), (int32_t) text.size(), out.data() + base, (int32_t) cap, add_special, parse_special);
+        if (n == std::numeric_limits<int32_t>::min()) {
+            out.resize(base);
+            throw std::runtime_error("Tokenization failed: input text too large, tokenization result exceeds int32_t limit");
+        }
+        if (n < 0) {
+            const size_t need = (size_t) (-n);
+            out.resize(base + need);
+            const int32_t check = llama_tokenize(vocab, text.data(), (int32_t) text.size(), out.data() + base, (int32_t) need, add_special, parse_special);
+            GGML_ASSERT(check == -n);
+        } else {
+            out.resize(base + (size_t) n);
+        }
+        return;
+    }
+
+    // a long text: its ids go to a buffer that is not zero-filled, of the full upper limit so that no tokenizer runs
+    // twice (see common_tokenize)
+    std::unique_ptr<llama_token[]> buf(new llama_token[cap]);
+    int32_t n = llama_tokenize(vocab, text.data(), (int32_t) text.size(), buf.get(), (int32_t) cap, add_special, parse_special);
+    if (n == std::numeric_limits<int32_t>::min()) {
+        throw std::runtime_error("Tokenization failed: input text too large, tokenization result exceeds int32_t limit");
+    }
+    if (n < 0) {
+        buf.reset(new llama_token[-n]);
+        const int32_t check = llama_tokenize(vocab, text.data(), (int32_t) text.size(), buf.get(), -n, add_special, parse_special);
+        GGML_ASSERT(check == -n);
+        n = check;
+    }
+    out.insert(out.end(), buf.get(), buf.get() + n);
+}
+
 llama_tokens tokenize_mixed(const llama_vocab * vocab, const json & json_prompt, bool add_special, bool parse_special) {
     // If `add_bos` is true, we only add BOS, when json_prompt is a string,
     // or the first element of the json_prompt array is a string.
@@ -1044,16 +1092,12 @@ llama_tokens tokenize_mixed(const llama_vocab * vocab, const json & json_prompt,
         for (const auto & p : json_prompt) {
             if (p.is_string()) {
                 auto s = p.template get<std::string>();
-
-                llama_tokens p;
                 if (first) {
-                    p = common_tokenize(vocab, s, add_special, parse_special);
+                    append_tokenize(vocab, s, add_special, parse_special, prompt_tokens);
                     first = false;
                 } else {
-                    p = common_tokenize(vocab, s, false, parse_special);
+                    append_tokenize(vocab, s, false, parse_special, prompt_tokens);
                 }
-
-                prompt_tokens.insert(prompt_tokens.end(), p.begin(), p.end());
             } else {
                 if (first) {
                     first = false;
@@ -1064,7 +1108,7 @@ llama_tokens tokenize_mixed(const llama_vocab * vocab, const json & json_prompt,
         }
     } else {
         auto s = json_prompt.template get<std::string>();
-        prompt_tokens = common_tokenize(vocab, s, add_special, parse_special);
+        append_tokenize(vocab, s, add_special, parse_special, prompt_tokens);
     }
 
     return prompt_tokens;
@@ -1158,17 +1202,24 @@ server_tokens tokenize_chat_prompt(
         const mtmd_helper_init_opt & init_opt,
         bool is_placeholder) {
     // with chat_input_special, the whole prompt is one template part
-    const common_chat_prompt prompt = chat_input_special ? common_chat_prompt(session.prompt().str()) : session.prompt();
+    common_chat_prompt joined_prompt;
+    const common_chat_prompt & prompt = chat_input_special
+        ? (joined_prompt = common_chat_prompt(session.prompt().str()))
+        : session.prompt();
 
     if (mctx == nullptr) {
         // BOS and EOS go around the whole sequence, not around each part (same as mtmd_tokenize)
+        size_t total_chars = 0;
+        for (const auto & part : prompt.parts) {
+            total_chars += part.text.size();
+        }
         llama_tokens tokens;
+        tokens.reserve(total_chars / 2 + 64);
         if (llama_vocab_get_add_bos(vocab)) {
             tokens.push_back(llama_vocab_bos(vocab));
         }
         for (const auto & part : prompt.parts) {
-            auto tmp = common_tokenize(vocab, part.text, /* add_special */ false, /* parse_special */ !part.is_input());
-            tokens.insert(tokens.end(), tmp.begin(), tmp.end());
+            append_tokenize(vocab, part.text, /* add_special */ false, /* parse_special */ !part.is_input(), tokens);
         }
         if (llama_vocab_get_add_eos(vocab)) {
             tokens.push_back(llama_vocab_eos(vocab));
@@ -1279,9 +1330,30 @@ server_tokens tokenize_input_subprompt(const llama_vocab * vocab, mtmd_context *
 std::vector<server_tokens> tokenize_input_prompts(const llama_vocab * vocab, mtmd_context * mctx, const json & json_prompt, bool add_special, bool parse_special, const mtmd_helper_init_opt & init_opt) {
     std::vector<server_tokens> result;
     if (json_prompt.is_array() && !json_is_array_and_contains_numbers(json_prompt)) {
+        bool all_strings = json_prompt.size() >= 2;
+        if (all_strings) {
+            for (const auto & p : json_prompt) {
+                if (!p.is_string()) {
+                    all_strings = false;
+                    break;
+                }
+            }
+        }
         result.reserve(json_prompt.size());
-        for (const auto & p : json_prompt) {
-            result.push_back(tokenize_input_subprompt(vocab, mctx, p, add_special, parse_special, init_opt));
+        if (all_strings) {
+            std::vector<std::string> texts;
+            texts.reserve(json_prompt.size());
+            for (const auto & p : json_prompt) {
+                texts.push_back(p.get<std::string>());
+            }
+            auto batched = common_tokenize_batch(vocab, texts, add_special, parse_special);
+            for (auto & toks : batched) {
+                result.emplace_back(toks, false);
+            }
+        } else {
+            for (const auto & p : json_prompt) {
+                result.push_back(tokenize_input_subprompt(vocab, mctx, p, add_special, parse_special, init_opt));
+            }
         }
     } else {
         result.push_back(tokenize_input_subprompt(vocab, mctx, json_prompt, add_special, parse_special, init_opt));
@@ -2262,6 +2334,92 @@ server_tokens format_prompt_rerank(
     }
 
     return result;
+}
+
+std::vector<server_tokens> format_prompts_rerank(
+        const struct llama_model * model,
+        const struct llama_vocab * vocab,
+        mtmd_context * mctx,
+        const std::string & query,
+        const std::vector<std::string> & docs,
+        const std::vector<raw_buffer> & query_files,
+        const std::vector<std::vector<raw_buffer>> & doc_files,
+        const mtmd_helper_init_opt & init_opt) {
+    std::vector<server_tokens> out;
+    out.reserve(docs.size());
+    if (docs.empty()) {
+        return out;
+    }
+
+    bool any_media = !query_files.empty();
+    for (const auto & df : doc_files) {
+        if (!df.empty()) {
+            any_media = true;
+            break;
+        }
+    }
+    if (any_media && mctx == nullptr) {
+        throw std::invalid_argument("multimodal rerank input requires --mmproj");
+    }
+
+    const char * rerank_prompt = llama_model_chat_template(model, "rerank");
+    if (rerank_prompt != nullptr) {
+        if (any_media) {
+            for (size_t i = 0; i < docs.size(); ++i) {
+                out.push_back(format_prompt_rerank(model, vocab, mctx, query, docs[i], query_files, doc_files[i], init_opt));
+            }
+            return out;
+        }
+        std::vector<std::string> prompts;
+        prompts.reserve(docs.size());
+        for (const auto & doc : docs) {
+            prompts.push_back(format_rerank_template(rerank_prompt, query, doc));
+        }
+        auto batched = common_tokenize_batch(vocab, prompts, false, true);
+        for (auto & toks : batched) {
+            out.emplace_back(toks, false);
+        }
+        return out;
+    }
+
+    if (any_media) {
+        throw std::invalid_argument("multimodal rerank input requires a model with a rerank chat template");
+    }
+
+    // Tokenize query once instead of N times across the document batch, and batch-tokenize all documents.
+    const llama_tokens query_tokens = common_tokenize(vocab, query, false, false);
+    const auto         doc_batches  = common_tokenize_batch(vocab, docs, false, false);
+
+    llama_token eos_token = llama_vocab_eos(vocab);
+    if (eos_token == LLAMA_TOKEN_NULL) {
+        eos_token = llama_vocab_sep(vocab);
+    }
+    const bool add_bos = llama_vocab_get_add_bos(vocab);
+    const bool add_eos = llama_vocab_get_add_eos(vocab);
+    const bool add_sep = llama_vocab_get_add_sep(vocab);
+    const llama_token bos_token = add_bos ? llama_vocab_bos(vocab) : LLAMA_TOKEN_NULL;
+    const llama_token sep_token = add_sep ? llama_vocab_sep(vocab) : LLAMA_TOKEN_NULL;
+
+    for (size_t i = 0; i < docs.size(); ++i) {
+        llama_tokens combined;
+        combined.reserve(query_tokens.size() + doc_batches[i].size() + 4);
+        if (add_bos) {
+            combined.push_back(bos_token);
+        }
+        combined.insert(combined.end(), query_tokens.begin(), query_tokens.end());
+        if (add_eos) {
+            combined.push_back(eos_token);
+        }
+        if (add_sep) {
+            combined.push_back(sep_token);
+        }
+        combined.insert(combined.end(), doc_batches[i].begin(), doc_batches[i].end());
+        if (add_eos) {
+            combined.push_back(eos_token);
+        }
+        out.emplace_back(combined, false);
+    }
+    return out;
 }
 
 //

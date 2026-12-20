@@ -166,6 +166,15 @@ if (TARGET toks)
     llama_build(test-tokenizer-toks.cpp)
     llama_build(test-tokenizer-toks-embed.cpp)
 
+    # the speed class: a target toks has asm kernels for must bind them (cmake/toks.cmake decides what is compiled)
+    llama_build(test-tokenizer-toks-tier.cpp)
+    set(TOKS_TIER_ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-gpt-2.gguf)
+    if (TOKS_PORTABLE STREQUAL "ON")
+        list(APPEND TOKS_TIER_ARGS --portable-asked)
+    endif()
+    add_test(NAME test-tokenizer-toks-tier COMMAND test-tokenizer-toks-tier ${TOKS_TIER_ARGS})
+    set_property(TEST test-tokenizer-toks-tier PROPERTY LABELS main)
+
     set(TOKS_CHALLENGE      ${CMAKE_CURRENT_SOURCE_DIR}/toks-fixtures/v1)
     set(TOKS_CHALLENGE_ROOT d3d02618f83ce31afb0a9ceb48f8ad5f9bca9d8a5619413c08efd6bbf31eb37f)
 
@@ -357,20 +366,231 @@ if (TARGET toks)
     llama_test_toks_embedded(gpt2-wrong-file   ${TOKS_VOCAB_GPT2} gpt2     bge-small-en-v1.5 gpt2 none             embedded-refused "in the embedded tokenizer" family)
     llama_test_toks_embedded(gpt2-canary-wrong ${TOKS_VOCAB_GPT2} gpt2     gpt2              gpt2 canary-flip      embedded-refused "the hf ids recorded in the GGUF on probe 0" family)
     llama_test_toks_embedded(bert-bge-token-edited ${TOKS_VOCAB_BERT} bert-bge bge-small-en-v1.5 bge-small-en-v1.5 rename:2000:zzzz embedded-refused "token 2000 is" native)
-    # sentencepiece BPE vocabs are not served from an embedded file (toks_embedded_serves in src/llama-vocab.cpp)
-    llama_test_toks_embedded(spm-not-served ${TOKS_VOCAB_SPM} gpt2 gpt2 none none embedded-refused "is not served through toks" native)
+    # another vocab type's file on a sentencepiece vocab
+    llama_test_toks_embedded(spm-wrong-file ${TOKS_VOCAB_SPM} gpt2 gpt2 none none embedded-refused "is beyond the GGUF's 32000 tokens" native)
     # ACI_TOKS=0 keeps an embedding GGUF native, and the native tokenizers miss the challenge, so it tells them apart
     llama_test_toks_embedded(bert-bge-aci-toks-0   ${TOKS_VOCAB_BERT} bert-bge bge-small-en-v1.5 bge-small-en-v1.5 none native)
     llama_test_toks_embedded(bert-bge-native-fails ${TOKS_VOCAB_BERT} bert-bge bge-small-en-v1.5 bge-small-en-v1.5 none native-fails)
     llama_test_toks_embedded(t5-small-native-fails ${TOKS_VOCAB_T5}   t5-small t5-small          t5-small          none native-fails)
 
+    # the embedded route for sentencepiece BPE vocabs (tests/toks-fixtures/embedded-spm/README.md): the same harness
+    # on its own frozen challenge
+    set(TOKS_EMBEDDED_SPM      ${CMAKE_CURRENT_SOURCE_DIR}/toks-fixtures/embedded-spm)
+    set(TOKS_EMBEDDED_SPM_ROOT 0712c9c8a414e7e3d2d9425e0529972176a19b73e39fd74562b62e8497d8fcfe)
+    set(TOKS_VOCAB_PHI3    ggml-vocab-phi-3.gguf      967d7190d11c4842eab697079d98d56c2116e10eb617be355a2733bfc132e326)
+    set(TOKS_VOCAB_MISTRAL ggml-vocab-mistral-7b.gguf b9bdca3e10f378355480c12212259141e1ee364e11ded6ae82d5e72e44cbbde8)
+
+    function(llama_test_toks_embedded_spm name vocab vocab_sha256 family tokenizer canary edits expect)
+        set(TEST_NAME test-tokenizer-toks-embedded-spm-${name})
+        set(REASON "")
+        set(FALLBACK native)
+        if (ARGC GREATER 8)
+            set(REASON ${ARGV8})
+        endif()
+        if (ARGC GREATER 9)
+            set(FALLBACK ${ARGV9})
+        endif()
+        add_test(NAME ${TEST_NAME} COMMAND ${CMAKE_COMMAND}
+            -DDIR=${TOKS_EMBEDDED_SPM} -DROOT=${TOKS_EMBEDDED_SPM_ROOT}
+            -DGGUF=${PROJECT_SOURCE_DIR}/models/${vocab} -DGGUF_SHA256=${vocab_sha256}
+            -DFAMILY=${family} -DTOKENIZER=${tokenizer} -DCANARY=${canary} -DEDITS=${edits}
+            -DEXPECT=${expect} "-DREASON=${REASON}" -DFALLBACK=${FALLBACK}
+            -DEMBED=$<TARGET_FILE:test-tokenizer-toks-embed> -DBIN=$<TARGET_FILE:test-tokenizer-toks>
+            -DWORK=${CMAKE_CURRENT_BINARY_DIR}/toks-embedded-spm/${name}
+            -P ${TOKS_EMBEDDED}/check.cmake)
+        set_property(TEST ${TEST_NAME} PROPERTY LABELS main)
+    endfunction()
+
+    # served from the embedded file, every id exact: the Prepend + Replace pipeline with stripping added tokens
+    # (Phi-3), the same pipeline as Llama 2 derivatives carry it, and the Metaspace pipeline (Mistral)
+    llama_test_toks_embedded_spm(phi-3      ${TOKS_VOCAB_PHI3}    phi-3      phi-3-mini-4k-instruct phi-3-mini-4k-instruct none embedded)
+    llama_test_toks_embedded_spm(llama-spm  ${TOKS_VOCAB_SPM}     llama-spm  elyza-japanese-llama-2-7b    elyza-japanese-llama-2-7b    none embedded)
+    llama_test_toks_embedded_spm(mistral-7b ${TOKS_VOCAB_MISTRAL} mistral-7b mistral-7b-v0.1        mistral-7b-v0.1        none embedded)
+    llama_test_toks_embedded_spm(phi-3-chunked      ${TOKS_VOCAB_PHI3}    phi-3      phi-3-mini-4k-instruct phi-3-mini-4k-instruct none embedded)
+    llama_test_toks_embedded_spm(llama-spm-chunked  ${TOKS_VOCAB_SPM}     llama-spm  elyza-japanese-llama-2-7b    elyza-japanese-llama-2-7b    none embedded)
+    llama_test_toks_embedded_spm(mistral-7b-chunked ${TOKS_VOCAB_MISTRAL} mistral-7b mistral-7b-v0.1        mistral-7b-v0.1        none embedded)
+    set_property(TEST test-tokenizer-toks-embedded-spm-phi-3-chunked test-tokenizer-toks-embedded-spm-llama-spm-chunked
+        test-tokenizer-toks-embedded-spm-mistral-7b-chunked PROPERTY ENVIRONMENT ACI_TOKS_CHUNK_BYTES=1024)
+    # parse_special == false follows the GGUF token types: <unk> user-defined in the GGUF is matched in user text
+    llama_test_toks_embedded_spm(llama-spm-retyped ${TOKS_VOCAB_SPM} llama-spm-retyped elyza-japanese-llama-2-7b elyza-japanese-llama-2-7b retype:0:4 embedded)
+    # no recorded hf ids: served only if toks agrees with the native tokenizer on the probes
+    llama_test_toks_embedded_spm(mistral-7b-no-canary ${TOKS_VOCAB_MISTRAL} mistral-7b mistral-7b-v0.1        none none embedded)
+    llama_test_toks_embedded_spm(phi-3-no-canary      ${TOKS_VOCAB_PHI3}    phi-3      phi-3-mini-4k-instruct none none embedded-refused "the native tokenizer on probe")
+    # negative controls, each of which must log the refusal and leave the vocab native
+    llama_test_toks_embedded_spm(phi-3-token-edited ${TOKS_VOCAB_PHI3} phi-3 phi-3-mini-4k-instruct phi-3-mini-4k-instruct rename:1000:zzzz embedded-refused "token 1000 is")
+    llama_test_toks_embedded_spm(phi-3-token-retyped ${TOKS_VOCAB_PHI3} phi-3 phi-3-mini-4k-instruct phi-3-mini-4k-instruct retype:1000:3 embedded-refused "is not an added token")
+    llama_test_toks_embedded_spm(phi-3-wrong-file   ${TOKS_VOCAB_PHI3} phi-3 mistral-7b-v0.1        phi-3-mini-4k-instruct none             embedded-refused "in the embedded tokenizer")
+    llama_test_toks_embedded_spm(phi-3-canary-wrong ${TOKS_VOCAB_PHI3} phi-3 phi-3-mini-4k-instruct phi-3-mini-4k-instruct canary-flip      embedded-refused "the hf ids recorded in the GGUF on probe 0")
+    # Llama 2's own tokenizer.json never matches <s> and </s> inside text (they are normalized added tokens): a file
+    # that would turn a chat template's control tokens into pieces is not served, whatever its recorded ids say
+    llama_test_toks_embedded_spm(llama-2-file-loses-control-tokens ${TOKS_VOCAB_SPM} llama-2-file llama-2-7b llama-2-7b none embedded-refused "does not find control token")
+    # a file may spell a byte token as the byte itself (Gemma's has a tab where the GGUF has <0x09>): the same token,
+    # the same ids. Any other spelling of it is another token.
+    llama_test_toks_embedded_spm(llama-spm-byte-spelled-raw   ${TOKS_VOCAB_SPM} llama-spm elyza-japanese-llama-2-7b elyza-japanese-llama-2-7b "tab-token=\\t" embedded)
+    llama_test_toks_embedded_spm(llama-spm-byte-spelled-wrong ${TOKS_VOCAB_SPM} llama-spm elyza-japanese-llama-2-7b elyza-japanese-llama-2-7b "tab-token=\\u000b" embedded-refused "token 12 is")
+    # a GGUF whose own sentencepiece settings contradict its embedded file keeps the tokenization it had
+    llama_test_toks_embedded_spm(llama-spm-other-settings ${TOKS_VOCAB_SPM} llama-spm elyza-japanese-llama-2-7b elyza-japanese-llama-2-7b no-space-prefix embedded-refused "disagree on plain text")
+    # ACI_TOKS=0 keeps the GGUF native, and the native tokenizer misses the Phi-3 challenge, so it tells them apart
+    llama_test_toks_embedded_spm(phi-3-aci-toks-0   ${TOKS_VOCAB_PHI3} phi-3 phi-3-mini-4k-instruct phi-3-mini-4k-instruct none native)
+    llama_test_toks_embedded_spm(phi-3-native-fails ${TOKS_VOCAB_PHI3} phi-3 phi-3-mini-4k-instruct phi-3-mini-4k-instruct none native-fails)
+
+    # a text toks does not encode takes the native path: counted and reported (tests/test-tokenizer-toks-fallback.cpp).
+    # The test reads the counter through src/llama-toks.h, which a Windows DLL does not export.
+    if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
+        llama_build(test-tokenizer-toks-fallback.cpp)
+        add_test(NAME test-tokenizer-toks-fallback-bpe COMMAND test-tokenizer-toks-fallback
+            ${PROJECT_SOURCE_DIR}/models/ggml-vocab-gpt-2.gguf same)
+        add_test(NAME test-tokenizer-toks-fallback-wordpiece COMMAND ${CMAKE_COMMAND}
+            -DDIR=${TOKS_EMBEDDED} -DGGUF=${PROJECT_SOURCE_DIR}/models/ggml-vocab-bert-bge.gguf
+            -DTOKENIZER=bge-small-en-v1.5 -DEMBED=$<TARGET_FILE:test-tokenizer-toks-embed>
+            -DBIN=$<TARGET_FILE:test-tokenizer-toks-fallback> -DEXPECT=differs
+            -DWORK=${CMAKE_CURRENT_BINARY_DIR}/toks-embedded/fallback-wordpiece
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/toks-fallback.cmake)
+        set_property(TEST test-tokenizer-toks-fallback-bpe test-tokenizer-toks-fallback-wordpiece
+            PROPERTY ENVIRONMENT ACI_TOKS_FALLBACK_OVER_BYTES=96)
+        set_property(TEST test-tokenizer-toks-fallback-bpe test-tokenizer-toks-fallback-wordpiece PROPERTY LABELS main)
+    endif()
+
+    # challenges written by tests/toks-fixtures/tools/toks_family.py. Each has a families.cmake that lists its families
+    # with toks_challenge_family(); the root is pinned here. A family whose vocab is in models/ always runs. A family
+    # whose vocab is not in the tree (10-15 MB each) runs when ACI_TOKS_VOCAB_DIR names a directory holding the vocab
+    # with the pinned sha256, and is reported as skipped otherwise.
+    set(ACI_TOKS_VOCAB_DIR "" CACHE PATH "aci: directory with the vocab GGUFs of the toks challenge families that are not in models/")
+    set(TOKS_COVERED qwen35 gemma4 gpt-2 falcon llama-bpe deepseek-llm deepseek-coder starcoder refact mpt command-r pixtral llama4 joyai-llm modern-bert)
+    set(TOKS_COVERED_EXTERNAL "")
+
+    function(toks_challenge_family family pre vocab vocab_sha256 where native)
+        if (pre STREQUAL "")
+            set(pre no-pre)
+        endif()
+        if (where STREQUAL "models")
+            set(gguf ${PROJECT_SOURCE_DIR}/models/${vocab})
+            set(TOKS_COVERED ${TOKS_COVERED} ${pre} PARENT_SCOPE)
+        else()
+            set(gguf ${ACI_TOKS_VOCAB_DIR}/${vocab})
+            set(TOKS_COVERED_EXTERNAL ${TOKS_COVERED_EXTERNAL} ${pre} PARENT_SCOPE)
+        endif()
+        set(modes toks chunked)
+        if (native STREQUAL "native-fails")
+            list(APPEND modes native-fails)
+        endif()
+        foreach (mode IN LISTS modes)
+            set(TEST_NAME test-tokenizer-toks-${family})
+            set(EXPECT toks)
+            if (NOT mode STREQUAL "toks")
+                set(TEST_NAME ${TEST_NAME}-${mode})
+            endif()
+            if (mode STREQUAL "native-fails")
+                set(EXPECT native-fails)
+            endif()
+            if (where STREQUAL "external" AND NOT ACI_TOKS_VOCAB_DIR)
+                add_test(NAME ${TEST_NAME} COMMAND test-tokenizer-toks --skip
+                    "${vocab} is not in the tree; configure with -DACI_TOKS_VOCAB_DIR=<dir> to run this test")
+                set_property(TEST ${TEST_NAME} PROPERTY SKIP_RETURN_CODE 77)
+            else()
+                add_test(NAME ${TEST_NAME} COMMAND ${CMAKE_COMMAND}
+                    -DDIR=${TOKS_CHALLENGE_GENERATED} -DROOT=${TOKS_CHALLENGE_GENERATED_ROOT}
+                    -DGGUF=${gguf} -DGGUF_SHA256=${vocab_sha256}
+                    -DFAMILY=${family} -DEXPECT=${EXPECT} -DBIN=$<TARGET_FILE:test-tokenizer-toks>
+                    -P ${TOKS_CHALLENGE_GENERATED}/check.cmake)
+                if (mode STREQUAL "chunked")
+                    set_property(TEST ${TEST_NAME} PROPERTY ENVIRONMENT ACI_TOKS_CHUNK_BYTES=1024)
+                endif()
+            endif()
+            set_property(TEST ${TEST_NAME} PROPERTY LABELS main)
+        endforeach()
+    endfunction()
+
+    macro(toks_generated_challenge name root)
+        set(TOKS_CHALLENGE_GENERATED      ${CMAKE_CURRENT_SOURCE_DIR}/toks-fixtures/${name})
+        set(TOKS_CHALLENGE_GENERATED_ROOT ${root})
+        include(${TOKS_CHALLENGE_GENERATED}/families.cmake)
+    endmacro()
+
+    toks_generated_challenge(families-3 cefc112b365d8d3f6a040c2f6f985db21341876cd981dd4fdeda329540d8daeb)
+    toks_generated_challenge(families-4 5c3581d7e1b4411791d3ed64aaa7beeb3d06841db7c7b35ad4f4e0ef8e2dc4c0)
+    toks_generated_challenge(families-special-tokens f92f649617d73f1dd4dc2ed8532fb97c298b5ae51985a5d360b3f4fe50dd2348)
+    toks_generated_challenge(families-5 db64444fd585b6edc87dfc868ce2a331ecf6da4a6145232eb97212097b889d68)
+    toks_generated_challenge(families-6 e46d653f60687db60e5c2a815029ea0cc5198efa1d061ef96db65b56b4399ced)
+
     # every pre-tokenizer in src/llama-toks.cpp's k_verified must be judged by one of the challenge tests above, so a
-    # family cannot be switched on without CI coverage
+    # family cannot be switched on without a test. The test also says which pre-tokenizers were not judged in this
+    # build because their vocab is outside the tree.
     add_test(NAME test-tokenizer-toks-coverage COMMAND ${CMAKE_COMMAND}
         -DSRC=${PROJECT_SOURCE_DIR}/src/llama-toks.cpp
-        "-DCOVERED=qwen35;gemma4;gpt-2;falcon;llama-bpe;deepseek-llm;deepseek-coder;starcoder;refact;mpt;command-r;pixtral;llama4;joyai-llm;modern-bert"
+        "-DCOVERED=${TOKS_COVERED}" "-DCOVERED_EXTERNAL=${TOKS_COVERED_EXTERNAL}" "-DVOCAB_DIR=${ACI_TOKS_VOCAB_DIR}"
         -P ${CMAKE_CURRENT_SOURCE_DIR}/toks-coverage.cmake)
     set_property(TEST test-tokenizer-toks-coverage PROPERTY LABELS main)
+
+    if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
+        # toks's internal headers are C17 (_Static_assert); cl compiles C as C89 plus extensions unless told
+        if (MSVC)
+            set_source_files_properties(toks-scr-inspect.c PROPERTIES COMPILE_OPTIONS "/std:c17")
+        endif()
+        # the benchmark reads clocks and resident memory through POSIX and Mach interfaces: not built on Windows
+        if (NOT WIN32)
+            llama_build(test-tokenizer-toks-bench.cpp toks-scr-inspect.c)
+            target_include_directories(test-tokenizer-toks-bench PRIVATE
+                ${PROJECT_SOURCE_DIR}/src
+                ${PROJECT_SOURCE_DIR}/vendor/toks/include
+                ${PROJECT_SOURCE_DIR}/vendor/toks/src/core
+                ${PROJECT_SOURCE_DIR}/vendor/toks/src/platform)
+            if (TARGET cpp-httplib)
+                target_link_libraries(test-tokenizer-toks-bench PRIVATE cpp-httplib)
+                target_compile_definitions(test-tokenizer-toks-bench PRIVATE LLAMA_TOKS_BENCH_HTTPLIB=1)
+            endif()
+        endif()
+
+        llama_build(test-tokenizer-toks-warm.cpp toks-scr-inspect.c)
+        target_include_directories(test-tokenizer-toks-warm PRIVATE
+            ${PROJECT_SOURCE_DIR}/src
+            ${PROJECT_SOURCE_DIR}/vendor/toks/include
+            ${PROJECT_SOURCE_DIR}/vendor/toks/src/core
+            ${PROJECT_SOURCE_DIR}/vendor/toks/src/platform)
+        llama_test(test-tokenizer-toks-warm NAME test-tokenizer-toks-warm-qwen38 LABEL main
+            ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-qwen38.gguf)
+        llama_test(test-tokenizer-toks-warm NAME test-tokenizer-toks-warm-llama3 LABEL main
+            ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-llama-bpe.gguf)
+
+        # long texts are encoded in parts and on a thread pool: the ids must be those of one toks call over the whole
+        # text (tests/test-tokenizer-toks-chunk.cpp). Run at the part size in use and at small ones, where a text
+        # crosses many cuts, for each kind of tokenizer toks serves.
+        llama_build(test-tokenizer-toks-chunk.cpp)
+        target_include_directories(test-tokenizer-toks-chunk PRIVATE ${PROJECT_SOURCE_DIR}/vendor/toks/include)
+        function(llama_test_toks_chunk name vocab chunk_bytes)
+            llama_test(test-tokenizer-toks-chunk NAME test-tokenizer-toks-chunk-${name} LABEL main
+                ARGS ${PROJECT_SOURCE_DIR}/models/${vocab})
+            if (chunk_bytes)
+                set_property(TEST test-tokenizer-toks-chunk-${name} PROPERTY ENVIRONMENT ACI_TOKS_CHUNK_BYTES=${chunk_bytes})
+            endif()
+        endfunction()
+        function(llama_test_toks_chunk_embedded name dir vocab tokenizer chunk_bytes)
+            add_test(NAME test-tokenizer-toks-chunk-${name} COMMAND ${CMAKE_COMMAND}
+                -DDIR=${dir} -DGGUF=${PROJECT_SOURCE_DIR}/models/${vocab}
+                -DTOKENIZER=${tokenizer} -DEMBED=$<TARGET_FILE:test-tokenizer-toks-embed>
+                -DBIN=$<TARGET_FILE:test-tokenizer-toks-chunk> -DEXPECT=check
+                -DWORK=${CMAKE_CURRENT_BINARY_DIR}/toks-embedded/chunk-${name}
+                -P ${CMAKE_CURRENT_SOURCE_DIR}/toks-fallback.cmake)
+            set_property(TEST test-tokenizer-toks-chunk-${name} PROPERTY LABELS main)
+            if (chunk_bytes)
+                set_property(TEST test-tokenizer-toks-chunk-${name} PROPERTY ENVIRONMENT ACI_TOKS_CHUNK_BYTES=${chunk_bytes})
+            endif()
+        endfunction()
+        llama_test_toks_chunk(qwen38         ggml-vocab-qwen38.gguf            "")
+        llama_test_toks_chunk(qwen38-4k      ggml-vocab-qwen38.gguf            4096)
+        llama_test_toks_chunk(qwen38-20k     ggml-vocab-qwen38.gguf            20000)
+        llama_test_toks_chunk(gemma4-4k      ggml-vocab-gemma-4.gguf           4096)
+        llama_test_toks_chunk(dsv4-flash     ggml-vocab-deepseek-v4-flash.gguf "")
+        llama_test_toks_chunk(dsv4-flash-4k  ggml-vocab-deepseek-v4-flash.gguf 4096)
+        llama_test_toks_chunk(llama-bpe-4k   ggml-vocab-llama-bpe.gguf         4096)
+        llama_test_toks_chunk_embedded(wordpiece        ${TOKS_EMBEDDED}     ggml-vocab-bert-bge.gguf bge-small-en-v1.5      "")
+        llama_test_toks_chunk_embedded(wordpiece-4k     ${TOKS_EMBEDDED}     ggml-vocab-bert-bge.gguf bge-small-en-v1.5      4096)
+        llama_test_toks_chunk_embedded(unigram          ${TOKS_EMBEDDED}     ggml-vocab-t5-small.gguf t5-small               "")
+        llama_test_toks_chunk_embedded(unigram-4k       ${TOKS_EMBEDDED}     ggml-vocab-t5-small.gguf t5-small               4096)
+        llama_test_toks_chunk_embedded(sentencepiece    ${TOKS_EMBEDDED_SPM} ggml-vocab-phi-3.gguf    phi-3-mini-4k-instruct "")
+        llama_test_toks_chunk_embedded(sentencepiece-4k ${TOKS_EMBEDDED_SPM} ggml-vocab-phi-3.gguf    phi-3-mini-4k-instruct 4096)
+        llama_test_toks_chunk_embedded(mistral-4k       ${TOKS_EMBEDDED_SPM} ggml-vocab-mistral-7b.gguf mistral-7b-v0.1      4096)
+    endif()
 endif()
 
 if (NOT WIN32)
@@ -416,6 +636,12 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build_and_test(test-server-component.cpp  LABEL behavior)
     target_include_directories(test-server-component PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
     target_link_libraries(test-server-component PRIVATE server-context)
+    # the batch form of the rerank prompt against the per-document form: a toks vocab and two native ones with [SEP]
+    llama_build_and_test(test-server-rerank-batch.cpp  LABEL behavior
+        ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-qwen38.gguf ${PROJECT_SOURCE_DIR}/models/ggml-vocab-bert-bge.gguf
+             ${PROJECT_SOURCE_DIR}/models/ggml-vocab-llama-spm.gguf)
+    target_include_directories(test-server-rerank-batch PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+    target_link_libraries(test-server-rerank-batch PRIVATE server-context)
     llama_build_and_test(test-json-schema-to-grammar.cpp  LABEL behavior)
 
     if (NOT GGML_BACKEND_DL)

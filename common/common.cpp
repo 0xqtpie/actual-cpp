@@ -31,6 +31,7 @@
 #include <iostream>
 #include <iterator>
 #include <limits>
+#include <memory>
 #include <random>
 #include <regex>
 #include <sstream>
@@ -2527,20 +2528,92 @@ std::vector<llama_token> common_tokenize(
                         bool   add_special,
                         bool   parse_special) {
     // upper limit for the number of tokens
-    int n_tokens = text.length() + 2 * add_special;
-    std::vector<llama_token> result(n_tokens);
-    n_tokens = llama_tokenize(vocab, text.data(), text.length(), result.data(), result.size(), add_special, parse_special);
+    const size_t cap = text.length() + 2 * (size_t) add_special;
+    if (text.length() <= 128) {
+        std::vector<llama_token> result(cap);
+        int n_tokens = llama_tokenize(vocab, text.data(), text.length(), result.data(), result.size(), add_special, parse_special);
+        if (n_tokens == std::numeric_limits<int32_t>::min()) {
+            throw std::runtime_error("Tokenization failed: input text too large, tokenization result exceeds int32_t limit");
+        }
+        if (n_tokens < 0) {
+            result.resize(-n_tokens);
+            int check = llama_tokenize(vocab, text.data(), text.length(), result.data(), result.size(), add_special, parse_special);
+            GGML_ASSERT(check == -n_tokens);
+        } else {
+            result.resize(n_tokens);
+        }
+        return result;
+    }
+
+    // A long text has far fewer tokens than bytes, and a vector of the upper limit would be zero-filled first:
+    // 4 bytes per text byte, more work than a warm tokenizer pass. The ids go to a buffer that is not filled, of
+    // the full upper limit so that no tokenizer runs twice, and are copied out.
+    std::unique_ptr<llama_token[]> buf(new llama_token[cap]);
+    int n_tokens = llama_tokenize(vocab, text.data(), text.length(), buf.get(), cap, add_special, parse_special);
     if (n_tokens == std::numeric_limits<int32_t>::min()) {
         throw std::runtime_error("Tokenization failed: input text too large, tokenization result exceeds int32_t limit");
     }
     if (n_tokens < 0) {
-        result.resize(-n_tokens);
-        int check = llama_tokenize(vocab, text.data(), text.length(), result.data(), result.size(), add_special, parse_special);
+        buf.reset(new llama_token[-n_tokens]);
+        int check = llama_tokenize(vocab, text.data(), text.length(), buf.get(), -n_tokens, add_special, parse_special);
         GGML_ASSERT(check == -n_tokens);
-    } else {
-        result.resize(n_tokens);
+        n_tokens = check;
     }
-    return result;
+    return std::vector<llama_token>(buf.get(), buf.get() + n_tokens);
+}
+
+std::vector<std::vector<llama_token>> common_tokenize_batch(
+    const struct llama_vocab       * vocab,
+    const std::vector<std::string> & texts,
+                              bool   add_special,
+                              bool   parse_special) {
+    const size_t n = texts.size();
+    std::vector<std::vector<llama_token>> results(n);
+    if (n == 0) {
+        return results;
+    }
+    if (n == 1) {
+        results[0] = common_tokenize(vocab, texts[0], add_special, parse_special);
+        return results;
+    }
+
+    // one buffer for every text's ids, each with room for its upper limit, not zero-filled (see common_tokenize)
+    std::vector<const char *>  ptrs(n);
+    std::vector<int32_t>       lens(n);
+    std::vector<llama_token *> outs(n);
+    std::vector<int32_t>       caps(n);
+    std::vector<int32_t>       n_out(n, 0);
+
+    size_t total = 0;
+    for (size_t i = 0; i < n; ++i) {
+        total += texts[i].length() + 2 * (size_t) add_special;
+    }
+    std::unique_ptr<llama_token[]> buf(new llama_token[total]);
+    size_t at = 0;
+    for (size_t i = 0; i < n; ++i) {
+        ptrs[i] = texts[i].data();
+        lens[i] = (int32_t) texts[i].length();
+        outs[i] = buf.get() + at;
+        caps[i] = (int32_t) (texts[i].length() + 2 * (size_t) add_special);
+        at += (size_t) caps[i];
+    }
+
+    llama_tokenize_batch(vocab, ptrs.data(), lens.data(), n, outs.data(), caps.data(), n_out.data(), add_special, parse_special);
+
+    for (size_t i = 0; i < n; ++i) {
+        if (n_out[i] == std::numeric_limits<int32_t>::min()) {
+            throw std::runtime_error("Tokenization failed: input text too large, tokenization result exceeds int32_t limit");
+        }
+        if (n_out[i] < 0) {
+            results[i].resize((size_t) (-n_out[i]));
+            const int32_t check = llama_tokenize(vocab, texts[i].data(), (int32_t) texts[i].length(),
+                                                 results[i].data(), (int32_t) results[i].size(), add_special, parse_special);
+            GGML_ASSERT(check == -n_out[i]);
+        } else {
+            results[i].assign(outs[i], outs[i] + n_out[i]);
+        }
+    }
+    return results;
 }
 
 std::string common_token_to_piece(const struct llama_context * ctx, llama_token token, bool special) {

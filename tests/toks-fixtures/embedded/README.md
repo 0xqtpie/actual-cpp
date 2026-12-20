@@ -58,8 +58,9 @@ R2 changes 2 texts for bert-bge-retyped and none elsewhere.
 - Negative controls, each of which must log the refusal and fall back: `gpt2-token-edited` and
   `bert-bge-token-edited` (one GGUF token renamed), `gpt2-token-retyped` (a vocabulary token typed CONTROL in the
   GGUF, which the file does not list as an added token), `gpt2-wrong-file` (another model's `tokenizer.json`),
-  `gpt2-canary-wrong` (one recorded id changed), `spm-not-served` (a sentencepiece BPE vocab). gpt2 falls back to the
-  rebuilt route with every id still exact unless its vocab changed; the others fall back to the native tokenizer.
+  `gpt2-canary-wrong` (one recorded id changed), `spm-wrong-file` (gpt2's file on a sentencepiece BPE vocab; that
+  vocab type has its own challenge in `../embedded-spm`). gpt2 falls back to the rebuilt route with every id still
+  exact unless its vocab changed; the others fall back to the native tokenizer.
 - `bert-bge-aci-toks-0`: `ACI_TOKS=0` keeps the GGUF native. `bert-bge-native-fails`, `t5-small-native-fails`: the
   native tokenizers miss this challenge (10 and 2 of 180 texts in plain mode), so it tells the two apart.
 

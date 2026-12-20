@@ -1,0 +1,15 @@
+{
+ "families": [
+  {"name": "phi-3", "gguf": "ggml-vocab-phi-3.gguf", "tokenizer": "phi-3-mini-4k-instruct",
+   "source": "microsoft/Phi-3-mini-4k-instruct@f39ac1d28e925b323eae81227eaba4464caced4e"},
+  {"name": "llama-spm", "gguf": "ggml-vocab-llama-spm.gguf", "tokenizer": "elyza-japanese-llama-2-7b",
+   "source": "elyza/ELYZA-japanese-Llama-2-7b@976887c5891284db204320860bb84b71d598063e"},
+  {"name": "llama-spm-retyped", "gguf": "ggml-vocab-llama-spm.gguf", "tokenizer": "elyza-japanese-llama-2-7b",
+   "source": "elyza/ELYZA-japanese-Llama-2-7b@976887c5891284db204320860bb84b71d598063e",
+   "retype": [{"id": 0, "type": 4}]},
+  {"name": "mistral-7b", "gguf": "ggml-vocab-mistral-7b.gguf", "tokenizer": "mistral-7b-v0.1",
+   "source": "mistralai/Mistral-7B-v0.1@27d67f1b5f57dc0953326b2601d68371d40ea8da"},
+  {"name": "llama-2-file", "gguf": "ggml-vocab-llama-spm.gguf", "tokenizer": "llama-2-7b",
+   "source": "NousResearch/Llama-2-7b-hf@8efe6c9b93655b934e27bd9981e3ec13e55aee9d"}
+ ]
+}

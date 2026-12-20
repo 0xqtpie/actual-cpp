@@ -250,7 +250,7 @@ endif()
 #
 
 if (ACI_TOKS)
-    add_subdirectory(vendor/toks)
+    include(cmake/toks.cmake)
 endif()
 
 add_subdirectory(src)

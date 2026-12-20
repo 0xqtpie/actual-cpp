@@ -8,6 +8,7 @@
 #include <vector>
 
 struct gguf_context;
+struct toks_ctx;
 
 // A vocab served by the vendored toks library (vendor/toks): exact hf tokenizers ids. Two routes build one:
 //   embedded  the GGUF carries its model's own tokenizer.json (tokenizer.huggingface.json), loaded as is after it is
@@ -69,6 +70,33 @@ std::string llama_toks_canary_source(const llama_toks & t);
 // returns false and leaves out unchanged on any toks error
 bool llama_toks_encode(const llama_toks & t, const std::string & text, bool parse_special, std::vector<llama_token> & out);
 
+// encodes text[0..len) directly into caller-owned out[0..cap) without BOS/EOS, avoiding copies and heap allocations.
+// returns total ids (>= 0) on success (when n > cap, writes at most cap ids and returns the exact required count n);
+// returns -1 on any toks error (caller must fall back to the native tokenizer).
+int64_t llama_toks_encode_into(
+        const llama_toks & t,
+        const char       * text,
+        size_t             len,
+        bool               parse_special,
+        llama_token      * out,
+        size_t             cap);
+
+// batch-encodes n_items texts without BOS/EOS into caller-owned outs[i][0..caps[i]).
+// returns true if handled via toks_par (each n_out[i] holds >= 0 ids or -1 if that item needs individual fallback);
+// returns false if the batch should be encoded item-by-item (too small, single-threaded, or concurrent encode active).
+bool llama_toks_encode_batch(
+        const llama_toks    & t,
+        const char * const  * texts,
+        const size_t        * lens,
+        size_t                n_items,
+        bool                  parse_special,
+        llama_token * const * outs,
+        const size_t        * caps,
+        int64_t             * n_out);
+
+// caps the lazy toks_par worker pool for this vocab (0 = auto min(4, fast cores), 1 = disable parallel pool).
+void llama_toks_set_n_threads(const llama_toks & t, int32_t n_threads);
+
 // false where native and hf tokenize special-token text differently (with parse_special == false): the canary skips it
 bool llama_toks_canary_special_text(const llama_toks & t);
 
@@ -79,3 +107,32 @@ bool llama_toks_has_golden(const llama_toks & t);
 bool llama_toks_golden_probe(const llama_toks & t, const std::string & text, bool parse_special, std::vector<llama_token> & out);
 
 std::string llama_toks_describe(const llama_toks & t);
+
+// A text toks could not encode is tokenized natively (llama-vocab.cpp). Outside the rebuilt BPE route the native ids
+// can differ from Hugging Face's, so every such text is counted and reported.
+
+// why toks did not encode text (a guess from the text alone: llama_toks_encode only says that it failed)
+std::string llama_toks_fallback_reason(const llama_toks & t, const std::string & text);
+
+// counts one text that fell back to the native tokenizer; returns the count including it
+uint64_t llama_toks_note_fallback();
+
+// texts that fell back to the native tokenizer since the process started, over every vocab
+uint64_t llama_toks_fallback_count();
+
+// true when the fallback numbered count is one to log: the first three, then every power of two
+bool llama_toks_fallback_logged(uint64_t count);
+
+// inspection and reset hooks for benchmarks and warm-state tests (never called on the encode hot path)
+struct llama_toks_scratch_stats {
+    uint64_t     init_count    = 0;
+    uint64_t     once_count    = 0;
+    uint64_t     scratch_bytes = 0;
+    uint64_t     active_slots  = 0;
+    const void * scratch_ptr   = nullptr;
+};
+
+const toks_ctx *         llama_toks_raw_ctx(const llama_toks & t);
+bool                     llama_toks_reinit_scratch(const llama_toks & t);
+void                     llama_toks_clear_scratch(const llama_toks & t);
+llama_toks_scratch_stats llama_toks_scratch_stats_get(const llama_toks & t);

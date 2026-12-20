@@ -1,0 +1,228 @@
+[
+ {
+  "pre": "qwen4",
+  "repo": "Qwen/Qwen4-35B-A3B",
+  "tokenizer_dir": "tokenizer-compat",
+  "revision": "c93e56b88723044caa5fb44d752795e41f7a0cc8"
+ },
+ {
+  "pre": "glm-5.3",
+  "gguf_pre": "glm4",
+  "repo": "zai-org/GLM-5.3",
+  "revision": "ba32f8c19c8738e2c57c71798c601d477a7bf844"
+ },
+ {
+  "pre": "deepseek-v3.1",
+  "gguf_pre": "deepseek-v3",
+  "repo": "deepseek-ai/DeepSeek-V3.1",
+  "revision": "c0781d039fb7a1ba2abc4add0bdc293e92d2b8db"
+ },
+ {
+  "pre": "deepseek-v3.2",
+  "gguf_pre": "deepseek-v3",
+  "repo": "deepseek-ai/DeepSeek-V3.2",
+  "tokenizer_config": {
+   "add_bos_token": true
+  },
+  "revision": "a7e62ac04ecb2c0a54d736dc46601c5606cf10a6"
+ },
+ {
+  "pre": "deepseek-r1",
+  "gguf_pre": "deepseek-v3",
+  "repo": "deepseek-ai/DeepSeek-R1",
+  "revision": "56d4cbbb4d29f4355bab4b9a39ccb717a14ad5ad"
+ },
+ {
+  "pre": "lfm2-350m",
+  "gguf_pre": "lfm2",
+  "repo": "LiquidAI/LFM2-350M",
+  "revision": "f37d3f5c8c5484bc01dad379a595cf4c68c4e70e"
+ },
+ {
+  "pre": "lfm2-2.6b",
+  "gguf_pre": "lfm2",
+  "repo": "LiquidAI/LFM2-2.6B",
+  "revision": "36ed799f7024ef169ba92ffe184821835e15cc66"
+ },
+ {
+  "pre": "lfm2-8b-a1b",
+  "gguf_pre": "lfm2",
+  "repo": "LiquidAI/LFM2-8B-A1B",
+  "revision": "7ed1404fdf502a5446c1b67d4fe1533158d6f2ad"
+ },
+ {
+  "pre": "lfm2-24b-a2b",
+  "gguf_pre": "lfm2",
+  "repo": "LiquidAI/LFM2-24B-A2B",
+  "revision": "20052c41d2a7ccca3d5325331dd54de0c4d9021e"
+ },
+ {
+  "pre": "lfm2-vl-450m",
+  "gguf_pre": "lfm2",
+  "repo": "LiquidAI/LFM2-VL-450M",
+  "revision": "d355d88bf86e5c7054230232120e573ca2238286"
+ },
+ {
+  "pre": "lfm2.5-2.6b",
+  "gguf_pre": "lfm2",
+  "repo": "LiquidAI/LFM2.5-2.6B",
+  "revision": "3048f2902ed66200b45e63a9610e026785fc3607"
+ },
+ {
+  "pre": "lfm3-1.7b",
+  "gguf_pre": "lfm2",
+  "repo": "LiquidAI/LFM3-1.7B",
+  "revision": "f72dfe953f534820b0cbbbff63b003fd2d43ced5"
+ },
+ {
+  "pre": "falcon-h1-0.5b-instruct",
+  "gguf_pre": "falcon-h1",
+  "repo": "tiiuae/Falcon-H1-0.5B-Instruct",
+  "revision": "8f2587ca06bff78d8fa1adfccbe8c24d5f86b368"
+ },
+ {
+  "pre": "falcon-h1-1.5b-base",
+  "gguf_pre": "falcon-h1",
+  "repo": "tiiuae/Falcon-H1-1.5B-Base",
+  "revision": "06d7330266253c20784f58b0a846dc09a9d12cee"
+ },
+ {
+  "pre": "falcon-h1-1.5b-instruct",
+  "gguf_pre": "falcon-h1",
+  "repo": "tiiuae/Falcon-H1-1.5B-Instruct",
+  "revision": "80ebc50d7799a440b96c93bb6686a3924a09b0cb"
+ },
+ {
+  "pre": "falcon-h1-7b-base",
+  "gguf_pre": "falcon-h1",
+  "repo": "tiiuae/Falcon-H1-7B-Base",
+  "revision": "c9a4cbb95c01b1ede39f69eda083d03d8903b8f0"
+ },
+ {
+  "pre": "falcon-h1-7b-instruct",
+  "gguf_pre": "falcon-h1",
+  "repo": "tiiuae/Falcon-H1-7B-Instruct",
+  "revision": "41e72f27effbab80cd45b6e884688452253a3686"
+ },
+ {
+  "pre": "falcon-h1-34b-base",
+  "gguf_pre": "falcon-h1",
+  "repo": "tiiuae/Falcon-H1-34B-Base",
+  "revision": "db4eb5f380b8a94f2842ba5cc1b49095a244509d"
+ },
+ {
+  "pre": "falcon-h1-34b-instruct",
+  "gguf_pre": "falcon-h1",
+  "repo": "tiiuae/Falcon-H1-34B-Instruct",
+  "revision": "6e6890e26cba1f58b1e6ee70d654ddf054f9fce8"
+ },
+ {
+  "pre": "falcon-h1r-7b",
+  "gguf_pre": "falcon-h1",
+  "repo": "tiiuae/Falcon-H1R-7B",
+  "revision": "a6f74bf181389908efd6970878d7ee2b42f5d417"
+ },
+ {
+  "pre": "falcon-h1-tiny-90m-instruct",
+  "gguf_pre": "falcon-h1",
+  "repo": "tiiuae/Falcon-H1-Tiny-90M-Instruct",
+  "revision": "e6389502a0b12cd8da894b395ba5bf7436873b16"
+ },
+ {
+  "pre": "a.x-4.0",
+  "repo": "skt/A.X-4.0",
+  "revision": "fe9e3242a946f1a1f65ecbd7c67d8c2825b16ed3"
+ },
+ {
+  "pre": "llada-moe",
+  "gguf_pre": "llada-moe",
+  "repo": "inclusionAI/LLaDA-MoE-7B-A1B-Instruct",
+  "converted_pre": "bailingmoe2",
+  "revision": "783d3467f108d28ac0a78d3e41af16ab05cabd8d"
+ },
+ {
+  "pre": "llada-moe-bailingmoe2",
+  "gguf_pre": "bailingmoe2",
+  "repo": "inclusionAI/LLaDA-MoE-7B-A1B-Instruct",
+  "revision": "783d3467f108d28ac0a78d3e41af16ab05cabd8d"
+ },
+ {
+  "pre": "llama-v3",
+  "gguf_pre": "llama-v3",
+  "repo": "NousResearch/Meta-Llama-3-8B",
+  "converted_pre": "llama-bpe",
+  "revision": "315b20096dc791d381d514deb5f8bd9c8d6d3061"
+ },
+ {
+  "pre": "llama3-alias",
+  "gguf_pre": "llama3",
+  "repo": "NousResearch/Meta-Llama-3-8B",
+  "converted_pre": "llama-bpe",
+  "revision": "315b20096dc791d381d514deb5f8bd9c8d6d3061"
+ },
+ {
+  "pre": "llama3-no-pre",
+  "gguf_pre": "",
+  "repo": "NousResearch/Meta-Llama-3-8B",
+  "converted_pre": "llama-bpe",
+  "revision": "315b20096dc791d381d514deb5f8bd9c8d6d3061"
+ },
+ {
+  "pre": "exaone",
+  "repo": "LGAI-EXAONE/EXAONE-3.5-7.8B-Instruct",
+  "revision": "553ea250b9a5317231459279d5847d6cf955b9aa"
+ },
+ {
+  "pre": "jais",
+  "repo": "ElmehdiSMILI/jais-13b",
+  "revision": "8ae731bd5c5ab12ef6475f03c37c59ee63247930"
+ },
+ {
+  "pre": "dbrx",
+  "repo": "yujiepan/dbrx-tiny-random",
+  "revision": "074f4c96afe9d47bc9004fd06cee7aa3691559e0"
+ },
+ {
+  "pre": "stablelm2",
+  "gguf_pre": "stablelm2",
+  "repo": "stabilityai/stablelm-2-zephyr-1_6b",
+  "converted_pre": "domyn-edge",
+  "revision": "2f275b1127d59fc31e4f7c7426d528768ada9ea4"
+ },
+ {
+  "pre": "bilge",
+  "repo": "merterbak/Kivilcim-Bilge-9B-Instruct-TR",
+  "revision": "bcabaa8f07a571d4229fd1db12691cab31740a38"
+ },
+ {
+  "pre": "bilge-llama-bpe",
+  "gguf_pre": "llama-bpe",
+  "repo": "merterbak/Kivilcim-Bilge-9B-Instruct-TR",
+  "converted_pre": "bilge",
+  "revision": "bcabaa8f07a571d4229fd1db12691cab31740a38"
+ },
+ {
+  "pre": "chameleon",
+  "repo": "NewEden-Forge/chameleon-7b",
+  "revision": "c3755e6aa8a3bc1715e3795b56482d819e71f562"
+ },
+ {
+  "pre": "tiny_aya",
+  "repo": "itssaharsh/relapse-tiny-aya-base-unlearn-bio",
+  "revision": "bf951b837512645ec9244202040bb9eff410e0f3"
+ },
+ {
+  "pre": "jina-de",
+  "gguf_pre": "jina-de",
+  "repo": "jinaai/jina-embeddings-v2-base-de",
+  "converted_pre": "jina-v2-de",
+  "revision": "3f9eede875721714945b6a99a3198299243cf2be"
+ },
+ {
+  "pre": "jina-es",
+  "gguf_pre": "jina-es",
+  "repo": "jinaai/jina-embeddings-v2-base-es",
+  "converted_pre": "jina-v2-es",
+  "revision": "8e2d780d8fd38f81ca9123ee28e4c5a968aaf21e"
+ }
+]

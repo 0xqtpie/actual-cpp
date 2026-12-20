@@ -56,6 +56,11 @@ class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
         self._ple_row_dim: int | None = None
         self._mtp_fc: dict[str, Tensor] = {}
         self._ple_scale: float | None = None
+        self._vocab_only = False
+
+    def prepare_metadata(self, vocab_only: bool):
+        self._vocab_only = vocab_only
+        super().prepare_metadata(vocab_only=vocab_only)
 
     def dequant_model(self):
         # FP8 checkpoints: all n-gram shards share one scale, stored under the parent module name
@@ -155,6 +160,9 @@ class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
         if self._ple_row_dim is not None:
             self.gguf_writer.add_embedding_length_per_layer_input(self._ple_row_dim)
 
+        if self._vocab_only and not self.model_tensors:
+            # --vocab-only on a directory without the checkpoint: there are no hash constants to read
+            return
         self.gguf_writer.add_ple_layer_multipliers(
             self._read_hash_constants("ple_embedding.layer_multipliers"))
         self.gguf_writer.add_ple_head_offsets(

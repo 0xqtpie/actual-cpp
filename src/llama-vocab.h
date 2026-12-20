@@ -199,6 +199,18 @@ struct llama_vocab {
                          bool   add_special,
                          bool   parse_special) const;
 
+    void tokenize_batch(
+           const char * const * texts,
+                const int32_t * text_lens,
+                       size_t   n_texts,
+          llama_token * const * tokens,
+                const int32_t * n_tokens_max,
+                      int32_t * n_out,
+                         bool   add_special,
+                         bool   parse_special) const;
+
+    void set_toks_n_threads(int32_t n_threads) const;
+
     std::vector<llama_token> tokenize(
             const std::string & raw_text,
                          bool   add_special,
@@ -228,6 +240,12 @@ struct llama_vocab {
                                       bool   special) const;
 
     void print_info() const;
+
+    // internal bench/test accessors for the vendored toks bridge
+    const struct toks_ctx * toks_raw_ctx() const;
+    bool toks_reinit_scratch() const;
+    void toks_clear_scratch() const;
+    struct llama_toks_scratch_stats toks_scratch_stats() const;
 
 private:
     struct impl;

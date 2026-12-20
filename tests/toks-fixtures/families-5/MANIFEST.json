@@ -1,0 +1,1578 @@
+{
+ "challenge": "aci-cpp-toks-families-5",
+ "created_utc": "2026-12-19T08:39:16Z",
+ "derived_from": {
+  "corpora": {
+   "toks-challenge-families-2": {
+    "corpus_sha256": "ce393bdf0380d7963e45d23d71fecf53fcd563e7c85a4bee935c6f198a092e55",
+    "root": "25de18959c3fe80ece018be5b215bbed3b1303c3cdfd96292a561c3c36a00611"
+   }
+  },
+  "texts": 132,
+  "base_texts": 109,
+  "family_special_token_texts": 23,
+  "selection": "texts of toks-fixtures/families-2 of at most 256 bytes plus its first 1 over 1 KiB, in order, then for each family one seeded string built from its own added tokens, one from the tokens whose text its GGUF stores differently, if any, one from the tokens of its added-token facts, if any, and one from the tokens its GGUF types as added that tokenizer.json does not list as added, if any"
+ },
+ "reference": {
+  "engine": "huggingface tokenizers",
+  "version": "0.23.2"
+ },
+ "generator": {
+  "script": "toks_family.py",
+  "sha256": "314304d9bf42970ec797620bbaf4be8711d162a96a4ea59f06cd282a28638a16"
+ },
+ "modes": {
+  "plain": [
+   false,
+   true
+  ],
+  "nonspecial": [
+   false,
+   false
+  ],
+  "llama_default": [
+   true,
+   true
+  ]
+ },
+ "rules": {
+  "R2-gguf-special-labels": "llama_tokenize(parse_special=false) matches only USER_DEFINED added tokens; expected ids are hf tokenizers 0.23.2 with each added token's special flag set from the GGUF token type as llama-vocab resolves it (CONTROL/UNKNOWN special, USER_DEFINED not, the gpt-oss tokens forced USER_DEFINED, control-looking tokens forced CONTROL unless the GGUF types them USER_DEFINED, <|end|> forced USER_DEFINED in a vocab that also has <|return|> and <|call|> or <|calls|> and <|flush|>), encode_special_tokens=True",
+  "R1-llama-bos-eos": "llama_tokenize(add_special=true) adds BOS/EOS per the GGUF's add_bos/add_eos, or llama-vocab's default for the pre-tokenizer when the GGUF has no such key, instead of the hf post-processor; expected ids are the plain hf ids wrapped accordingly"
+ },
+ "allowlist": "the two rules above, each frozen as its own expected ids; any other difference fails",
+ "corpus": {
+  "file": "corpus.bin",
+  "sha256": "f56553501de8277cc67663da405bda59af016d636af92536ba2feda28a5d6271"
+ },
+ "families": [
+  {
+   "name": "qwen4",
+   "pre": "qwen4",
+   "gguf": "ggml-vocab-qwen4.gguf",
+   "gguf_sha256": "fe8ce2b7504a17217e6c2c05b406efca0892397d5e08b0acc5b54cc175713465",
+   "gguf_in_tree": false,
+   "hf_repo": "Qwen/Qwen4-35B-A3B",
+   "hf_revision": "c93e56b88723044caa5fb44d752795e41f7a0cc8",
+   "hf_tokenizer_sha256": "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e",
+   "fingerprint": "0x858fa09a695c91cf",
+   "canary": "native",
+   "native_passes": true,
+   "added_facts": [],
+   "expected": {
+    "plain": {
+     "file": "expected/qwen4_plain.bin",
+     "sha256": "14044bb5554e106edb29303c74105afa998a6e038c91f67e77b6747a71a75a0d"
+    },
+    "nonspecial": {
+     "file": "expected/qwen4_nonspecial.bin",
+     "sha256": "48db49c84fa0ae0ea89da00c6e226f93053a2a1279abcf2d9ede33dd84ca453f"
+    },
+    "llama_default": {
+     "file": "expected/qwen4_llama_default.bin",
+     "sha256": "14044bb5554e106edb29303c74105afa998a6e038c91f67e77b6747a71a75a0d"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": [
+      "<|fim_prefix|>",
+      "<|fim_middle|>",
+      "<|fim_suffix|>",
+      "<|fim_pad|>",
+      "<|repo_name|>",
+      "<|file_sep|>"
+     ]
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": false,
+     "add_eos": false
+    }
+   }
+  },
+  {
+   "name": "glm-5.3",
+   "pre": "glm4",
+   "gguf": "ggml-vocab-glm-5.3.gguf",
+   "gguf_sha256": "8e002a645d1d663bc9d2eaad7c5ecb77311dfa4e63eb6d0328a54eabc6c32d20",
+   "gguf_in_tree": false,
+   "hf_repo": "zai-org/GLM-5.3",
+   "hf_revision": "ba32f8c19c8738e2c57c71798c601d477a7bf844",
+   "hf_tokenizer_sha256": "19e773648cb4e65de8660ea6365e10acca112d42a854923df93db4a6f333a82d",
+   "fingerprint": "0x7edf086dc5e6a47a",
+   "canary": "native",
+   "native_passes": true,
+   "added_facts": [],
+   "expected": {
+    "plain": {
+     "file": "expected/glm-5.3_plain.bin",
+     "sha256": "df06f6aa63dfbfa0adf3567c48d4c7191751e899019b3e021003372af45e98b0"
+    },
+    "nonspecial": {
+     "file": "expected/glm-5.3_nonspecial.bin",
+     "sha256": "8d91bea559bfea019eee11a278913ed9b82d8d4e63cc7c668cadbdd016acb34c"
+    },
+    "llama_default": {
+     "file": "expected/glm-5.3_llama_default.bin",
+     "sha256": "df06f6aa63dfbfa0adf3567c48d4c7191751e899019b3e021003372af45e98b0"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": [
+      "<|code_prefix|>",
+      "<|code_middle|>",
+      "<|code_suffix|>",
+      "<|begin_of_box|>",
+      "<|end_of_box|>",
+      "<|image|>",
+      "<|video|>"
+     ]
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": false,
+     "add_eos": false
+    }
+   }
+  },
+  {
+   "name": "deepseek-v3.1",
+   "pre": "deepseek-v3",
+   "gguf": "ggml-vocab-deepseek-v3.1.gguf",
+   "gguf_sha256": "fa2e252eb5795296c13ae36f42935ce190b358f3b85585d5b29ca669e6b0cc64",
+   "gguf_in_tree": false,
+   "hf_repo": "deepseek-ai/DeepSeek-V3.1",
+   "hf_revision": "c0781d039fb7a1ba2abc4add0bdc293e92d2b8db",
+   "hf_tokenizer_sha256": "32b34a41212e92f62e859cbbea121ae705a1fabbf157d9acf22d134ecd8dcf70",
+   "fingerprint": "0x857d4cc3f700490c",
+   "canary": "native",
+   "native_passes": true,
+   "added_facts": [],
+   "expected": {
+    "plain": {
+     "file": "expected/deepseek-v3.1_plain.bin",
+     "sha256": "88a4561a2b41773ae8abd5769e05aaf206cc3943a72a019ef4e99b690535bb5b"
+    },
+    "nonspecial": {
+     "file": "expected/deepseek-v3.1_nonspecial.bin",
+     "sha256": "994343ebdb91220b7e797941b8d56a1d5e5c69a29267663d9eebc4d328a124f4"
+    },
+    "llama_default": {
+     "file": "expected/deepseek-v3.1_llama_default.bin",
+     "sha256": "88a4561a2b41773ae8abd5769e05aaf206cc3943a72a019ef4e99b690535bb5b"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": [
+      "<\uff5csearch\u2581begin\uff5c>",
+      "<\uff5csearch\u2581end\uff5c>",
+      "<\uff5cfim\u2581hole\uff5c>",
+      "<\uff5cfim\u2581begin\uff5c>",
+      "<\uff5cfim\u2581end\uff5c>",
+      "<\uff5cUser\uff5c>",
+      "<\uff5cAssistant\uff5c>",
+      "<\uff5ctool\u2581calls\u2581begin\uff5c>",
+      "<\uff5ctool\u2581calls\u2581end\uff5c>",
+      "<\uff5ctool\u2581call\u2581begin\uff5c>",
+      "<\uff5ctool\u2581call\u2581end\uff5c>",
+      "<\uff5ctool\u2581outputs\u2581begin\uff5c>",
+      "<\uff5ctool\u2581outputs\u2581end\uff5c>",
+      "<\uff5ctool\u2581output\u2581begin\uff5c>",
+      "<\uff5ctool\u2581output\u2581end\uff5c>",
+      "<\uff5ctool\u2581sep\uff5c>"
+     ]
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": false,
+     "add_eos": false
+    }
+   }
+  },
+  {
+   "name": "deepseek-v3.2",
+   "pre": "deepseek-v3",
+   "gguf": "ggml-vocab-deepseek-v3.2.gguf",
+   "gguf_sha256": "bfede73e8d15227a40165aade814697663e63cb034553d9ddfa27ca44b0f90e2",
+   "gguf_in_tree": false,
+   "hf_repo": "deepseek-ai/DeepSeek-V3.2",
+   "hf_revision": "a7e62ac04ecb2c0a54d736dc46601c5606cf10a6",
+   "hf_tokenizer_sha256": "cd050be35cae877f8f0aa847f45aa87e23835a56ca32b29b28545597852784e5",
+   "fingerprint": "0x26640403ee1cf5bc",
+   "canary": "native",
+   "native_passes": true,
+   "added_facts": [],
+   "expected": {
+    "plain": {
+     "file": "expected/deepseek-v3.2_plain.bin",
+     "sha256": "88a4561a2b41773ae8abd5769e05aaf206cc3943a72a019ef4e99b690535bb5b"
+    },
+    "nonspecial": {
+     "file": "expected/deepseek-v3.2_nonspecial.bin",
+     "sha256": "994343ebdb91220b7e797941b8d56a1d5e5c69a29267663d9eebc4d328a124f4"
+    },
+    "llama_default": {
+     "file": "expected/deepseek-v3.2_llama_default.bin",
+     "sha256": "88a4561a2b41773ae8abd5769e05aaf206cc3943a72a019ef4e99b690535bb5b"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": [
+      "<\uff5csearch\u2581begin\uff5c>",
+      "<\uff5csearch\u2581end\uff5c>",
+      "<\uff5cfim\u2581hole\uff5c>",
+      "<\uff5cfim\u2581begin\uff5c>",
+      "<\uff5cfim\u2581end\uff5c>",
+      "<\uff5cUser\uff5c>",
+      "<\uff5cAssistant\uff5c>",
+      "<\uff5ctool\u2581calls\u2581begin\uff5c>",
+      "<\uff5ctool\u2581calls\u2581end\uff5c>",
+      "<\uff5ctool\u2581call\u2581begin\uff5c>",
+      "<\uff5ctool\u2581call\u2581end\uff5c>",
+      "<\uff5ctool\u2581outputs\u2581begin\uff5c>",
+      "<\uff5ctool\u2581outputs\u2581end\uff5c>",
+      "<\uff5ctool\u2581output\u2581begin\uff5c>",
+      "<\uff5ctool\u2581output\u2581end\uff5c>",
+      "<\uff5ctool\u2581sep\uff5c>"
+     ]
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": false,
+     "add_eos": false
+    }
+   }
+  },
+  {
+   "name": "deepseek-r1",
+   "pre": "deepseek-v3",
+   "gguf": "ggml-vocab-deepseek-r1.gguf",
+   "gguf_sha256": "c591bbcbf94674277db052fd429f28567e9802b6e4b4f8e993ce7ba0090f82e6",
+   "gguf_in_tree": false,
+   "hf_repo": "deepseek-ai/DeepSeek-R1",
+   "hf_revision": "56d4cbbb4d29f4355bab4b9a39ccb717a14ad5ad",
+   "hf_tokenizer_sha256": "ecb6f9fc369894346f0511f4074ca75cee5cd5f3b06d02f1ba35fcd39f8e121d",
+   "fingerprint": "0xbc1275000f2dcdd3",
+   "canary": "native",
+   "native_passes": true,
+   "added_facts": [],
+   "expected": {
+    "plain": {
+     "file": "expected/deepseek-r1_plain.bin",
+     "sha256": "88a4561a2b41773ae8abd5769e05aaf206cc3943a72a019ef4e99b690535bb5b"
+    },
+    "nonspecial": {
+     "file": "expected/deepseek-r1_nonspecial.bin",
+     "sha256": "994343ebdb91220b7e797941b8d56a1d5e5c69a29267663d9eebc4d328a124f4"
+    },
+    "llama_default": {
+     "file": "expected/deepseek-r1_llama_default.bin",
+     "sha256": "88a4561a2b41773ae8abd5769e05aaf206cc3943a72a019ef4e99b690535bb5b"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": [
+      "<\uff5cfim\u2581hole\uff5c>",
+      "<\uff5cfim\u2581begin\uff5c>",
+      "<\uff5cfim\u2581end\uff5c>",
+      "<\uff5cUser\uff5c>",
+      "<\uff5cAssistant\uff5c>",
+      "<\uff5ctool\u2581calls\u2581begin\uff5c>",
+      "<\uff5ctool\u2581calls\u2581end\uff5c>",
+      "<\uff5ctool\u2581call\u2581begin\uff5c>",
+      "<\uff5ctool\u2581call\u2581end\uff5c>",
+      "<\uff5ctool\u2581outputs\u2581begin\uff5c>",
+      "<\uff5ctool\u2581outputs\u2581end\uff5c>",
+      "<\uff5ctool\u2581output\u2581begin\uff5c>",
+      "<\uff5ctool\u2581output\u2581end\uff5c>",
+      "<\uff5ctool\u2581sep\uff5c>"
+     ]
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": false,
+     "add_eos": false
+    }
+   }
+  },
+  {
+   "name": "lfm2-350m",
+   "pre": "lfm2",
+   "gguf": "ggml-vocab-lfm2-350m.gguf",
+   "gguf_sha256": "fb7896ecba639c69d538c9e70b1f04d0ff44c924b207db9d115f8fb57cf2cf02",
+   "gguf_in_tree": false,
+   "hf_repo": "LiquidAI/LFM2-350M",
+   "hf_revision": "f37d3f5c8c5484bc01dad379a595cf4c68c4e70e",
+   "hf_tokenizer_sha256": "98cff83b4f6d7e9d8929bebc62b07e92cf1b3f99c80d16bafe8b84a75448f40b",
+   "fingerprint": "0x7b90609b3b0d353f",
+   "canary": "native",
+   "native_passes": true,
+   "added_facts": [],
+   "expected": {
+    "plain": {
+     "file": "expected/lfm2-350m_plain.bin",
+     "sha256": "7710dc65b9f74f0a4db70b94768acece2568704279f225d3b37c4a29f5381b18"
+    },
+    "nonspecial": {
+     "file": "expected/lfm2-350m_nonspecial.bin",
+     "sha256": "0d0f594745cf02881828e66984528e94701f6d4043880b4e4c7dcd83754b236c"
+    },
+    "llama_default": {
+     "file": "expected/lfm2-350m_llama_default.bin",
+     "sha256": "828454fba4447c688e6cc92667a2bf59c156aa1d11b1249dfb0a299c7b9c8c67"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": []
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": true,
+     "add_eos": false
+    }
+   }
+  },
+  {
+   "name": "lfm2-2.6b",
+   "pre": "lfm2",
+   "gguf": "ggml-vocab-lfm2-2.6b.gguf",
+   "gguf_sha256": "8739542944db0240e7f0e231453106b55ff35b3e3ee78c5903591151ba983ea2",
+   "gguf_in_tree": false,
+   "hf_repo": "LiquidAI/LFM2-2.6B",
+   "hf_revision": "36ed799f7024ef169ba92ffe184821835e15cc66",
+   "hf_tokenizer_sha256": "89f0c8a6a1a96dd707d2efd06d815aa86123aaaad8328dda13188fcad6e25592",
+   "fingerprint": "0xea12a74a86151da2",
+   "canary": "native",
+   "native_passes": true,
+   "added_facts": [],
+   "expected": {
+    "plain": {
+     "file": "expected/lfm2-2.6b_plain.bin",
+     "sha256": "5e13b3fc3d62ac72d5b804fcc67c411083c0e0e7bada6586a03ef7db2f6f1182"
+    },
+    "nonspecial": {
+     "file": "expected/lfm2-2.6b_nonspecial.bin",
+     "sha256": "0d0f594745cf02881828e66984528e94701f6d4043880b4e4c7dcd83754b236c"
+    },
+    "llama_default": {
+     "file": "expected/lfm2-2.6b_llama_default.bin",
+     "sha256": "7bc879125fde2a297e2d9ab74991bc9fbd59077f7fe32fd04bcbddb28ace2311"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": [
+      "<|tool_call_start|>",
+      "<|tool_call_end|>"
+     ]
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": true,
+     "add_eos": false
+    }
+   }
+  },
+  {
+   "name": "lfm2-8b-a1b",
+   "pre": "lfm2",
+   "gguf": "ggml-vocab-lfm2-8b-a1b.gguf",
+   "gguf_sha256": "707730ea6de11ee150f83b90199565270d216ec399c5de8802a01450a2e3ae50",
+   "gguf_in_tree": false,
+   "hf_repo": "LiquidAI/LFM2-8B-A1B",
+   "hf_revision": "7ed1404fdf502a5446c1b67d4fe1533158d6f2ad",
+   "hf_tokenizer_sha256": "d7a0ab0fc22e41ec8c6d7450a9ff9ce40e196ec5e5a2fa6a2105e064e0514ed7",
+   "fingerprint": "0xa861c221be2e603a",
+   "canary": "native",
+   "native_passes": true,
+   "added_facts": [],
+   "expected": {
+    "plain": {
+     "file": "expected/lfm2-8b-a1b_plain.bin",
+     "sha256": "0a6961ea8434de661054a5575d31d42ce615ef9d724fc4ed0e96c67a5d99c39c"
+    },
+    "nonspecial": {
+     "file": "expected/lfm2-8b-a1b_nonspecial.bin",
+     "sha256": "0d0f594745cf02881828e66984528e94701f6d4043880b4e4c7dcd83754b236c"
+    },
+    "llama_default": {
+     "file": "expected/lfm2-8b-a1b_llama_default.bin",
+     "sha256": "9f4ac5e1600b7453544fc003d472e04e0ce7b4d7285d2547796a00492c6cd685"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": [
+      "<|tool_call_start|>",
+      "<|tool_call_end|>"
+     ]
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": true,
+     "add_eos": false
+    }
+   }
+  },
+  {
+   "name": "lfm2-24b-a2b",
+   "pre": "lfm2",
+   "gguf": "ggml-vocab-lfm2-24b-a2b.gguf",
+   "gguf_sha256": "13db8ffc526b0abd2a919ae3a1c8403a322b000e4bbdd8821d5bc3bc89a705f2",
+   "gguf_in_tree": false,
+   "hf_repo": "LiquidAI/LFM2-24B-A2B",
+   "hf_revision": "20052c41d2a7ccca3d5325331dd54de0c4d9021e",
+   "hf_tokenizer_sha256": "2221c71b5dce048a8abae62843b92bd7deec13cc153f95fa6e3327a47b79a7da",
+   "fingerprint": "0x831741cc3a647712",
+   "canary": "native",
+   "native_passes": true,
+   "added_facts": [],
+   "expected": {
+    "plain": {
+     "file": "expected/lfm2-24b-a2b_plain.bin",
+     "sha256": "3f07a5cfeb4ba3ba14db71e47a39b40ef950e9c1897b10265886a281b09ebafc"
+    },
+    "nonspecial": {
+     "file": "expected/lfm2-24b-a2b_nonspecial.bin",
+     "sha256": "f1e8bd1dcd4e90b0165f906e7d3e3ade9fd85a130a9473165d08f7ed72740b9f"
+    },
+    "llama_default": {
+     "file": "expected/lfm2-24b-a2b_llama_default.bin",
+     "sha256": "55e0c6980de5bdd3490613b4988e4574e616eb149c1b9f62a0e5e3f19501fcae"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": []
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": true,
+     "add_eos": false
+    }
+   }
+  },
+  {
+   "name": "lfm2-vl-450m",
+   "pre": "lfm2",
+   "gguf": "ggml-vocab-lfm2-vl-450m.gguf",
+   "gguf_sha256": "398547ff63c2ee55c14ede93d02555f92847ee5f50d3ebdfbbad9e3bcc1e1fd6",
+   "gguf_in_tree": false,
+   "hf_repo": "LiquidAI/LFM2-VL-450M",
+   "hf_revision": "d355d88bf86e5c7054230232120e573ca2238286",
+   "hf_tokenizer_sha256": "f3910942aa907c48b0cc20ec426ee38bfa8dcda8feecf035ced981918cb30f14",
+   "fingerprint": "0xa81ef8cbfa4ff789",
+   "canary": "native",
+   "native_passes": true,
+   "added_facts": [],
+   "expected": {
+    "plain": {
+     "file": "expected/lfm2-vl-450m_plain.bin",
+     "sha256": "14abb4b990031e72ca712a26520b9c845ae4f5d9d12c10fbf4013a479049c181"
+    },
+    "nonspecial": {
+     "file": "expected/lfm2-vl-450m_nonspecial.bin",
+     "sha256": "0d0f594745cf02881828e66984528e94701f6d4043880b4e4c7dcd83754b236c"
+    },
+    "llama_default": {
+     "file": "expected/lfm2-vl-450m_llama_default.bin",
+     "sha256": "24aa156cd577d8723c5396d9a0d4d29311dffd504ea716c15b378a9e8f5b539f"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": []
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": true,
+     "add_eos": false
+    }
+   }
+  },
+  {
+   "name": "lfm2.5-2.6b",
+   "pre": "lfm2",
+   "gguf": "ggml-vocab-lfm2.5-2.6b.gguf",
+   "gguf_sha256": "c65ba1e82a5d64e2f766952877c31eadf07f9d26beeb5bba216d66e62ed73508",
+   "gguf_in_tree": false,
+   "hf_repo": "LiquidAI/LFM2.5-2.6B",
+   "hf_revision": "3048f2902ed66200b45e63a9610e026785fc3607",
+   "hf_tokenizer_sha256": "695be7802a0e4b8a81048f0ff5ebb7fc811a0ba5a6be63dbb24deb5a81096f41",
+   "fingerprint": "0xbacdb8094071bffd",
+   "canary": "native",
+   "native_passes": true,
+   "added_facts": [],
+   "expected": {
+    "plain": {
+     "file": "expected/lfm2.5-2.6b_plain.bin",
+     "sha256": "32308c79a1bf5e63f18bc9ea8d5cbeb5429062cb92a4b37a77c7cf21772f8344"
+    },
+    "nonspecial": {
+     "file": "expected/lfm2.5-2.6b_nonspecial.bin",
+     "sha256": "a5e8dcc0b91b7cbd61b78cda265b83fe8ff9042bb554e0ee99c2a89341b16570"
+    },
+    "llama_default": {
+     "file": "expected/lfm2.5-2.6b_llama_default.bin",
+     "sha256": "32308c79a1bf5e63f18bc9ea8d5cbeb5429062cb92a4b37a77c7cf21772f8344"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": [
+      "<|tool_call_start|>",
+      "<|tool_call_end|>"
+     ]
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": false,
+     "add_eos": false
+    }
+   }
+  },
+  {
+   "name": "lfm3-1.7b",
+   "pre": "lfm2",
+   "gguf": "ggml-vocab-lfm3-1.7b.gguf",
+   "gguf_sha256": "7808db4af546ed10cf3e6339539e201e64897830fedc9cf5e2cc592e4a164366",
+   "gguf_in_tree": false,
+   "hf_repo": "LiquidAI/LFM3-1.7B",
+   "hf_revision": "f72dfe953f534820b0cbbbff63b003fd2d43ced5",
+   "hf_tokenizer_sha256": "7e226e34bface23ccf6e495d157bf77186c1c30a7659880e1a8994db528c3701",
+   "fingerprint": "0xc8206539ca57b28c",
+   "canary": "native",
+   "native_passes": true,
+   "added_facts": [],
+   "expected": {
+    "plain": {
+     "file": "expected/lfm3-1.7b_plain.bin",
+     "sha256": "0563d6a18c60d507661e23e7126a47ecbdd05c1924092d4db11692c9beaacb79"
+    },
+    "nonspecial": {
+     "file": "expected/lfm3-1.7b_nonspecial.bin",
+     "sha256": "43ad8b35cd1509cfac7ebe20c752a545ae3df0c8d4eea9ab3a6e95c9e8f1b4b6"
+    },
+    "llama_default": {
+     "file": "expected/lfm3-1.7b_llama_default.bin",
+     "sha256": "0563d6a18c60d507661e23e7126a47ecbdd05c1924092d4db11692c9beaacb79"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": [
+      "<|tool_call_start|>",
+      "<|tool_call_end|>"
+     ]
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": false,
+     "add_eos": false
+    }
+   }
+  },
+  {
+   "name": "falcon-h1-0.5b-instruct",
+   "pre": "falcon-h1",
+   "gguf": "ggml-vocab-falcon-h1-0.5b-instruct.gguf",
+   "gguf_sha256": "2a387d28fb1496a87fd58d8927965cb5d8cb5747ca461dd7ceb45b359f43b1d6",
+   "gguf_in_tree": false,
+   "hf_repo": "tiiuae/Falcon-H1-0.5B-Instruct",
+   "hf_revision": "8f2587ca06bff78d8fa1adfccbe8c24d5f86b368",
+   "hf_tokenizer_sha256": "b9786a959d1ea75ae49f9faf6e8f5fd0b1d73b1ef64d35837eead54316e5f886",
+   "fingerprint": "0xf7db4c23c73e24cb",
+   "canary": "native",
+   "native_passes": false,
+   "added_facts": [],
+   "expected": {
+    "plain": {
+     "file": "expected/falcon-h1-0.5b-instruct_plain.bin",
+     "sha256": "f65c10e4310e06ec573497232909ad4572ed58dc0b018afacda7dd98cf9f8429"
+    },
+    "nonspecial": {
+     "file": "expected/falcon-h1-0.5b-instruct_nonspecial.bin",
+     "sha256": "b50773ae40c56f68dd0c05309b23219f79e5f83598ba3ed92ca7a0c2d931503f"
+    },
+    "llama_default": {
+     "file": "expected/falcon-h1-0.5b-instruct_llama_default.bin",
+     "sha256": "fd61994256b2c06cc55df36533f6f864f737808cabd1655d39bcdc50b4356466"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": []
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": true,
+     "add_eos": false
+    }
+   }
+  },
+  {
+   "name": "falcon-h1-1.5b-base",
+   "pre": "falcon-h1",
+   "gguf": "ggml-vocab-falcon-h1-1.5b-base.gguf",
+   "gguf_sha256": "0b7af6b012d645909601d8c1e8f9a741a15939127d760a12fc5b8578865a91c6",
+   "gguf_in_tree": false,
+   "hf_repo": "tiiuae/Falcon-H1-1.5B-Base",
+   "hf_revision": "06d7330266253c20784f58b0a846dc09a9d12cee",
+   "hf_tokenizer_sha256": "eb7825ecac026cc37e37c03d7e8d06d1f85c7ab8bdefabe81fc1b40f0ed7929a",
+   "fingerprint": "0x3c3fdc1ada04513f",
+   "canary": "native",
+   "native_passes": false,
+   "added_facts": [],
+   "expected": {
+    "plain": {
+     "file": "expected/falcon-h1-1.5b-base_plain.bin",
+     "sha256": "e56abb013d5057ca62fbcdfb6b57989caec6fb7cc0e13d2bda979cf85588398a"
+    },
+    "nonspecial": {
+     "file": "expected/falcon-h1-1.5b-base_nonspecial.bin",
+     "sha256": "1fcaa4fd24549ee02953b32e2f79a482093cd86e765a199f20909ab6569d1b1d"
+    },
+    "llama_default": {
+     "file": "expected/falcon-h1-1.5b-base_llama_default.bin",
+     "sha256": "b703950d35f79dda916a0594e3f99fb9cd8986812db29ed492c5628c4fd0b672"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": []
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": true,
+     "add_eos": false
+    }
+   }
+  },
+  {
+   "name": "falcon-h1-1.5b-instruct",
+   "pre": "falcon-h1",
+   "gguf": "ggml-vocab-falcon-h1-1.5b-instruct.gguf",
+   "gguf_sha256": "1c4dc0cf385c25d014c7c3091a6dbe52a3b42076130dbf18161dd711f2692a61",
+   "gguf_in_tree": false,
+   "hf_repo": "tiiuae/Falcon-H1-1.5B-Instruct",
+   "hf_revision": "80ebc50d7799a440b96c93bb6686a3924a09b0cb",
+   "hf_tokenizer_sha256": "b641f1db7e5e759ddf0b633366a8cc2d318f00d1471176a5ea0bb9449c583029",
+   "fingerprint": "0x40cb439301daaa89",
+   "canary": "native",
+   "native_passes": false,
+   "added_facts": [],
+   "expected": {
+    "plain": {
+     "file": "expected/falcon-h1-1.5b-instruct_plain.bin",
+     "sha256": "075c919595f88f2c0a9e45114981e89842e76358fe687e37eca23c29db88d50c"
+    },
+    "nonspecial": {
+     "file": "expected/falcon-h1-1.5b-instruct_nonspecial.bin",
+     "sha256": "1fcaa4fd24549ee02953b32e2f79a482093cd86e765a199f20909ab6569d1b1d"
+    },
+    "llama_default": {
+     "file": "expected/falcon-h1-1.5b-instruct_llama_default.bin",
+     "sha256": "58751056df8f8424740775e425639d9452ef77fb8acc5ed06c3e1dbbf3a12919"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": []
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": true,
+     "add_eos": false
+    }
+   }
+  },
+  {
+   "name": "falcon-h1-7b-base",
+   "pre": "falcon-h1",
+   "gguf": "ggml-vocab-falcon-h1-7b-base.gguf",
+   "gguf_sha256": "650956b95992d5a0eb6fb4778e5b6adc3df464e2c7012429eb59b4272ef4b1d3",
+   "gguf_in_tree": false,
+   "hf_repo": "tiiuae/Falcon-H1-7B-Base",
+   "hf_revision": "c9a4cbb95c01b1ede39f69eda083d03d8903b8f0",
+   "hf_tokenizer_sha256": "ba1e244757786a6f16c4fbc449229fcf314b70cb1f6f6d4c25ba1fc42c014d0d",
+   "fingerprint": "0xfc593c57ba929c29",
+   "canary": "native",
+   "native_passes": false,
+   "added_facts": [],
+   "expected": {
+    "plain": {
+     "file": "expected/falcon-h1-7b-base_plain.bin",
+     "sha256": "ff6dd5d9abf43764702c5c24ab23d1718141b3c5b5b7a9cf8557265b2da94c67"
+    },
+    "nonspecial": {
+     "file": "expected/falcon-h1-7b-base_nonspecial.bin",
+     "sha256": "389b66deec38010bfbfb16fa1c9790f3b1327b4e645da767265d0c9f08a3f038"
+    },
+    "llama_default": {
+     "file": "expected/falcon-h1-7b-base_llama_default.bin",
+     "sha256": "f279d52477285565b933daa9f131e94056ed2745ff9e583c94f01823668fa1c2"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": []
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": true,
+     "add_eos": false
+    }
+   }
+  },
+  {
+   "name": "falcon-h1-7b-instruct",
+   "pre": "falcon-h1",
+   "gguf": "ggml-vocab-falcon-h1-7b-instruct.gguf",
+   "gguf_sha256": "39fe9d4657fbd96e41745de08e6ea3147b05a128a29be20d7ce73a4f99a3ef66",
+   "gguf_in_tree": false,
+   "hf_repo": "tiiuae/Falcon-H1-7B-Instruct",
+   "hf_revision": "41e72f27effbab80cd45b6e884688452253a3686",
+   "hf_tokenizer_sha256": "51922642a37b5aa79b25e7f9fa119c3c272ab580cd14acb3df165e5b80ed33c6",
+   "fingerprint": "0x5d7085ace010c0f5",
+   "canary": "native",
+   "native_passes": false,
+   "added_facts": [],
+   "expected": {
+    "plain": {
+     "file": "expected/falcon-h1-7b-instruct_plain.bin",
+     "sha256": "4556f0e4f61d5fbe727b55daf3500b951c4dc60b2d234a5b3e0ffba8757afec7"
+    },
+    "nonspecial": {
+     "file": "expected/falcon-h1-7b-instruct_nonspecial.bin",
+     "sha256": "389b66deec38010bfbfb16fa1c9790f3b1327b4e645da767265d0c9f08a3f038"
+    },
+    "llama_default": {
+     "file": "expected/falcon-h1-7b-instruct_llama_default.bin",
+     "sha256": "253db124eb4bfe4d669d360df42b62cddd6e1aa1050fd328e64cc5037b901657"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": []
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": true,
+     "add_eos": false
+    }
+   }
+  },
+  {
+   "name": "falcon-h1-34b-base",
+   "pre": "falcon-h1",
+   "gguf": "ggml-vocab-falcon-h1-34b-base.gguf",
+   "gguf_sha256": "d3375dda530c85856f86ddad9e48c0fd6bb3e784e43ff62950e4c56fe84acd42",
+   "gguf_in_tree": false,
+   "hf_repo": "tiiuae/Falcon-H1-34B-Base",
+   "hf_revision": "db4eb5f380b8a94f2842ba5cc1b49095a244509d",
+   "hf_tokenizer_sha256": "6dd63135f7f6dd9ee000e553640f9a50977d1dd7d3a8a9977ed7d25151a687f9",
+   "fingerprint": "0x7347e780311b74bb",
+   "canary": "native",
+   "native_passes": false,
+   "added_facts": [],
+   "expected": {
+    "plain": {
+     "file": "expected/falcon-h1-34b-base_plain.bin",
+     "sha256": "9e9394cb5bf1f3fea10b9c12de091f922757f5d0ac26a6704cf53fb521dc5d00"
+    },
+    "nonspecial": {
+     "file": "expected/falcon-h1-34b-base_nonspecial.bin",
+     "sha256": "5bd1b7dde3bcad9b51c6d0c93d2da839b628b1630e0e56553fbfdd0cdff1c439"
+    },
+    "llama_default": {
+     "file": "expected/falcon-h1-34b-base_llama_default.bin",
+     "sha256": "867a627ba84123a2f838cc27f0ecd892e5c342ed091df0b85899313423387f61"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": []
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": true,
+     "add_eos": false
+    }
+   }
+  },
+  {
+   "name": "falcon-h1-34b-instruct",
+   "pre": "falcon-h1",
+   "gguf": "ggml-vocab-falcon-h1-34b-instruct.gguf",
+   "gguf_sha256": "374a8ae106e30337a9a973423c8dd3242b874e5448e39d384e2d3aad3b5328b9",
+   "gguf_in_tree": false,
+   "hf_repo": "tiiuae/Falcon-H1-34B-Instruct",
+   "hf_revision": "6e6890e26cba1f58b1e6ee70d654ddf054f9fce8",
+   "hf_tokenizer_sha256": "3773232503e494688ed696239e23b10ce36425290350d07b9e1067f9d6fbbab7",
+   "fingerprint": "0xf310b11017508903",
+   "canary": "native",
+   "native_passes": false,
+   "added_facts": [],
+   "expected": {
+    "plain": {
+     "file": "expected/falcon-h1-34b-instruct_plain.bin",
+     "sha256": "512af6740f7146f0b3af1eaf832bdbd4a67c3a95af73c575e027fad42c9bdf54"
+    },
+    "nonspecial": {
+     "file": "expected/falcon-h1-34b-instruct_nonspecial.bin",
+     "sha256": "5bd1b7dde3bcad9b51c6d0c93d2da839b628b1630e0e56553fbfdd0cdff1c439"
+    },
+    "llama_default": {
+     "file": "expected/falcon-h1-34b-instruct_llama_default.bin",
+     "sha256": "2f249fe8df2bacdcba46ffc7bc6a458277e623a6729be0b7413a00eed6e0c759"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": []
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": true,
+     "add_eos": false
+    }
+   }
+  },
+  {
+   "name": "falcon-h1r-7b",
+   "pre": "falcon-h1",
+   "gguf": "ggml-vocab-falcon-h1r-7b.gguf",
+   "gguf_sha256": "e7f87c2330e78d59c7d34163a4ca9f1139bf0577db1f3fbeb23b9da91191c758",
+   "gguf_in_tree": false,
+   "hf_repo": "tiiuae/Falcon-H1R-7B",
+   "hf_revision": "a6f74bf181389908efd6970878d7ee2b42f5d417",
+   "hf_tokenizer_sha256": "a1a906251e685c2ff1fbb0ab2e36d9d1b276e6283a7a9a3e721c5b1923c017c0",
+   "fingerprint": "0x001d78f02760591d",
+   "canary": "native",
+   "native_passes": false,
+   "added_facts": [],
+   "expected": {
+    "plain": {
+     "file": "expected/falcon-h1r-7b_plain.bin",
+     "sha256": "a782816e9364a52d7da00fafe19285a5e67db1080c2eabe6cedfe07bbbb72e22"
+    },
+    "nonspecial": {
+     "file": "expected/falcon-h1r-7b_nonspecial.bin",
+     "sha256": "03f2789bc7dc49d44158da6cf4d49aaf150f6072f35739b15904298badc4f540"
+    },
+    "llama_default": {
+     "file": "expected/falcon-h1r-7b_llama_default.bin",
+     "sha256": "85f90be28ea8324da5663c9b0c21191c6c9e7382e3e704655dc0029faa45740f"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": []
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": true,
+     "add_eos": false
+    }
+   }
+  },
+  {
+   "name": "falcon-h1-tiny-90m-instruct",
+   "pre": "falcon-h1",
+   "gguf": "ggml-vocab-falcon-h1-tiny-90m-instruct.gguf",
+   "gguf_sha256": "51106816ec52b2d93f62f19e3aa3172e10da0af9f5d0923652fe683903afdc13",
+   "gguf_in_tree": false,
+   "hf_repo": "tiiuae/Falcon-H1-Tiny-90M-Instruct",
+   "hf_revision": "e6389502a0b12cd8da894b395ba5bf7436873b16",
+   "hf_tokenizer_sha256": "7f4447f316d59461f0e642b4d01c2413bdfad5def8fe20178a937f35b2eb804a",
+   "fingerprint": "0x5587581fd5238ed7",
+   "canary": "native",
+   "native_passes": false,
+   "added_facts": [],
+   "expected": {
+    "plain": {
+     "file": "expected/falcon-h1-tiny-90m-instruct_plain.bin",
+     "sha256": "5e49286b090a4be2e65442a4fd718d718976d2a79d349f7665093bb5e507dc44"
+    },
+    "nonspecial": {
+     "file": "expected/falcon-h1-tiny-90m-instruct_nonspecial.bin",
+     "sha256": "b50773ae40c56f68dd0c05309b23219f79e5f83598ba3ed92ca7a0c2d931503f"
+    },
+    "llama_default": {
+     "file": "expected/falcon-h1-tiny-90m-instruct_llama_default.bin",
+     "sha256": "96de2d6b256adfab174108c2c8698617537909d8c1411da03c6d25bd2ecc3708"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": []
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": true,
+     "add_eos": false
+    }
+   }
+  },
+  {
+   "name": "a.x-4.0",
+   "pre": "a.x-4.0",
+   "gguf": "ggml-vocab-a.x-4.0.gguf",
+   "gguf_sha256": "3356fff95bca265438ba991679d1ca72b00e04ccc749b2326db7bf44c37082e9",
+   "gguf_in_tree": false,
+   "hf_repo": "skt/A.X-4.0",
+   "hf_revision": "fe9e3242a946f1a1f65ecbd7c67d8c2825b16ed3",
+   "hf_tokenizer_sha256": "122c8f51d1c0987c5e986b38cdb94739490f9b5e1652b27078f70e9691b213ea",
+   "fingerprint": "0xf835f37265766c1c",
+   "canary": "native",
+   "native_passes": true,
+   "added_facts": [],
+   "expected": {
+    "plain": {
+     "file": "expected/a.x-4.0_plain.bin",
+     "sha256": "aacdf64d9667199c5667e69cd4f5c00e78b6af99d01a42e61bdd0390b0498162"
+    },
+    "nonspecial": {
+     "file": "expected/a.x-4.0_nonspecial.bin",
+     "sha256": "01c01d85612cd7320ae19c551299a6e9dc567775a52c429a9b0c0368c4ed087a"
+    },
+    "llama_default": {
+     "file": "expected/a.x-4.0_llama_default.bin",
+     "sha256": "aacdf64d9667199c5667e69cd4f5c00e78b6af99d01a42e61bdd0390b0498162"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": []
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": false,
+     "add_eos": false
+    }
+   }
+  },
+  {
+   "name": "llada-moe",
+   "pre": "llada-moe",
+   "gguf": "ggml-vocab-llada-moe.gguf",
+   "gguf_sha256": "2a226edda4425145275b84f5bb97292591e782d78e0b44cd3debe172d4db9c36",
+   "gguf_in_tree": false,
+   "hf_repo": "inclusionAI/LLaDA-MoE-7B-A1B-Instruct",
+   "hf_revision": "783d3467f108d28ac0a78d3e41af16ab05cabd8d",
+   "hf_tokenizer_sha256": "4dd5931b0a63e3f61cfc1bcde132cd0c314de2f8a011ac9dbf2ff5efc40d0cbd",
+   "fingerprint": "0xe0ffff37e8fb28db",
+   "canary": "native",
+   "native_passes": false,
+   "added_facts": [],
+   "expected": {
+    "plain": {
+     "file": "expected/llada-moe_plain.bin",
+     "sha256": "a905265def3c8c6db3f3ada4bb2ff4288d7326947e91970b8d7349b22ad73333"
+    },
+    "nonspecial": {
+     "file": "expected/llada-moe_nonspecial.bin",
+     "sha256": "f3a42c26ccaefe508c457488a9f05c4a16b0b02d4c357cf27bb471e3c8430215"
+    },
+    "llama_default": {
+     "file": "expected/llada-moe_llama_default.bin",
+     "sha256": "a905265def3c8c6db3f3ada4bb2ff4288d7326947e91970b8d7349b22ad73333"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": []
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": false,
+     "add_eos": false
+    }
+   }
+  },
+  {
+   "name": "llada-moe-bailingmoe2",
+   "pre": "bailingmoe2",
+   "gguf": "ggml-vocab-llada-moe-bailingmoe2.gguf",
+   "gguf_sha256": "b34a95c7f305525104816a52911999a5970f8bb1b3fdebd5f2415379e66930a4",
+   "gguf_in_tree": false,
+   "hf_repo": "inclusionAI/LLaDA-MoE-7B-A1B-Instruct",
+   "hf_revision": "783d3467f108d28ac0a78d3e41af16ab05cabd8d",
+   "hf_tokenizer_sha256": "4dd5931b0a63e3f61cfc1bcde132cd0c314de2f8a011ac9dbf2ff5efc40d0cbd",
+   "fingerprint": "0xad30a7bcb5134098",
+   "canary": "native",
+   "native_passes": false,
+   "added_facts": [],
+   "expected": {
+    "plain": {
+     "file": "expected/llada-moe-bailingmoe2_plain.bin",
+     "sha256": "a905265def3c8c6db3f3ada4bb2ff4288d7326947e91970b8d7349b22ad73333"
+    },
+    "nonspecial": {
+     "file": "expected/llada-moe-bailingmoe2_nonspecial.bin",
+     "sha256": "f3a42c26ccaefe508c457488a9f05c4a16b0b02d4c357cf27bb471e3c8430215"
+    },
+    "llama_default": {
+     "file": "expected/llada-moe-bailingmoe2_llama_default.bin",
+     "sha256": "a905265def3c8c6db3f3ada4bb2ff4288d7326947e91970b8d7349b22ad73333"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": []
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": false,
+     "add_eos": false
+    }
+   }
+  },
+  {
+   "name": "llama-v3",
+   "pre": "llama-v3",
+   "gguf": "ggml-vocab-llama-v3.gguf",
+   "gguf_sha256": "7ba1c6ae2c15f3f4b870d235f4ec47e12687cef2434f6fa0d6fcb18b64d75d39",
+   "gguf_in_tree": false,
+   "hf_repo": "NousResearch/Meta-Llama-3-8B",
+   "hf_revision": "315b20096dc791d381d514deb5f8bd9c8d6d3061",
+   "hf_tokenizer_sha256": "e134af98b985517b4f068e3755ae90d4e9cd2d45d328325dc503f1c6b2d06cc7",
+   "fingerprint": "0x8974746f871b1ec6",
+   "canary": "native",
+   "native_passes": true,
+   "added_facts": [],
+   "expected": {
+    "plain": {
+     "file": "expected/llama-v3_plain.bin",
+     "sha256": "bbfff6b9b799555d802e4d5324d6468c76f5aa198367e36e6f30b9e94ca4483b"
+    },
+    "nonspecial": {
+     "file": "expected/llama-v3_nonspecial.bin",
+     "sha256": "e471f2ef3861a698e2b2b85ea0e27a833cb06677c524541f408861638f08c1d7"
+    },
+    "llama_default": {
+     "file": "expected/llama-v3_llama_default.bin",
+     "sha256": "16328c584e43dab18b65d585b0dffb8ffdcc5846d8ed6f513ec17a242d14345c"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": []
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": true,
+     "add_eos": false
+    }
+   }
+  },
+  {
+   "name": "llama3-alias",
+   "pre": "llama3",
+   "gguf": "ggml-vocab-llama3-alias.gguf",
+   "gguf_sha256": "97496908e84b576e3e0a9129184638ee4e2ea2841658aeee2b7d6e00381621ec",
+   "gguf_in_tree": false,
+   "hf_repo": "NousResearch/Meta-Llama-3-8B",
+   "hf_revision": "315b20096dc791d381d514deb5f8bd9c8d6d3061",
+   "hf_tokenizer_sha256": "e134af98b985517b4f068e3755ae90d4e9cd2d45d328325dc503f1c6b2d06cc7",
+   "fingerprint": "0x65d954d656c1655f",
+   "canary": "native",
+   "native_passes": true,
+   "added_facts": [],
+   "expected": {
+    "plain": {
+     "file": "expected/llama3-alias_plain.bin",
+     "sha256": "bbfff6b9b799555d802e4d5324d6468c76f5aa198367e36e6f30b9e94ca4483b"
+    },
+    "nonspecial": {
+     "file": "expected/llama3-alias_nonspecial.bin",
+     "sha256": "e471f2ef3861a698e2b2b85ea0e27a833cb06677c524541f408861638f08c1d7"
+    },
+    "llama_default": {
+     "file": "expected/llama3-alias_llama_default.bin",
+     "sha256": "16328c584e43dab18b65d585b0dffb8ffdcc5846d8ed6f513ec17a242d14345c"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": []
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": true,
+     "add_eos": false
+    }
+   }
+  },
+  {
+   "name": "llama3-no-pre",
+   "pre": "",
+   "gguf": "ggml-vocab-llama3-no-pre.gguf",
+   "gguf_sha256": "309c8ea802c4b929651f96f8b8da16d9d101c17ea86227ece264ad719dea6c36",
+   "gguf_in_tree": false,
+   "hf_repo": "NousResearch/Meta-Llama-3-8B",
+   "hf_revision": "315b20096dc791d381d514deb5f8bd9c8d6d3061",
+   "hf_tokenizer_sha256": "e134af98b985517b4f068e3755ae90d4e9cd2d45d328325dc503f1c6b2d06cc7",
+   "fingerprint": "0xcf40d237bf328a11",
+   "canary": "golden",
+   "native_passes": false,
+   "added_facts": [],
+   "expected": {
+    "plain": {
+     "file": "expected/llama3-no-pre_plain.bin",
+     "sha256": "bbfff6b9b799555d802e4d5324d6468c76f5aa198367e36e6f30b9e94ca4483b"
+    },
+    "nonspecial": {
+     "file": "expected/llama3-no-pre_nonspecial.bin",
+     "sha256": "e471f2ef3861a698e2b2b85ea0e27a833cb06677c524541f408861638f08c1d7"
+    },
+    "llama_default": {
+     "file": "expected/llama3-no-pre_llama_default.bin",
+     "sha256": "16328c584e43dab18b65d585b0dffb8ffdcc5846d8ed6f513ec17a242d14345c"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": []
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": true,
+     "add_eos": false
+    }
+   }
+  },
+  {
+   "name": "exaone",
+   "pre": "exaone",
+   "gguf": "ggml-vocab-exaone.gguf",
+   "gguf_sha256": "bb0032857b2d81560155464e8cb8a0c4ab78b952f550a9d237d4e0872e54440a",
+   "gguf_in_tree": false,
+   "hf_repo": "LGAI-EXAONE/EXAONE-3.5-7.8B-Instruct",
+   "hf_revision": "553ea250b9a5317231459279d5847d6cf955b9aa",
+   "hf_tokenizer_sha256": "7c7507fef57dd4daa4c37103fa656a793748e4cbceb03f808ef292d0324aab10",
+   "fingerprint": "0x7e7705721861ee29",
+   "canary": "native",
+   "native_passes": false,
+   "added_facts": [],
+   "expected": {
+    "plain": {
+     "file": "expected/exaone_plain.bin",
+     "sha256": "6982ddb49013b840848d2244ca90c32442937eadbc64c224deeecef7209d72cb"
+    },
+    "nonspecial": {
+     "file": "expected/exaone_nonspecial.bin",
+     "sha256": "9796d43e7e1699344ae86cd0e85bc9dd8dd53e5c5199d0f58fd5b452442627c3"
+    },
+    "llama_default": {
+     "file": "expected/exaone_llama_default.bin",
+     "sha256": "6982ddb49013b840848d2244ca90c32442937eadbc64c224deeecef7209d72cb"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": []
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": false,
+     "add_eos": false
+    }
+   }
+  },
+  {
+   "name": "jais",
+   "pre": "jais",
+   "gguf": "ggml-vocab-jais.gguf",
+   "gguf_sha256": "7262cf080b95982163b9ab566cba0577e9fbf0f54452f83275a8a204fe496158",
+   "gguf_in_tree": false,
+   "hf_repo": "ElmehdiSMILI/jais-13b",
+   "hf_revision": "8ae731bd5c5ab12ef6475f03c37c59ee63247930",
+   "hf_tokenizer_sha256": "0cb856e46b8f66f723d634fefba242eadd8d0fb87bbb1a1a00d6653081047ddf",
+   "fingerprint": "0x32952e3dd930ee14",
+   "canary": "native",
+   "native_passes": true,
+   "added_facts": [],
+   "expected": {
+    "plain": {
+     "file": "expected/jais_plain.bin",
+     "sha256": "3094a484628dc50189346667ab2f24f0bcc62b7aa17f37d6cb196adbfb7cf53e"
+    },
+    "nonspecial": {
+     "file": "expected/jais_nonspecial.bin",
+     "sha256": "0783f6d604eea199defd5f0fc85d61187e320dd2294aeb46a08c1f71cbe94386"
+    },
+    "llama_default": {
+     "file": "expected/jais_llama_default.bin",
+     "sha256": "3094a484628dc50189346667ab2f24f0bcc62b7aa17f37d6cb196adbfb7cf53e"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": []
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": false,
+     "add_eos": false
+    }
+   }
+  },
+  {
+   "name": "dbrx",
+   "pre": "dbrx",
+   "gguf": "ggml-vocab-dbrx.gguf",
+   "gguf_sha256": "37c41a3666d611d497580cd40cfeafebef3602f8df261b71d4acf71cf4cd39fa",
+   "gguf_in_tree": false,
+   "hf_repo": "yujiepan/dbrx-tiny-random",
+   "hf_revision": "074f4c96afe9d47bc9004fd06cee7aa3691559e0",
+   "hf_tokenizer_sha256": "f82e166e546012c088426375eb10c6f1bf7c9ad04c2d1e7badefdd54fbf47c76",
+   "fingerprint": "0xd3a9d4b5640d6a57",
+   "canary": "native",
+   "native_passes": true,
+   "added_facts": [],
+   "expected": {
+    "plain": {
+     "file": "expected/dbrx_plain.bin",
+     "sha256": "75e67d2c63c1cf9299a859ca2a357494983f9050cb49d309fa45f6720d345301"
+    },
+    "nonspecial": {
+     "file": "expected/dbrx_nonspecial.bin",
+     "sha256": "dd8611a9f78d56e53388083ba1b10914a258a7e499a1d6b38889207d02d08052"
+    },
+    "llama_default": {
+     "file": "expected/dbrx_llama_default.bin",
+     "sha256": "75e67d2c63c1cf9299a859ca2a357494983f9050cb49d309fa45f6720d345301"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": []
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": false,
+     "add_eos": false
+    }
+   }
+  },
+  {
+   "name": "stablelm2",
+   "pre": "stablelm2",
+   "gguf": "ggml-vocab-stablelm2.gguf",
+   "gguf_sha256": "cb43eba2cb379735ad6301b16b4b491ccbb33b0eaf946ed0bc5ed9a3afb25f24",
+   "gguf_in_tree": false,
+   "hf_repo": "stabilityai/stablelm-2-zephyr-1_6b",
+   "hf_revision": "2f275b1127d59fc31e4f7c7426d528768ada9ea4",
+   "hf_tokenizer_sha256": "4ce5f0768574d7224669ee2192ce9b45394b64df3d6e7ea7e36f8ee2d3a9d6d8",
+   "fingerprint": "0x59e4611184439553",
+   "canary": "native",
+   "native_passes": true,
+   "added_facts": [],
+   "expected": {
+    "plain": {
+     "file": "expected/stablelm2_plain.bin",
+     "sha256": "736f381a089ef661aa31f8d4f215bdd5ffb7f4e77d9692e728c95844e04b382a"
+    },
+    "nonspecial": {
+     "file": "expected/stablelm2_nonspecial.bin",
+     "sha256": "5d86cc5b6eb5bc96069613af5f667a6bcd914f69bb504debcffaaa616f0ef310"
+    },
+    "llama_default": {
+     "file": "expected/stablelm2_llama_default.bin",
+     "sha256": "736f381a089ef661aa31f8d4f215bdd5ffb7f4e77d9692e728c95844e04b382a"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": []
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": false,
+     "add_eos": false
+    }
+   }
+  },
+  {
+   "name": "bilge",
+   "pre": "bilge",
+   "gguf": "ggml-vocab-bilge.gguf",
+   "gguf_sha256": "4b9b496a9f1f17ea34930ff9b28f2ba9842f5965cbe81f5499185252f71bbe48",
+   "gguf_in_tree": false,
+   "hf_repo": "merterbak/Kivilcim-Bilge-9B-Instruct-TR",
+   "hf_revision": "bcabaa8f07a571d4229fd1db12691cab31740a38",
+   "hf_tokenizer_sha256": "a4dec2a3a50d29eadfda1e2a9ccf2d346dc91064045b0658662e97b4cd106ef1",
+   "fingerprint": "0x8b65d12413ac47ea",
+   "canary": "native",
+   "native_passes": true,
+   "added_facts": [],
+   "expected": {
+    "plain": {
+     "file": "expected/bilge_plain.bin",
+     "sha256": "5a83b285cbd189f2a5ec5bcf4dc368d90f7b05dcf00b3db880d22923a9c727c9"
+    },
+    "nonspecial": {
+     "file": "expected/bilge_nonspecial.bin",
+     "sha256": "72e0a8ee6756cb0dae9695a58ff9d4f16bbc8012ae234a4b0f112eeaa2bcb359"
+    },
+    "llama_default": {
+     "file": "expected/bilge_llama_default.bin",
+     "sha256": "0a1ca43d9dd1286f502c18f413480d3c9066f41529a2d3171cb8b46569e6f7fb"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": []
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": true,
+     "add_eos": false
+    }
+   }
+  },
+  {
+   "name": "bilge-llama-bpe",
+   "pre": "llama-bpe",
+   "gguf": "ggml-vocab-bilge-llama-bpe.gguf",
+   "gguf_sha256": "c1055233bc7e9e4ff9b4ba6c3c07104d03526af9e808a5d309c8a27b46bfc34c",
+   "gguf_in_tree": false,
+   "hf_repo": "merterbak/Kivilcim-Bilge-9B-Instruct-TR",
+   "hf_revision": "bcabaa8f07a571d4229fd1db12691cab31740a38",
+   "hf_tokenizer_sha256": "a4dec2a3a50d29eadfda1e2a9ccf2d346dc91064045b0658662e97b4cd106ef1",
+   "fingerprint": "0x0e3c51ad2dc087f0",
+   "canary": "native",
+   "native_passes": false,
+   "added_facts": [],
+   "expected": {
+    "plain": {
+     "file": "expected/bilge-llama-bpe_plain.bin",
+     "sha256": "5a83b285cbd189f2a5ec5bcf4dc368d90f7b05dcf00b3db880d22923a9c727c9"
+    },
+    "nonspecial": {
+     "file": "expected/bilge-llama-bpe_nonspecial.bin",
+     "sha256": "72e0a8ee6756cb0dae9695a58ff9d4f16bbc8012ae234a4b0f112eeaa2bcb359"
+    },
+    "llama_default": {
+     "file": "expected/bilge-llama-bpe_llama_default.bin",
+     "sha256": "0a1ca43d9dd1286f502c18f413480d3c9066f41529a2d3171cb8b46569e6f7fb"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": []
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": true,
+     "add_eos": false
+    }
+   }
+  },
+  {
+   "name": "chameleon",
+   "pre": "chameleon",
+   "gguf": "ggml-vocab-chameleon.gguf",
+   "gguf_sha256": "777deec2b7e7e0351f3bccb0ef1c96f3d41c5fcffa1c01694289c28457115fa6",
+   "gguf_in_tree": false,
+   "hf_repo": "NewEden-Forge/chameleon-7b",
+   "hf_revision": "c3755e6aa8a3bc1715e3795b56482d819e71f562",
+   "hf_tokenizer_sha256": "b7b56bbd14f47aeab7561966629ed22d5d027441c99b05240a6120f97ee8dab3",
+   "fingerprint": "0xcc06a672de012578",
+   "canary": "native",
+   "native_passes": true,
+   "added_facts": [],
+   "expected": {
+    "plain": {
+     "file": "expected/chameleon_plain.bin",
+     "sha256": "db32357935c27aa8a9ca771ce050fa7aca098d87a2c782cfef79f9789e9d0394"
+    },
+    "nonspecial": {
+     "file": "expected/chameleon_nonspecial.bin",
+     "sha256": "25f78842fb501b8a7a92b799f8615bbd242d18c5648c86ef3161eeab79cad3dd"
+    },
+    "llama_default": {
+     "file": "expected/chameleon_llama_default.bin",
+     "sha256": "8c9f277f37d36896f54a126c5158fc13a42557e25d097088e3898ad86d195340"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": []
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": true,
+     "add_eos": false
+    }
+   }
+  },
+  {
+   "name": "tiny_aya",
+   "pre": "tiny_aya",
+   "gguf": "ggml-vocab-tiny_aya.gguf",
+   "gguf_sha256": "51c7c6593d27f49312879ffab0f089adefc2cd2bc4cf2276d3b6ab711a2226ff",
+   "gguf_in_tree": false,
+   "hf_repo": "itssaharsh/relapse-tiny-aya-base-unlearn-bio",
+   "hf_revision": "bf951b837512645ec9244202040bb9eff410e0f3",
+   "hf_tokenizer_sha256": "8f21f6c4f761c192f486ea2c5b06b62b3ef30819b33dc105bdf8b26c8e7974f6",
+   "fingerprint": "0xceefcfc3a082ade7",
+   "canary": "native",
+   "native_passes": false,
+   "added_facts": [],
+   "expected": {
+    "plain": {
+     "file": "expected/tiny_aya_plain.bin",
+     "sha256": "6eb5c1199abc90d5d547527dccfab1f16cbb2f9f1337a14a048d4690fa2badc5"
+    },
+    "nonspecial": {
+     "file": "expected/tiny_aya_nonspecial.bin",
+     "sha256": "9483ba4f4dad2ccefbaa32ef7dbe3b57a15fd3d502f8abae0464792ead3e0c06"
+    },
+    "llama_default": {
+     "file": "expected/tiny_aya_llama_default.bin",
+     "sha256": "ccb8862b63b6e703773b435e891e33b719d535ade8ee8b5e483dd794fb2552cd"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": []
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": true,
+     "add_eos": false
+    }
+   }
+  },
+  {
+   "name": "jina-de",
+   "pre": "jina-de",
+   "gguf": "ggml-vocab-jina-de.gguf",
+   "gguf_sha256": "7e2c043f0b15bf22fcf21446a5f8a3af853028424cb03d8b393d2c1c9ad42a15",
+   "gguf_in_tree": false,
+   "hf_repo": "jinaai/jina-embeddings-v2-base-de",
+   "hf_revision": "3f9eede875721714945b6a99a3198299243cf2be",
+   "hf_tokenizer_sha256": "376c53a06d6911569afc19f584002a11dbcd6b871afb6d96b8600eb3c4e7e7a7",
+   "fingerprint": "0xe5c9bb8daffb48b3",
+   "canary": "golden",
+   "native_passes": false,
+   "added_facts": [
+    [
+     "<mask>",
+     "l"
+    ]
+   ],
+   "expected": {
+    "plain": {
+     "file": "expected/jina-de_plain.bin",
+     "sha256": "3f0ae2e9235f42d47364ffe39b4a7c90b6937cc0389e573d89e3187436344c80"
+    },
+    "nonspecial": {
+     "file": "expected/jina-de_nonspecial.bin",
+     "sha256": "51f22fc08f0b50b67e8e04630b6b23e14c40952177cb57a043ffbb6b48c0dae3"
+    },
+    "llama_default": {
+     "file": "expected/jina-de_llama_default.bin",
+     "sha256": "fff96a67efd82b709ec6ef3947b5a30018588598854f83aee7f0f211f13f8c5a"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": []
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": true,
+     "add_eos": true
+    }
+   }
+  },
+  {
+   "name": "jina-es",
+   "pre": "jina-es",
+   "gguf": "ggml-vocab-jina-es.gguf",
+   "gguf_sha256": "949da727e2ce78acfba4924a50e9ee6b9af725aa598df832881dfb824b773f60",
+   "gguf_in_tree": false,
+   "hf_repo": "jinaai/jina-embeddings-v2-base-es",
+   "hf_revision": "8e2d780d8fd38f81ca9123ee28e4c5a968aaf21e",
+   "hf_tokenizer_sha256": "5cd8fa360a99a895a4afce83d98131bb74ec2e957ed238f6cdd6107358ca25dc",
+   "fingerprint": "0x51d7d4ea57210766",
+   "canary": "golden",
+   "native_passes": false,
+   "added_facts": [
+    [
+     "<mask>",
+     "l"
+    ]
+   ],
+   "expected": {
+    "plain": {
+     "file": "expected/jina-es_plain.bin",
+     "sha256": "1c5765e4a340e6015945c42b34a635cb1afc17f04018a20f5e945c4ab70509d1"
+    },
+    "nonspecial": {
+     "file": "expected/jina-es_nonspecial.bin",
+     "sha256": "0a758ae37ad4338768f22a91269e084da4f7e22cde95b4d4d27da00187268d60"
+    },
+    "llama_default": {
+     "file": "expected/jina-es_llama_default.bin",
+     "sha256": "bed84c612c8adc7a980d83b381dac71f00007797e1356d15855ffa8fdf2ba6c1"
+    }
+   },
+   "rules": {
+    "nonspecial": {
+     "rule": "R2-gguf-special-labels",
+     "flips_special_on": []
+    },
+    "llama_default": {
+     "rule": "R1-llama-bos-eos",
+     "add_bos": true,
+     "add_eos": true
+    }
+   }
+  }
+ ]
+}

@@ -134,6 +134,9 @@ files, checked in CI against every file that differs from upstream.
 - [toks](https://github.com/actual-computer/toks) is vendored under `vendor/toks` (Apache-2.0). It serves the
   vocabularies it reproduces exactly against Hugging Face tokenizers, checked at load; everything else uses the
   native tokenizer.
+- toks is built with its NEON or AVX2 kernels on Linux, macOS (universal builds included) and Windows x86-64; an
+  MSVC build needs `clang-cl` to assemble them. Other targets get its portable C build at about half the speed.
+  The configure log (`toks: compiled tier = ...`) and the load log (`tokenizer backend = ...`) name the tier.
 - `convert_hf_to_gguf.py` embeds the model's `tokenizer.json` in the GGUF (`tokenizer.huggingface.json`;
   `--no-tokenizer-json` leaves it out), and a GGUF that carries it is tokenized by toks from that file with no
   per-model code: BPE, WordPiece and Unigram vocabularies, after the loader has checked the file against the GGUF's
