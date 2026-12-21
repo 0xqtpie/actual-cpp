@@ -47,7 +47,10 @@ jobs:
             # (no simdgroup matrix multiply, no tensor API), so the tests that drive those kernels cannot
             # run here: test-backend-ops-metal-*, test-metal-*, test-kv-seq-blocks-auto and
             # test-ssm-beta-alpha-cat. They run on Apple silicon hardware before every release.
-            ctest_exclude: '^(test-tokenizers-ggml-vocabs|test-llama-context|test-speculative-rejection-sampling|test-qwen4exp-mtp-metal|test-backend-ops-metal-.*|test-metal-.*|test-kv-seq-blocks-auto|test-ssm-beta-alpha-cat)$'
+            # test-mtmd-model runs every multimodal projector on each backend with random weights. On the
+            # paravirtual device it does not finish inside the 900 s test limit (three runs in a row); on Apple
+            # silicon hardware it passes (98 cases) and runs there with the tests above.
+            ctest_exclude: '^(test-tokenizers-ggml-vocabs|test-llama-context|test-speculative-rejection-sampling|test-qwen4exp-mtp-metal|test-backend-ops-metal-.*|test-metal-.*|test-kv-seq-blocks-auto|test-ssm-beta-alpha-cat|test-mtmd-model)$'
           - name: windows-x64-cpu
             os: windows-2025
             cmake_args: -DGGML_NATIVE=OFF -DLLAMA_CURL=OFF

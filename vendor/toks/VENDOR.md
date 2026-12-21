@@ -4,7 +4,7 @@ toks is Actual Computer's tokenizer: given a model's Hugging Face `tokenizer.jso
 Hugging Face tokenizers returns, from a C library with hand-written NEON and AVX2 kernels.
 
 - Upstream: https://github.com/actual-computer/toks
-- Version: **0.4.1**, tag `v0.4.1`, commit `c96937305315722fdae146c4f075d8f018d63a59`.
+- Version: **0.4.2**, tag `v0.4.2`, commit `aceb2e496a30d2f72d022d50e398ead12523c704`.
 - Copied, unmodified: `CMakeLists.txt`, `include/toks.h`, `src/asm`, `src/core`, `src/gen`, `src/par`,
   `src/platform`, `LICENSE` and `THIRD_PARTY_NOTICES.md` (Unicode License v3 for the `src/gen` tables).
 - Not copied: toks's image library (`include/toks_img.h`, `src/img`), which nothing here uses and
@@ -39,7 +39,7 @@ A slow configuration cannot hide:
 - The configure log has one line `toks: compiled tier = ...`: `asm kernels (...)`, or `PORTABLE C, scalar only`
   with the reason, and a warning when the target has kernels and the build left them out.
   `-DTOKS_PORTABLE=OFF` turns that case into a configure error; `-DTOKS_PORTABLE=ON` asks for the portable build.
-- The load log names the tier bound on the machine it runs on: `tokenizer backend = toks 0.4.1 (avx2 kernels, ...)`,
+- The load log names the tier bound on the machine it runs on: `tokenizer backend = toks 0.4.2 (avx2 kernels, ...)`,
   or `(scalar: SLOW, <reason>, ...)`. The asm build still binds the scalar tier on an x86-64 CPU without AVX2 and
   BMI2, or when `TOKS_TIER=scalar` is set.
 - `test-tokenizer-toks-tier` loads a vocab and fails when a target of the first four rows binds the scalar tier on
