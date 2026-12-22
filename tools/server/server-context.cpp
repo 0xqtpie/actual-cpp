@@ -5023,8 +5023,7 @@ private:
                 return ia < ib;
             });
 
-            // keep ends_soon aligned with the batch anchor and reserve budget so
-            // younger short prompts cannot starve an older waiting prompt
+            // keep ends_soon aligned with the batch anchor and reserve budget so younger short prompts cannot starve an older waiting prompt
             server_slot * batch_anchor = slot_batched;
             if (!batch_anchor) {
                 for (const auto & entry : order) {
@@ -5986,8 +5985,10 @@ private:
 
         iterate(slots, [&](server_slot & slot) {
             // optionally send prompt processing progress
+            const bool prompt_progressed = slot_prompt_in_view[slot.id] ||
+                (slot.state == SLOT_STATE_DONE_PROMPT && is_inside_view(slot.i_batch));
             if ((slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_DONE_PROMPT) &&
-                slot_prompt_in_view[slot.id]) {
+                prompt_progressed) {
                 if (slot.task->params.stream && slot.task->params.return_progress) {
                     send_partial_response(slot, {}, true);
                 }

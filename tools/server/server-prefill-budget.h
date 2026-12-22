@@ -52,8 +52,7 @@ struct server_prefill_budget {
         return can_split && remaining > 0 && grant(remaining) == 0;
     }
 
-    // true if a younger prompt may go ahead of an older waiting prompt while
-    // leaving enough budget for the older prompt to make progress
+    // true if a younger prompt may go ahead of an older waiting prompt while leaving enough budget for the older prompt to make progress
     bool can_promote(int32_t head_used, int32_t remaining, int32_t oldest_long_remaining, bool atomic = false) const {
         const int32_t reserve = oldest_long_remaining > 0
             ? (atomic ? oldest_long_remaining : std::min(oldest_long_remaining, min_chunk))
