@@ -4970,35 +4970,114 @@ private:
                 params_base.n_prefill_decode_cap < 0 ? n_ubatch : params_base.n_prefill_decode_cap,
                 std::min<int32_t>(n_ubatch, params_base.n_prefill_min_chunk));
 
+            struct slot_prefill_entry {
+                server_slot * slot;
+                int32_t       remaining;
+                bool          ends_soon;
+            };
+
             // prompts are served oldest request first
-            std::vector<server_slot *> order;
+            std::vector<slot_prefill_entry> order;
             order.reserve(slots.size());
             for (auto & slot : slots) {
-                order.push_back(&slot);
+                int32_t remaining = -1;
+                bool    ends_soon = false;
+
+                if (slot.is_processing() &&
+                    (slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_STARTED) &&
+                    slot.task->type != SERVER_TASK_TYPE_TTS &&
+                    slot.task->type != SERVER_TASK_TYPE_REALTIME &&
+                    slot.task->type != SERVER_TASK_TYPE_TRANSCRIBE_RT) {
+                    remaining = estimate_prompt_remaining(slot);
+
+                    bool can_end_soon = slot.can_split() && server_prompt_ends_soon(remaining, n_ubatch) && !lora_all_alora(slot.lora);
+                    if (can_end_soon && slot.state == SLOT_STATE_STARTED) {
+                        const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
+                        if (slot.task->n_tokens() >= slot.n_ctx ||
+                            (slot.task->need_logits() && !llama_get_memory(ctx_tgt) && slot.task->type != SERVER_TASK_TYPE_DECISION) ||
+                            (n_decision_first >= 0 && slot.task->n_tokens() - n_decision_first > n_batch)) {
+                            can_end_soon = false;
+                        }
+                    }
+
+                    if (can_end_soon && slot.task->tokens.has_mtmd) {
+                        const int32_t n_tokens  = slot.task->n_tokens();
+                        const int32_t start_idx = std::max<int32_t>(0, n_tokens - remaining);
+                        for (int32_t i = start_idx; i < n_tokens; ++i) {
+                            if (slot.task->tokens[i] == LLAMA_TOKEN_NULL) {
+                                can_end_soon = false;
+                                break;
+                            }
+                        }
+                    }
+
+                    ends_soon = can_end_soon;
+                }
+
+                order.push_back({ &slot, remaining, ends_soon });
             }
-            std::stable_sort(order.begin(), order.end(), [](const server_slot * a, const server_slot * b) {
-                const int64_t ia = a->task ? a->task->id : INT64_MAX;
-                const int64_t ib = b->task ? b->task->id : INT64_MAX;
+
+            std::stable_sort(order.begin(), order.end(), [](const slot_prefill_entry & a, const slot_prefill_entry & b) {
+                const int64_t ia = a.slot->task ? a.slot->task->id : INT64_MAX;
+                const int64_t ib = b.slot->task ? b.slot->task->id : INT64_MAX;
                 return ia < ib;
             });
 
+            // keep ends_soon aligned with the batch anchor and reserve budget so
+            // younger short prompts cannot starve an older waiting prompt
+            server_slot * batch_anchor = slot_batched;
+            if (!batch_anchor) {
+                for (const auto & entry : order) {
+                    if (entry.remaining > 0 && entry.slot->state != SLOT_STATE_WAIT_OTHER) {
+                        batch_anchor = entry.slot;
+                        break;
+                    }
+                }
+            }
+
+            int32_t head_tokens       = 0;
+            int32_t oldest_long_rem   = 0;
+            bool    oldest_long_atom  = false;
+            for (auto & entry : order) {
+                if (entry.remaining <= 0) {
+                    continue;
+                }
+                const bool compatible = !batch_anchor || entry.slot == batch_anchor || batch_anchor->can_batch_with(*entry.slot);
+                if (!compatible) {
+                    entry.ends_soon = false;
+                    continue;
+                }
+                if (entry.ends_soon) {
+                    if (oldest_long_rem == 0 || budget.can_promote(head_tokens, entry.remaining, oldest_long_rem, oldest_long_atom)) {
+                        head_tokens += entry.remaining;
+                    } else {
+                        entry.ends_soon = false;
+                    }
+                } else if (oldest_long_rem == 0) {
+                    oldest_long_rem = entry.remaining;
+                    const int32_t n_dec_first = entry.slot->task->type == SERVER_TASK_TYPE_DECISION
+                        ? entry.slot->task->decision.pos_first() : -1;
+                    oldest_long_atom = !entry.slot->can_split() ||
+                        (n_dec_first >= 0 && entry.slot->task->n_tokens() - entry.remaining == n_dec_first);
+                }
+            }
+
             // prompts about to end go first, so that they are decoded with the sampled tokens and answered
             // before the long prompts of this step (see n_batch_head)
-            const auto ends_soon = [&](const server_slot * slot) {
-                return slot->state == SLOT_STATE_PROCESSING_PROMPT &&
-                    slot->task->n_tokens() - slot->prompt.n_tokens() <= server_prompt_tail_max(n_ubatch);
-            };
-            std::stable_partition(order.begin(), order.end(), ends_soon);
+            std::stable_partition(order.begin(), order.end(), [](const slot_prefill_entry & e) {
+                return e.ends_soon;
+            });
 
             const int32_t n_batch_sampled = batch.size();
             bool          head_reached    = false;
+            bool          head_done       = false;
 
-            iterate(order, [&](server_slot & slot) {
-                if (!head_reached && !ends_soon(&slot)) {
+            const auto batch_prompt = [&](const slot_prefill_entry & entry, server_slot & slot) {
+                if (!head_reached && !entry.ends_soon) {
                     // a separate view costs the overlap of the next ubatch's host work with the GPU, so the batch
                     //   is only cut here when that answers a first token earlier
                     head_reached = true;
-                    n_batch_head = batch.size() > n_batch_sampled ? batch.size() : -1;
+                    n_batch_head = (head_done && batch.size() > n_batch_sampled) ? batch.size() : -1;
                 }
 
                 if (!add_ok || batch.size() >= n_batch) {
@@ -5029,10 +5108,10 @@ private:
                 // this slot still has a prompt to be processed
                 if (slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_STARTED) {
                     // older prompts used this step's budget; wait for the next step
-                    // (a new task's cached prefix is not known yet, so assume the whole prompt remains)
-                    const int32_t remaining_est = slot.state == SLOT_STATE_STARTED
-                        ? slot.task->n_tokens()
-                        : slot.task->n_tokens() - slot.prompt.n_tokens();
+                    // recompute if a child slot just woke from SLOT_STATE_WAIT_OTHER
+                    const int32_t remaining_est = entry.remaining >= 0
+                        ? entry.remaining
+                        : estimate_prompt_remaining(slot);
                     if (budget.defer(slot.can_split(), remaining_est)) {
                         return;
                     }
@@ -5557,6 +5636,9 @@ private:
                     // entire prompt has been processed
                     if (slot.prompt.n_tokens() == slot.task->n_tokens()) {
                         slot.state = SLOT_STATE_DONE_PROMPT;
+                        if (entry.ends_soon) {
+                            head_done = true;
+                        }
 
                         GGML_ASSERT(batch.size() > 0);
 
@@ -5609,8 +5691,61 @@ private:
                 if (!slot_batched) {
                     slot_batched = &slot;
                 }
-            });
+            };
+            for (const auto & entry : order) {
+                guard_slot(*entry.slot, [&](server_slot & slot) {
+                    batch_prompt(entry, slot);
+                });
+            }
         }
+    }
+
+    // estimate remaining prompt tokens without changing slot or cache state
+    int32_t estimate_prompt_remaining(const server_slot & slot) const {
+        if (!slot.is_processing()) {
+            return -1;
+        }
+        if (slot.state == SLOT_STATE_PROCESSING_PROMPT) {
+            return slot.task->n_tokens() - slot.prompt.n_tokens();
+        }
+        if (slot.state != SLOT_STATE_STARTED) {
+            return -1;
+        }
+        if (!slot.can_split() ||
+            slot.task->tokens.empty() ||
+            slot.task->n_tokens() >= slot.n_ctx ||
+            lora_all_alora(slot.lora) ||
+            !(slot.task->params.cache_prompt && !slot.task->is_stateless() && !is_enc_dec)) {
+            return slot.task->n_tokens();
+        }
+
+        int32_t n_past = (int32_t) slot.prompt.tokens.get_common_prefix(slot.task->tokens);
+
+        if (slot.task->n_tokens_shared > 0) {
+            n_past = std::min(n_past, slot.task->n_tokens_shared);
+        }
+
+        const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
+        if (n_decision_first >= 0) {
+            n_past = std::min(n_past, n_decision_first);
+        }
+
+        if (slot.alora_invocation_start > 0) {
+            n_past = std::min(n_past, slot.alora_invocation_start - 1);
+        }
+
+        const bool has_new_tokens = (n_past < slot.task->n_tokens());
+        if (n_past > 0 && n_past <= slot.prompt.n_tokens()) {
+            const llama_memory_t mem = llama_get_memory(ctx_tgt);
+            const auto pos_min = mem ? llama_memory_seq_pos_min(mem, slot.id) : -1;
+            if (pos_min != -1) {
+                n_past = slot.prompt.get_reuse(n_past, has_new_tokens, n_swa_reuse, pos_min).n_past;
+            } else {
+                n_past = 0;
+            }
+        }
+
+        return server_prompt_remaining(slot.task->n_tokens(), n_past);
     }
 
     // see https://github.com/ggml-org/llama.cpp/pull/29969
@@ -5791,7 +5926,8 @@ private:
 
         // handle `n_cmpl > 1` tasks - when the main prompt is processed, activate all child tasks too
         for (auto & slot : slots) {
-            if (slot.state == SLOT_STATE_DONE_PROMPT && slot.task->is_parent()) {
+            if (slot.state == SLOT_STATE_DONE_PROMPT && slot.task->is_parent() &&
+                slot.i_batch >= off && slot.i_batch < off + (int32_t) batch.view.size()) {
                 std::vector<server_slot *> children;
                 for (auto & other : slots) {
                     if (other.state == SLOT_STATE_WAIT_OTHER && slot.task->id == other.task->id_parent) {
@@ -5823,6 +5959,14 @@ private:
             return idx >= off && idx < off + n_batch_tokens;
         };
 
+        std::vector<bool> slot_prompt_in_view(slots.size(), false);
+        for (int32_t i = off; i < off + n_batch_tokens; ++i) {
+            const auto & t = batch.tokens[i];
+            if (t.is_prompt && t.id_slot >= 0 && t.id_slot < (int32_t) slots.size()) {
+                slot_prompt_in_view[t.id_slot] = true;
+            }
+        }
+
         // TODO @ngxson : it's tricky to make sub-batch compatible with common_sampler_sample_and_accept_n,
         // so for now we will throw an error in this case: https://github.com/ggml-org/llama.cpp/issues/24840
         iterate(slots, [&](server_slot & slot) {
@@ -5842,7 +5986,8 @@ private:
 
         iterate(slots, [&](server_slot & slot) {
             // optionally send prompt processing progress
-            if (slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_DONE_PROMPT) {
+            if ((slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_DONE_PROMPT) &&
+                slot_prompt_in_view[slot.id]) {
                 if (slot.task->params.stream && slot.task->params.return_progress) {
                     send_partial_response(slot, {}, true);
                 }

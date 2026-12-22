@@ -51,12 +51,38 @@ struct server_prefill_budget {
     bool defer(bool can_split, int32_t remaining) const {
         return can_split && remaining > 0 && grant(remaining) == 0;
     }
+
+    // true if a younger prompt may go ahead of an older waiting prompt while
+    // leaving enough budget for the older prompt to make progress
+    bool can_promote(int32_t head_used, int32_t remaining, int32_t oldest_long_remaining, bool atomic = false) const {
+        const int32_t reserve = oldest_long_remaining > 0
+            ? (atomic ? oldest_long_remaining : std::min(oldest_long_remaining, min_chunk))
+            : 0;
+        return head_used + remaining <= total - reserve;
+    }
 };
 
 // A prompt with at most this many tokens left ends in this step: it is batched right after the sampled
 // tokens and before the other prompts.
 inline int32_t server_prompt_tail_max(int32_t n_ubatch) {
     return std::min<int32_t>(std::max<int32_t>(n_ubatch / 8, 4), 64);
+}
+
+// Remaining prompt tokens to evaluate given total tokens and reusable cached prefix.
+// At least one token is evaluated for a non-empty prompt ([TAG_PROMPT_LOGITS]).
+inline int32_t server_prompt_remaining(int32_t n_tokens, int32_t n_past) {
+    if (n_tokens <= 0) {
+        return 0;
+    }
+    int32_t reused = std::max<int32_t>(0, std::min<int32_t>(n_past, n_tokens));
+    if (reused == n_tokens) {
+        reused--;
+    }
+    return n_tokens - reused;
+}
+
+inline bool server_prompt_ends_soon(int32_t remaining, int32_t n_ubatch) {
+    return remaining > 0 && remaining <= server_prompt_tail_max(n_ubatch);
 }
 
 // Tokens of the batch view that starts at `off`. The batch holds the sampled tokens and the prompts that

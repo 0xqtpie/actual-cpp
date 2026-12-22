@@ -135,6 +135,143 @@ int main() {
         CHECK_EQ(server_batch_view_size(20, 512, 1920, 20), 512);
     }
 
+    // remaining tokens after prefix reuse, keeping at least 1 token for non-empty prompts
+    {
+        CHECK_EQ(server_prompt_remaining(5288, 5276), 12);
+        CHECK_EQ(server_prompt_remaining(100, 40), 60);
+        CHECK_EQ(server_prompt_remaining(100, 0), 100);
+        CHECK_EQ(server_prompt_remaining(100, 100), 1);
+        CHECK_EQ(server_prompt_remaining(1, 1), 1);
+        CHECK_EQ(server_prompt_remaining(100, 150), 1);
+        CHECK_EQ(server_prompt_remaining(0, 0), 0);
+        CHECK_EQ(server_prompt_remaining(0, 5), 0);
+        CHECK_EQ(server_prompt_remaining(-4, 0), 0);
+        CHECK_EQ(server_prompt_remaining(100, -10), 100);
+    }
+
+    // ends_soon boundary checks against server_prompt_tail_max
+    {
+        const int32_t tail_512 = server_prompt_tail_max(512);
+        CHECK_EQ(tail_512, 64);
+        CHECK_EQ(server_prompt_ends_soon(-1, 512), 0);
+        CHECK_EQ(server_prompt_ends_soon(0, 512), 0);
+        CHECK_EQ(server_prompt_ends_soon(1, 512), 1);
+        CHECK_EQ(server_prompt_ends_soon(tail_512, 512), 1);
+        CHECK_EQ(server_prompt_ends_soon(tail_512 + 1, 512), 0);
+
+        const int32_t tail_16 = server_prompt_tail_max(16);
+        CHECK_EQ(tail_16, 4);
+        CHECK_EQ(server_prompt_ends_soon(tail_16, 16), 1);
+        CHECK_EQ(server_prompt_ends_soon(tail_16 + 1, 16), 0);
+    }
+
+    // prefix-aware scheduling: warm STARTED slot beats an older cold prompt via ends_soon
+    {
+        struct sim_slot {
+            int     id;
+            int32_t n_tokens;
+            int32_t n_past;
+            int32_t remaining;
+            bool    ends_soon;
+        };
+
+        const int32_t n_ubatch = 512;
+        std::vector<sim_slot> order = {
+            { 1, 11390, 0,    0, false },
+            { 2, 5288,  5276, 0, false },
+        };
+        for (auto & s : order) {
+            s.remaining = server_prompt_remaining(s.n_tokens, s.n_past);
+            s.ends_soon = server_prompt_ends_soon(s.remaining, n_ubatch);
+        }
+
+        CHECK_EQ(order[0].remaining, 11390);
+        CHECK_EQ(order[0].ends_soon, 0);
+        CHECK_EQ(order[1].remaining, 12);
+        CHECK_EQ(order[1].ends_soon, 1);
+
+        std::stable_partition(order.begin(), order.end(), [](const sim_slot & s) {
+            return s.ends_soon;
+        });
+
+        CHECK_EQ(order[0].id, 2);
+        CHECK_EQ(order[1].id, 1);
+
+        auto b = server_prefill_budget::make(2048, 1, 512, 128);
+        CHECK_EQ(b.defer(true, order[0].remaining), 0);
+        const int32_t g0 = b.grant(order[0].remaining);
+        CHECK_EQ(g0, 12);
+        b.consume(g0);
+
+        CHECK_EQ(b.defer(true, order[1].remaining), 0);
+        const int32_t g1 = b.grant(order[1].remaining);
+        CHECK_EQ(g1, 500);
+        b.consume(g1);
+
+        // head view contains the decode token plus the warm prompt so it answers before the cold chunk
+        const int32_t n_head = 1 + g0;
+        CHECK_EQ(server_batch_view_size(0, 2048, 1 + g0 + g1, n_head), 13);
+    }
+
+    // prefix-aware scheduling: warm STARTED slot fits inside a leftover below min_chunk
+    {
+        auto b = server_prefill_budget::make(2048, 0, 0, 128);
+        b.consume(2000); // 48 tokens left (< min_chunk = 128)
+
+        const int32_t rem_warm = server_prompt_remaining(5288, 5248);
+        const int32_t rem_cold = server_prompt_remaining(5288, 0);
+
+        CHECK_EQ(rem_warm, 40);
+        CHECK_EQ(b.defer(true, rem_warm), 0);
+        CHECK_EQ(b.grant(rem_warm), 40);
+
+        CHECK_EQ(rem_cold, 5288);
+        CHECK_EQ(b.defer(true, rem_cold), 1);
+        CHECK_EQ(b.grant(rem_cold), 0);
+    }
+
+    // starvation guard: can_promote reserves budget for the oldest waiting prompt
+    {
+        // normal config: younger warm prompt promotes cleanly, flood caps at total - min_chunk
+        auto b = server_prefill_budget::make(2048, 0, 0, 128);
+        CHECK_EQ(b.can_promote(0, 12, 16000), 1);
+        CHECK_EQ(b.can_promote(1900, 20, 16000), 1);
+        CHECK_EQ(b.can_promote(1900, 21, 16000), 0);
+
+        int32_t head = 0;
+        int promoted = 0;
+        for (int i = 0; i < 40; ++i) {
+            if (b.can_promote(head, 64, 16000)) {
+                head += 64;
+                promoted++;
+            }
+        }
+        CHECK_EQ(promoted, 30); // 30 * 64 = 1920 = 2048 - 128
+        CHECK_EQ(head, 1920);
+        b.consume(head);
+        CHECK_EQ(b.grant(16000), 128);
+
+        // tight config: total == min_chunk leaves no room to bypass an older long prompt
+        auto tight = server_prefill_budget::make(128, 0, 0, 128);
+        CHECK_EQ(tight.can_promote(0, 8, 385), 0);
+
+        // short oldest_long reserves only its remaining tokens
+        CHECK_EQ(tight.can_promote(0, 48, 80), 1);
+        CHECK_EQ(tight.can_promote(0, 49, 80), 0);
+        CHECK_EQ(tight.can_promote(32, 16, 80), 1);
+        CHECK_EQ(tight.can_promote(32, 17, 80), 0);
+
+        // atomic suffix (decision output region or non-splittable prompt) reserves its full remaining tokens
+        auto dec = server_prefill_budget::make(512, 0, 0, 128);
+        CHECK_EQ(dec.can_promote(0, 32, 500, true), 0);
+        CHECK_EQ(dec.can_promote(0, 12, 500, true), 1);
+        CHECK_EQ(dec.can_promote(12, 1, 500, true), 0);
+
+        // non-positive oldest_long reserves nothing
+        CHECK_EQ(tight.can_promote(0, 128, 0), 1);
+        CHECK_EQ(tight.can_promote(0, 128, -5), 1);
+    }
+
     // a draft verified near the prediction limit keeps only the tokens that may still be sent
     {
         CHECK_EQ(server_spec_accept_limit(5, 100), 5);
